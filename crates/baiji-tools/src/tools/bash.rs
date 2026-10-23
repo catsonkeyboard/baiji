@@ -19,6 +19,9 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// 不能等 EOF，否则调用会挂到超时
 pub(crate) const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(300);
 
+/// 后台运行被关掉时返回给模型的提示（常驻模式下后台进程没人管）
+pub const BACKGROUND_DISABLED_MESSAGE: &str = "[Error] background commands are disabled in this mode (桌宠里不能在后台运行命令); run the command in the foreground with timeout_ms instead";
+
 /// 有上限的流捕获：持续读取（避免子进程因管道写满而阻塞），只保留前 `MAX_CAPTURE_BYTES`
 #[derive(Default)]
 pub(crate) struct Captured {
@@ -220,23 +223,35 @@ impl AgentTool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a shell command in the working directory. Returns exit code, stdout and stderr. \
-         Commands are killed after a timeout (default 30s). Set run_in_background=true for \
-         long-running commands (dev servers, watchers): returns a job id immediately; manage it \
-         with the jobs tool (list/output/stop)."
+        if self.env.background_jobs {
+            "Execute a shell command in the working directory. Returns exit code, stdout and stderr. \
+             Commands are killed after a timeout (default 30s). Set run_in_background=true for \
+             long-running commands (dev servers, watchers): returns a job id immediately; manage it \
+             with the jobs tool (list/output/stop)."
+        } else {
+            // 后台运行关闭时不提 run_in_background，免得模型去试
+            "Execute a shell command in the working directory. Returns exit code, stdout and stderr. \
+             Commands are killed after a timeout (default 30s, raise it with timeout_ms, max 300000)."
+        }
     }
 
     fn parameters(&self) -> Value {
-        serde_json::json!({
+        let mut params = serde_json::json!({
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Shell command to execute"},
                 "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds (default 30000, max 300000)"},
-                "run_in_background": {"type": "boolean", "description": "Detach: return a job id immediately (no timeout); manage via the jobs tool"},
                 "justification": {"type": "string", "description": "Only after a call was refused as irreversible: which user request requires this exact command"}
             },
             "required": ["command"]
-        })
+        });
+        if self.env.background_jobs {
+            params["properties"]["run_in_background"] = serde_json::json!({
+                "type": "boolean",
+                "description": "Detach: return a job id immediately (no timeout); manage via the jobs tool"
+            });
+        }
+        params
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
@@ -245,9 +260,14 @@ impl AgentTool for BashTool {
                 "[Error] missing required argument 'command'",
             ));
         };
+        let run_in_background = args["run_in_background"].as_bool().unwrap_or(false);
+        // 后台运行被关掉：直接拒绝，什么都不启动
+        if run_in_background && !self.env.background_jobs {
+            return Ok(ToolOutput::err(BACKGROUND_DISABLED_MESSAGE));
+        }
         // 后台模式：登记任务、重定向输出到文件、spawn 后立即返回
         // （watchdog 收尸；无超时——stop 由 jobs 工具触发）
-        if args["run_in_background"].as_bool().unwrap_or(false) {
+        if run_in_background {
             let (job_id, output_file) = self.jobs.create(command);
             let stdout_file = std::fs::OpenOptions::new()
                 .create(true)
@@ -660,6 +680,39 @@ mod tests {
         assert_eq!(
             compress_shell_output("├── left-pad@1.0.0"),
             "├── left-pad@1.0.0"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_background_disabled_refuses_and_spawns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = ExecutionEnv::new(dir.path()).without_background_jobs();
+        let tool = BashTool::new(Arc::new(env));
+        let out = tool
+            .execute(serde_json::json!({"command": "touch marker", "run_in_background": true}))
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert_eq!(out.content, BACKGROUND_DISABLED_MESSAGE);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!dir.path().join("marker").exists());
+    }
+
+    #[test]
+    fn test_background_param_hidden_when_disabled() {
+        let env = Arc::new(ExecutionEnv::new(".").without_background_jobs());
+        let tool = BashTool::new(env);
+        assert!(
+            tool.parameters()["properties"]
+                .get("run_in_background")
+                .is_none()
+        );
+        assert!(!tool.description().contains("run_in_background"));
+        let default_tool = BashTool::new(Arc::new(ExecutionEnv::new(".")));
+        assert!(
+            default_tool.parameters()["properties"]
+                .get("run_in_background")
+                .is_some()
         );
     }
 }

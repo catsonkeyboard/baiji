@@ -36,6 +36,9 @@ pub struct ExecutionEnv {
     /// 内容感知域压缩（JSON/表格/构建日志）开关。
     /// 关闭即 A/B 对照臂：只保留通用 shell 规则与截断。
     pub compression_enabled: bool,
+    /// 是否允许 bash 在后台运行（run_in_background）与注册 jobs 工具。
+    /// 默认 true；给程序调用的常驻模式会关掉
+    pub background_jobs: bool,
 }
 
 /// 句柄文件默认保留 7 天：覆盖"隔天 resume 会话后 expand 旧句柄"的场景，
@@ -58,6 +61,7 @@ impl ExecutionEnv {
             ctx_store_ttl: DEFAULT_CTX_STORE_TTL,
             density_fallback: true,
             compression_enabled: true,
+            background_jobs: true,
         }
     }
 
@@ -70,6 +74,12 @@ impl ExecutionEnv {
     /// 关闭内容感知域压缩（A/B 对照用；通用 shell 规则与截断不受影响）
     pub fn without_compression(mut self) -> Self {
         self.compression_enabled = false;
+        self
+    }
+
+    /// 关闭后台运行：给程序调用的常驻模式用，任务结束后后台进程没人管
+    pub fn without_background_jobs(mut self) -> Self {
+        self.background_jobs = false;
         self
     }
 

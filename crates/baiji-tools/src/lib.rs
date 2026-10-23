@@ -54,7 +54,7 @@ pub fn builtin_tools_with_jobs(
     // 后台任务注册表：bash(生产) 与 jobs(消费) 共享；
     // Drop 时击杀全部仍在运行的任务（进程退出不留孤儿）
     let job_registry = Arc::new(tools::jobs::JobRegistry::new());
-    let tools: Vec<Arc<dyn AgentTool>> = vec![
+    let mut tools: Vec<Arc<dyn AgentTool>> = vec![
         Arc::new(tools::ReadTool::new(env.clone())),
         Arc::new(tools::WriteTool::new(env.clone())),
         Arc::new(tools::EditTool::new(env.clone())),
@@ -62,7 +62,15 @@ pub fn builtin_tools_with_jobs(
             env.clone(),
             job_registry.clone(),
         )),
-        Arc::new(tools::JobsTool::new(env.clone(), job_registry.clone())),
+    ];
+    // 后台运行被关掉时不注册 jobs 工具（注册表照样创建、照样返回）
+    if env.background_jobs {
+        tools.push(Arc::new(tools::JobsTool::new(
+            env.clone(),
+            job_registry.clone(),
+        )));
+    }
+    let rest: Vec<Arc<dyn AgentTool>> = vec![
         Arc::new(tools::GrepTool::new(env.clone())),
         Arc::new(tools::FindTool::new(env.clone())),
         Arc::new(tools::LsTool::new(env.clone())),
@@ -70,6 +78,7 @@ pub fn builtin_tools_with_jobs(
         Arc::new(tools::ImportsTool::new(env.clone())),
         Arc::new(tools::ExpandTool::new(env)),
     ];
+    tools.extend(rest);
     (tools, job_registry)
 }
 
@@ -89,5 +98,19 @@ mod tests {
             ..WebConfig::default()
         };
         assert!(web_tools(env, &disabled).is_empty());
+    }
+
+    #[test]
+    fn builtin_tools_skip_jobs_when_background_disabled() {
+        let names = |env: ExecutionEnv| -> Vec<String> {
+            builtin_tools(env)
+                .iter()
+                .map(|t| t.name().to_string())
+                .collect()
+        };
+        assert!(names(ExecutionEnv::new(".")).contains(&"jobs".to_string()));
+        let off = names(ExecutionEnv::new(".").without_background_jobs());
+        assert!(!off.contains(&"jobs".to_string()));
+        assert!(off.contains(&"bash".to_string()));
     }
 }
