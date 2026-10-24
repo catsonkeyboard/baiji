@@ -4,7 +4,7 @@
 //! - 全局：`~/.baiji/config.json`（不存在时自动生成模板）
 //! - 项目：`./.baiji/config.json`（与 skills/prompts 同目录；可选）
 //!
-//! 项目级只能覆盖白名单字段（model/max_tokens/thinking/max_turns/llm_compaction/
+//! 项目级只能覆盖白名单字段（model/vision_model/max_tokens/thinking/max_turns/llm_compaction/
 //! compaction/retry/ui/policy 的非安全字段）。安全敏感项只认全局配置：
 //! api_key/vendor/endpoint/base_url/protocol（防项目重定向把 Key 发到任意
 //! 服务器）与 policy.allowed_paths/require_confirmation_tools（防恶意仓库
@@ -33,6 +33,12 @@ pub struct AppConfig {
     /// 模型名（缺省时自动发现并取厂商首个模型）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// 看图模型（可选，填同一厂商的支持图片输入的模型，如 glm 的 "glm-4.6v"）。
+    /// 带图片的运行（`baiji serve` 的 `run/start` 带了 `images`）整轮改用它，
+    /// 不带图片的运行仍用 `model`；没写时带图片的运行直接报错。
+    /// 和 `model` 一样项目级可覆盖
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_model: Option<String>,
     /// 厂商端点选择（默认 "api" 按量付费；如 glm 的 Coding Plan：
     /// "anthropic" / "coding" / "responses"）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +282,7 @@ fn default_language() -> String {
 /// 项目级配置可覆盖的顶层字段白名单
 const PROJECT_ALLOWED_TOP: &[&str] = &[
     "model",
+    "vision_model",
     "max_tokens",
     "thinking",
     "max_turns",
@@ -364,6 +371,7 @@ const KNOWN_TOP_FIELDS: &[&str] = &[
     "vendor",
     "api_key",
     "model",
+    "vision_model",
     "endpoint",
     "base_url",
     "protocol",
@@ -411,6 +419,14 @@ pub struct ResolvedProvider {
 }
 
 impl AppConfig {
+    /// 看图模型：去掉首尾空白后为空等同于没配。状态报告和运行选模型都以它为准
+    pub fn vision_model(&self) -> Option<&str> {
+        self.vision_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    }
+
     /// 默认配置路径 ~/.baiji/config.json；不存在时生成模板
     pub fn load() -> Result<Self> {
         let path = Self::default_path()?;
@@ -611,6 +627,7 @@ impl AppConfig {
             "vendor": "glm",
             "api_key": "$ZHIPU_API_KEY",
             "model": null,
+            "vision_model": null,
             "endpoint": null,
             "protocol": null,
             "base_url": null,
@@ -1024,6 +1041,78 @@ mod tests {
     }
 
     #[test]
+    fn test_project_config_may_set_vision_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.json");
+        let project = dir.path().join("project.json");
+        // 全局不写 vision_model，项目配置写：合并后生效
+        std::fs::write(
+            &global,
+            r#"{"vendor":"glm","api_key":"k","model":"glm-5.3-flash"}"#,
+        )
+        .unwrap();
+        std::fs::write(&project, r#"{"vision_model":"glm-4.6v"}"#).unwrap();
+        let cfg = AppConfig::load_with_project(&global, &project).unwrap();
+        assert!(cfg.project_config_applied);
+        assert_eq!(cfg.vision_model.as_deref(), Some("glm-4.6v"));
+        assert_eq!(cfg.model.as_deref(), Some("glm-5.3-flash"));
+
+        // 「项目级字段被丢弃」和「未知字段」的警告都只在名单里找不到时才打：
+        // 它进了两张名单，过滤后原样保留
+        assert!(PROJECT_ALLOWED_TOP.contains(&"vision_model"));
+        assert!(KNOWN_TOP_FIELDS.contains(&"vision_model"));
+        let filtered =
+            filter_project_scope(serde_json::json!({"vision_model": "glm-4.6v"}), &project);
+        assert_eq!(filtered, serde_json::json!({"vision_model": "glm-4.6v"}));
+
+        // 项目级的值盖过全局的值，和 model 一样
+        std::fs::write(
+            &global,
+            r#"{"vendor":"glm","api_key":"k","vision_model":"global-v"}"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load_with_project(&global, &project).unwrap();
+        assert_eq!(cfg.vision_model.as_deref(), Some("glm-4.6v"));
+    }
+
+    #[test]
+    fn test_vision_model_blank_counts_as_unset() {
+        let cfg = |json: &str| serde_json::from_str::<AppConfig>(json).unwrap();
+        assert_eq!(cfg(r#"{"vendor":"glm"}"#).vision_model(), None);
+        assert_eq!(
+            cfg(r#"{"vendor":"glm","vision_model":null}"#).vision_model(),
+            None
+        );
+        assert_eq!(
+            cfg(r#"{"vendor":"glm","vision_model":""}"#).vision_model(),
+            None
+        );
+        assert_eq!(
+            cfg(r#"{"vendor":"glm","vision_model":" \t "}"#).vision_model(),
+            None
+        );
+        // 有效值去掉首尾空白再用
+        assert_eq!(
+            cfg(r#"{"vendor":"glm","vision_model":"  glm-4.6v "}"#).vision_model(),
+            Some("glm-4.6v")
+        );
+    }
+
+    #[test]
+    fn test_template_lists_vision_model_after_model() {
+        let template = AppConfig::template();
+        let model = template
+            .find("\"model\": null")
+            .expect("model in the template");
+        let vision = template
+            .find("\"vision_model\": null")
+            .expect("vision_model in the template");
+        assert!(model < vision);
+        let cfg: AppConfig = serde_json::from_str(&template).unwrap();
+        assert_eq!(cfg.vision_model, None);
+    }
+
+    #[test]
     fn test_compaction_policy_mapping() {
         let mut cfg: AppConfig =
             serde_json::from_value(serde_json::json!({"vendor":"glm","api_key":"k"})).unwrap();
@@ -1164,6 +1253,7 @@ mod tests {
             vendor: "glm".to_string(),
             api_key: Some("explicit-key".to_string()),
             model: None,
+            vision_model: None,
             endpoint: None,
             base_url: None,
             protocol: None,
@@ -1197,6 +1287,7 @@ mod tests {
             vendor: "nope".to_string(),
             api_key: Some("k".to_string()),
             model: None,
+            vision_model: None,
             endpoint: None,
             base_url: None,
             protocol: None,
@@ -1220,6 +1311,7 @@ mod tests {
             vendor: "glm".to_string(),
             api_key: Some("k".to_string()),
             model: None,
+            vision_model: None,
             endpoint: None,
             base_url: None,
             protocol: Some("bogus".to_string()),
@@ -1246,6 +1338,7 @@ mod tests {
             vendor: "kimi".to_string(),
             api_key: None,
             model: None,
+            vision_model: None,
             endpoint: None,
             base_url: None,
             protocol: None,
@@ -1274,6 +1367,7 @@ mod tests {
             vendor: "glm".to_string(),
             api_key: Some("k".to_string()),
             model: Some("glm-4.7".to_string()),
+            vision_model: None,
             endpoint: Some("coding".to_string()),
             base_url: None,
             protocol: None,

@@ -108,6 +108,14 @@ pub fn request(id: u64, method: &str, params: Value) -> String {
     json!({ "id": id, "method": method, "params": params }).to_string()
 }
 
+/// 随提问带来的一张图片：本机文件的路径和发送方声明的 MIME 类型。
+/// 文件在 `run/start` 时才读、才校验类型和大小，这里只是引用
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageRef {
+    pub path: PathBuf,
+    pub mime_type: String,
+}
+
 /// `run/start` 的参数
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunStart {
@@ -116,6 +124,8 @@ pub struct RunStart {
     pub prompt: String,
     pub session_id: Option<String>,
     pub extra_roots: Vec<PathBuf>,
+    /// 随提问带来的图片；没有就是空。带图片的运行改用 `vision_model`
+    pub images: Vec<ImageRef>,
 }
 
 /// 取非空字符串字段
@@ -173,6 +183,8 @@ pub fn parse_run_start(params: &Value) -> Result<RunStart, String> {
         prompt,
         session_id,
         extra_roots,
+        // `images` 参数的解析与校验在后面的任务里加，这里先当作没有
+        images: Vec::new(),
     })
 }
 
@@ -262,7 +274,8 @@ mod tests {
                 cwd: dir.path().into(),
                 prompt: "hi".into(),
                 session_id: Some("s_1".into()),
-                extra_roots: vec![dir.path().into()]
+                extra_roots: vec![dir.path().into()],
+                images: vec![],
             }
         );
         assert_eq!(
@@ -341,6 +354,7 @@ mod tests {
         // 缺省和 null 都算没有
         let none = parse_run_start(&base(json!({}))).unwrap();
         assert_eq!((none.session_id, none.extra_roots), (None, vec![]));
+        assert!(none.images.is_empty());
         let nulls = parse_run_start(&base(json!({"sessionId": null, "extraRoots": null}))).unwrap();
         assert_eq!((nulls.session_id, nulls.extra_roots), (None, vec![]));
         // 有的话必须合法

@@ -603,6 +603,7 @@ mod tests {
             version: "9.9.9".into(),
             vendor: Some("glm".into()),
             model: None,
+            vision_model: None,
             ready: true,
             reason: None,
         }
@@ -876,7 +877,7 @@ mod tests {
         peer.send(&json!({"id": 1, "method": "status"})).await;
         assert_eq!(
             peer.recv().await,
-            json!({"id": 1, "result": {"version": "9.9.9", "vendor": "glm", "model": null, "ready": true}})
+            json!({"id": 1, "result": {"version": "9.9.9", "vendor": "glm", "model": null, "visionModel": null, "ready": true}})
         );
         peer.send(&json!({"id": 2, "method": "foo/bar"})).await;
         assert_eq!(

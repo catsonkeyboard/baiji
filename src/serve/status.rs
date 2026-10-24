@@ -21,17 +21,21 @@ pub struct StatusInfo {
     pub version: String,
     pub vendor: Option<String>,
     pub model: Option<String>,
+    /// 看图模型（配置里的 `vision_model`，去掉空白后非空才算）；没配就是 None
+    pub vision_model: Option<String>,
     pub ready: bool,
     pub reason: Option<String>,
 }
 
 impl StatusInfo {
-    /// `{version, vendor, model, ready, reason?}`：vendor/model 为 None 时写 null，reason 为 None 时不写
+    /// `{version, vendor, model, visionModel, ready, reason?}`：vendor/model/visionModel 为 None 时写 null
+    /// （键总是在），reason 为 None 时不写
     pub fn to_json(&self) -> Value {
         let mut value = json!({
             "version": self.version,
             "vendor": self.vendor,
             "model": self.model,
+            "visionModel": self.vision_model,
             "ready": self.ready,
         });
         if let (Some(reason), Some(map)) = (&self.reason, value.as_object_mut()) {
@@ -189,6 +193,7 @@ pub fn status_of(
             version,
             vendor: Some(vendor_of(&cfg)),
             model: model_of(&cfg),
+            vision_model: cfg.vision_model().map(str::to_string),
             ready: true,
             reason: None,
         },
@@ -196,6 +201,12 @@ pub fn status_of(
             version,
             vendor: failure.config.as_deref().map(vendor_of),
             model: failure.config.as_deref().and_then(model_of),
+            // 全局配置没读到（不存在、写坏）时没有配置可看，就是 None
+            vision_model: failure
+                .config
+                .as_deref()
+                .and_then(AppConfig::vision_model)
+                .map(str::to_string),
             ready: false,
             reason: Some(failure.reason),
         },
@@ -353,12 +364,13 @@ mod tests {
             version: "1.0.0".into(),
             vendor: Some("glm".into()),
             model: None,
+            vision_model: None,
             ready: true,
             reason: None,
         };
         assert_eq!(
             s.to_json(),
-            json!({"version": "1.0.0", "vendor": "glm", "model": null, "ready": true})
+            json!({"version": "1.0.0", "vendor": "glm", "model": null, "visionModel": null, "ready": true})
         );
     }
 
@@ -503,12 +515,72 @@ mod tests {
             version: "1.0.0".into(),
             vendor: None,
             model: None,
+            vision_model: Some("glm-4.6v".into()),
             ready: false,
             reason: Some("没配置".into()),
         };
         assert_eq!(
             s.to_json(),
-            json!({"version": "1.0.0", "vendor": null, "model": null, "ready": false, "reason": "没配置"})
+            json!({"version": "1.0.0", "vendor": null, "model": null, "visionModel": "glm-4.6v", "ready": false, "reason": "没配置"})
         );
+    }
+
+    #[test]
+    fn test_status_reports_the_vision_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            r#"{"vendor":"glm","api_key":"sk","model":"m","vision_model":"glm-4.6v"}"#,
+        );
+        let s = status_of(&path, None, &none);
+        assert!(s.ready, "{:?}", s.reason);
+        assert_eq!(s.vision_model.as_deref(), Some("glm-4.6v"));
+        assert_eq!(s.to_json()["visionModel"], "glm-4.6v");
+
+        // 没写：键还在，值是 null
+        let path = write(dir.path(), r#"{"vendor":"glm","api_key":"sk","model":"m"}"#);
+        let s = status_of(&path, None, &none);
+        assert_eq!(s.vision_model, None);
+        let json = s.to_json();
+        assert!(json.as_object().unwrap().contains_key("visionModel"));
+        assert_eq!(json["visionModel"], Value::Null);
+
+        // 只有空白等于没写
+        let path = write(
+            dir.path(),
+            r#"{"vendor":"glm","api_key":"sk","model":"m","vision_model":"  "}"#,
+        );
+        assert_eq!(status_of(&path, None, &none).vision_model, None);
+    }
+
+    #[test]
+    fn test_status_vision_model_comes_from_the_merged_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = write(
+            dir.path(),
+            r#"{"vendor":"glm","api_key":"sk","model":"m","vision_model":"global-v"}"#,
+        );
+        let project = dir.path().join("project.json");
+        std::fs::write(&project, r#"{"vision_model":"project-v"}"#).unwrap();
+        let s = status_of(&global, Some(&project), &none);
+        assert_eq!(s.vision_model.as_deref(), Some("project-v"));
+    }
+
+    #[test]
+    fn test_failed_check_still_reports_the_vision_model() {
+        let dir = tempfile::tempdir().unwrap();
+        // 没有密钥：检查没通过，但配置读到了
+        let path = write(
+            dir.path(),
+            r#"{"vendor":"glm","model":"m","vision_model":"glm-4.6v"}"#,
+        );
+        let s = status_of(&path, None, &none);
+        assert!(!s.ready);
+        assert_eq!(s.vision_model.as_deref(), Some("glm-4.6v"));
+        // 全局配置读失败（文件不存在、JSON 写坏）：没有看图模型
+        let missing = status_of(&dir.path().join("none.json"), None, &none);
+        assert_eq!(missing.vision_model, None);
+        let broken = write(dir.path(), "{ not json");
+        assert_eq!(status_of(&broken, None, &none).vision_model, None);
     }
 }
