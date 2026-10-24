@@ -21,10 +21,22 @@ const SUMMARY_FIELDS: [&str; 8] = [
     "prompt",
 ];
 
-/// 按字符数（不是字节数）截断，超过上限补「…」
-fn clip(text: &str) -> String {
+/// 取文本里第一行非空内容（已去首尾空白），并说明它后面是否还有被丢掉的非空内容。
+/// 只剩空行 / 空白的尾巴（比如末尾换行）不算丢内容。全是空白时返回 `None`。
+fn first_line(text: &str) -> Option<(&str, bool)> {
+    let mut lines = text.lines().map(str::trim);
+    let first = lines.find(|line| !line.is_empty())?;
+    let dropped = lines.any(|line| !line.is_empty());
+    Some((first, dropped))
+}
+
+/// 按字符数（不是字节数）截断；截断或丢了后续行时，整条摘要以一个「…」结尾
+/// （仍是一行，最多 `SUMMARY_MAX_CHARS + 1` 个字符，绝不出现两个「…」）。
+fn clip(text: &str, dropped: bool) -> String {
     match text.char_indices().nth(SUMMARY_MAX_CHARS) {
+        // 这一行本身超长：截断补的「…」已经表示省略，不再叠加
         Some((cut, _)) => format!("{}…", &text[..cut]),
+        None if dropped => format!("{text}…"),
         None => text.to_string(),
     }
 }
@@ -32,23 +44,21 @@ fn clip(text: &str) -> String {
 /// 工具开始和审批请求的摘要。
 ///
 /// 取参数里第一个有内容的字符串字段（顺序见 `SUMMARY_FIELDS`），
-/// 只留第一行并去掉首尾空白，再截断；一个都没有时用工具名。
+/// 只留第一行并去掉首尾空白，再截断；后面还有非空行、或第一行被截断时以「…」结尾，
+/// 让桌宠知道内容被缩短了。一个字段都没有时用工具名。
 pub fn tool_summary(name: &str, args: &Value) -> String {
     SUMMARY_FIELDS
         .iter()
         .filter_map(|field| args.get(field).and_then(Value::as_str))
         // 空串或全空白的字段不算有内容，继续看下一个字段
-        .find_map(|text| text.trim().lines().next().map(str::trim))
-        .map_or_else(|| name.to_string(), clip)
+        .find_map(first_line)
+        .map_or_else(|| name.to_string(), |(line, dropped)| clip(line, dropped))
 }
 
-/// 工具结束的摘要：输出里第一行非空内容，同样截断
+/// 工具结束的摘要：输出里第一行非空内容，截断规则同 `tool_summary`
 pub fn output_summary(output: &str) -> String {
-    output
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(clip)
+    first_line(output)
+        .map(|(line, dropped)| clip(line, dropped))
         .unwrap_or_default()
 }
 
@@ -109,7 +119,7 @@ mod tests {
     fn test_tool_summary_picks_the_first_meaningful_field() {
         assert_eq!(
             tool_summary("bash", &json!({"command": "ls -la\nrm x"})),
-            "ls -la"
+            "ls -la…"
         );
         assert_eq!(
             tool_summary("grep", &json!({"pattern": "foo", "path": "src"})),
@@ -132,8 +142,42 @@ mod tests {
 
     #[test]
     fn test_output_summary_takes_the_first_non_empty_line() {
-        assert_eq!(output_summary("\n  total 8\nfile"), "total 8");
+        assert_eq!(output_summary("\n  total 8\nfile"), "total 8…");
+        assert_eq!(output_summary("\n  total 8\n"), "total 8");
         assert_eq!(output_summary(""), "");
+    }
+
+    #[test]
+    fn test_summary_marks_dropped_lines_with_a_single_ellipsis() {
+        // 只有末尾换行 / 空白尾巴：没丢有意义的内容，不加「…」
+        assert_eq!(output_summary("ls\n"), "ls");
+        assert_eq!(output_summary("ls\n\n  \n"), "ls");
+        assert_eq!(tool_summary("bash", &json!({"command": "ls\n"})), "ls");
+        assert_eq!(tool_summary("bash", &json!({"command": "ls\r\n"})), "ls");
+        // 中间隔着空行也算丢了后面的内容
+        assert_eq!(output_summary("ls\n\nrm x"), "ls…");
+        assert_eq!(
+            tool_summary("bash", &json!({"command": "\n  ls -la\n\n  rm x"})),
+            "ls -la…"
+        );
+
+        // 第一行恰好 120 个字符且后面还有内容：补一个「…」，共 121 个字符
+        let exact = "a".repeat(SUMMARY_MAX_CHARS);
+        let s = output_summary(&format!("{exact}\nmore"));
+        assert_eq!(s, format!("{exact}…"));
+        assert_eq!(s.chars().count(), SUMMARY_MAX_CHARS + 1);
+
+        // 第一行本身超长且后面还有内容：仍然只有一个「…」
+        let long = "长".repeat(200);
+        for s in [
+            output_summary(&format!("{long}\nmore")),
+            tool_summary("bash", &json!({ "command": format!("{long}\nmore") })),
+        ] {
+            assert_eq!(s.chars().count(), SUMMARY_MAX_CHARS + 1, "{s}");
+            assert_eq!(s.matches('…').count(), 1, "{s}");
+            assert!(s.ends_with('…'));
+            assert!(!s.contains('\n'));
+        }
     }
 
     #[test]
