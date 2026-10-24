@@ -6,7 +6,9 @@
 //! `content_block_delta`(input_json_delta) 按同一 index 增量下发参数。
 
 use crate::provider::{Protocol, Provider};
-use crate::types::{ChatRequest, ChatResponse, Message, Role, StreamChunk, TokenUsage, ToolCall};
+use crate::types::{
+    ChatRequest, ChatResponse, ImagePart, Message, Role, StreamChunk, TokenUsage, ToolCall,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
@@ -99,21 +101,29 @@ impl AnthropicProvider {
         for (position, msg) in messages.iter().enumerate() {
             match msg.role {
                 Role::System => system_parts.push(msg.content.clone()),
-                // Anthropic 拒绝空/纯空白的 text block（400），必须跳过。
-                // 相邻 user 消息（如 tool_result 轮后跟收尾提醒文本）合并为
-                // 同一 user 轮次——[tool_result…, text] 是合法且语义等价的形态
+                // Anthropic 拒绝空/纯空白的 text block（400），必须跳过——
+                // 文字为空且没有图片的消息整条跳过，有图片时只是不加文字块。
+                // 内容顺序：每张图一个 image 块在前，文字块在后。
+                // 相邻 user 消息（如 tool_result 轮后跟收尾提醒文本或带图片的提问）合并为
+                // 同一 user 轮次——[tool_result…, image…, text] 是合法且语义等价的形态
                 Role::User => {
-                    if !msg.content.trim().is_empty() {
+                    let has_text = !msg.content.trim().is_empty();
+                    if has_text || !msg.images.is_empty() {
+                        let mut blocks: Vec<ContentBlock> =
+                            msg.images.iter().map(ContentBlock::image).collect();
+                        if has_text {
+                            blocks.push(ContentBlock::text(&msg.content));
+                        }
                         match anthropic_messages.last_mut() {
                             Some(last)
                                 if last.role == "user"
                                     && last.content.first().is_some_and(|b| b.is_tool_result()) =>
                             {
-                                last.content.push(ContentBlock::text(&msg.content));
+                                last.content.extend(blocks);
                             }
                             _ => anthropic_messages.push(AnthropicMessage {
                                 role: "user".to_string(),
-                                content: vec![ContentBlock::text(&msg.content)],
+                                content: blocks,
                             }),
                         }
                     }
@@ -600,9 +610,30 @@ struct ContentBlock {
     /// redacted_thinking 的密文
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<String>,
+    /// image 块的图片来源（base64）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<ImageSource>,
     /// prompt caching 断点（仅官方端点，见 `apply_prompt_caching`）
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_control: Option<CacheControl>,
+}
+
+/// image 块的 base64 来源（`{"type":"base64","media_type":…,"data":…}`）
+#[derive(Debug, Serialize)]
+struct ImageSource {
+    #[serde(rename = "type")]
+    source_type: &'static str,
+    media_type: String,
+    /// 不开 serde 的 `rc` 特性（那要改 Cargo.toml），手写序列化直接按字符串输出
+    #[serde(serialize_with = "serialize_arc_str")]
+    data: Arc<str>,
+}
+
+fn serialize_arc_str<S: serde::Serializer>(
+    value: &Arc<str>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(value)
 }
 
 impl ContentBlock {
@@ -638,7 +669,20 @@ impl ContentBlock {
             thinking: None,
             signature: None,
             data: None,
+            source: None,
             cache_control: None,
+        }
+    }
+
+    /// 图片块：内容在 `Arc` 里，这里只增加引用计数，不拷贝 base64
+    fn image(part: &ImagePart) -> Self {
+        Self {
+            source: Some(ImageSource {
+                source_type: "base64",
+                media_type: part.mime_type.clone(),
+                data: Arc::clone(&part.data),
+            }),
+            ..Self::empty("image")
         }
     }
 
@@ -654,6 +698,7 @@ impl ContentBlock {
             thinking: None,
             signature: None,
             data: None,
+            source: None,
             cache_control: None,
         }
     }
@@ -670,6 +715,7 @@ impl ContentBlock {
             thinking: None,
             signature: None,
             data: None,
+            source: None,
             cache_control: None,
         }
     }
@@ -689,6 +735,7 @@ impl ContentBlock {
             thinking: None,
             signature: None,
             data: None,
+            source: None,
             cache_control: None,
         }
     }
@@ -807,6 +854,130 @@ struct ApiError {
 mod tests {
     use super::*;
     use crate::types::{ToolCall, ToolResult};
+    use serde_json::json;
+
+    fn image_msg() -> Message {
+        Message::user_with_images("这是什么", vec![ImagePart::from_bytes("image/png", b"foo")])
+    }
+
+    #[test]
+    fn test_user_images_become_base64_blocks_before_the_text() {
+        let (_, msgs) = AnthropicProvider::convert_messages(&[image_msg()]);
+        let v = serde_json::to_value(&msgs[0]).unwrap();
+        assert_eq!(
+            v["content"][0],
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Zm9v"}})
+        );
+        assert_eq!(v["content"][1], json!({"type": "text", "text": "这是什么"}));
+        // 没有图片的消息：序列化结果与改动前逐字节相同
+        let (_, plain) = AnthropicProvider::convert_messages(&[Message::user("hi")]);
+        assert_eq!(
+            serde_json::to_value(&plain[0]).unwrap(),
+            json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})
+        );
+        assert_eq!(
+            serde_json::to_string(&plain[0]).unwrap(),
+            r#"{"role":"user","content":[{"type":"text","text":"hi"}]}"#
+        );
+    }
+
+    #[test]
+    fn test_an_image_with_empty_text_is_not_skipped() {
+        let msg = Message::user_with_images("", vec![ImagePart::from_bytes("image/png", b"foo")]);
+        let (_, msgs) = AnthropicProvider::convert_messages(&[msg]);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&msgs[0]).unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // 没有图片时，空文字的 user 消息照旧跳过
+        let (_, none) = AnthropicProvider::convert_messages(&[Message::user("  ")]);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn test_several_images_keep_their_order() {
+        let msg = Message::user_with_images(
+            "两张",
+            vec![
+                ImagePart::from_bytes("image/png", b"foo"),
+                ImagePart::from_bytes("image/jpeg", b"fo"),
+            ],
+        );
+        let (_, msgs) = AnthropicProvider::convert_messages(&[msg]);
+        let v = serde_json::to_value(&msgs[0]).unwrap();
+        assert_eq!(v["content"][0]["source"]["data"], "Zm9v");
+        assert_eq!(v["content"][1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(v["content"][1]["source"]["data"], "Zm8=");
+        assert_eq!(v["content"][2]["type"], "text");
+    }
+
+    #[test]
+    fn test_images_merge_into_a_tool_result_turn() {
+        // tool_result 轮之后紧跟带图片的 user 消息：图片块和文字块一起并进同一个 user 轮次
+        let messages = vec![
+            Message::user("hi"),
+            Message {
+                tool_calls: Some(vec![ToolCall {
+                    id: "t1".to_string(),
+                    name: "grep".to_string(),
+                    arguments: json!({}),
+                }]),
+                ..Message::assistant("")
+            },
+            Message {
+                tool_results: Some(vec![ToolResult {
+                    tool_call_id: "t1".to_string(),
+                    content: "match".to_string(),
+                }]),
+                ..Message::tool("")
+            },
+            image_msg(),
+        ];
+        let (_, converted) = AnthropicProvider::convert_messages(&messages);
+        assert_eq!(converted.len(), 3);
+        let kinds: Vec<&str> = converted[2].content.iter().map(|b| b.block_type).collect();
+        assert_eq!(kinds, ["tool_result", "image", "text"]);
+    }
+
+    #[test]
+    fn test_prompt_caching_breakpoint_skips_nothing_on_image_messages() {
+        // 断点落在最后一个非思考块上：图片 + 文字时是文字块，只有图片时是图片块
+        let breakpoint_kinds = |msg: Message| {
+            let mut body = AnthropicProvider::build_request_body(
+                &ChatRequest::new(vec![msg]),
+                "claude-x",
+                true,
+            );
+            AnthropicProvider::apply_prompt_caching(&mut body);
+            let v = serde_json::to_value(&body).unwrap();
+            v["messages"][0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    (
+                        b["type"].as_str().unwrap().to_string(),
+                        b.get("cache_control").is_some(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            breakpoint_kinds(image_msg()),
+            [("image".to_string(), false), ("text".to_string(), true)]
+        );
+        assert_eq!(
+            breakpoint_kinds(Message::user_with_images(
+                "",
+                vec![ImagePart::from_bytes("image/png", b"foo")]
+            )),
+            [("image".to_string(), true)]
+        );
+    }
 
     #[test]
     fn test_consecutive_user_text_merges_into_tool_result_turn() {

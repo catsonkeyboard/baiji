@@ -7,7 +7,7 @@
 //! - 工具定义是扁平结构（不嵌套在 `function` 下）
 //! - 流式事件带 `type` 字段，工具参数增量通过 `response.function_call_arguments.delta`
 
-use crate::types::{ChatRequest, ChatResponse, Role, StreamChunk, TokenUsage, ToolCall};
+use crate::types::{ChatRequest, ChatResponse, Message, Role, StreamChunk, TokenUsage, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -75,7 +75,47 @@ pub struct ReasoningSummaryPart {
 #[derive(Debug, Serialize)]
 pub struct InputMessage {
     pub role: String,
-    pub content: String,
+    pub content: InputContent,
+}
+
+/// 消息内容：没有图片时是纯字符串（与不支持图片之前的序列化逐字节相同），
+/// 带图片时是内容块数组
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum InputContent {
+    Text(String),
+    Parts(Vec<InputPart>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputPart {
+    InputText {
+        text: String,
+    },
+    /// `image_url` 直接是 data URL 字符串（不像 Chat Completions 那样嵌套一层对象）
+    InputImage {
+        image_url: String,
+    },
+}
+
+impl InputContent {
+    /// user 消息的内容：有图片时文字在前、图片在后，文字为空就不加文字部分
+    fn for_user(msg: &Message) -> Self {
+        if msg.images.is_empty() {
+            return Self::Text(msg.content.clone());
+        }
+        let mut parts = Vec::with_capacity(msg.images.len() + 1);
+        if !msg.content.trim().is_empty() {
+            parts.push(InputPart::InputText {
+                text: msg.content.clone(),
+            });
+        }
+        parts.extend(msg.images.iter().map(|image| InputPart::InputImage {
+            image_url: image.data_url(),
+        }));
+        Self::Parts(parts)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -115,7 +155,7 @@ pub fn build_request(model: &str, request: &ChatRequest, stream: bool) -> Respon
             Role::System => instructions.push(msg.content.clone()),
             Role::User => input.push(InputItem::Message(InputMessage {
                 role: "user".to_string(),
-                content: msg.content.clone(),
+                content: InputContent::for_user(msg),
             })),
             Role::Assistant => {
                 // 当前轮工具循环内的 reasoning 项必须排在它产生的 function_call 之前
@@ -141,7 +181,7 @@ pub fn build_request(model: &str, request: &ChatRequest, stream: bool) -> Respon
                 if !msg.content.is_empty() {
                     input.push(InputItem::Message(InputMessage {
                         role: "assistant".to_string(),
-                        content: msg.content.clone(),
+                        content: InputContent::Text(msg.content.clone()),
                     }));
                 }
                 if let Some(calls) = &msg.tool_calls {
@@ -554,7 +594,65 @@ struct ResponsesStreamEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Message, ThinkingLevel, ToolCall, ToolDefinition, ToolResult};
+    use crate::types::{ImagePart, Message, ThinkingLevel, ToolCall, ToolDefinition, ToolResult};
+    use serde_json::json;
+
+    fn image_msg() -> Message {
+        Message::user_with_images("这是什么", vec![ImagePart::from_bytes("image/png", b"foo")])
+    }
+
+    #[test]
+    fn test_user_images_become_input_image_parts() {
+        let req = build_request(
+            "gpt-5",
+            &ChatRequest {
+                messages: vec![image_msg()],
+                ..sample_request()
+            },
+            false,
+        );
+        let v = serde_json::to_value(&req.input[0]).unwrap();
+        assert_eq!(
+            v["content"],
+            json!([{"type": "input_text", "text": "这是什么"},
+                {"type": "input_image", "image_url": "data:image/png;base64,Zm9v"}])
+        );
+        // 没有图片的消息：content 仍是字符串，序列化结果与改动前逐字节相同
+        let plain = build_request(
+            "gpt-5",
+            &ChatRequest {
+                messages: vec![Message::user("hi")],
+                ..sample_request()
+            },
+            false,
+        );
+        assert_eq!(
+            serde_json::to_value(&plain.input[0]).unwrap()["content"],
+            json!("hi")
+        );
+        assert_eq!(
+            serde_json::to_string(&plain.input[0]).unwrap(),
+            r#"{"role":"user","content":"hi"}"#
+        );
+    }
+
+    #[test]
+    fn test_an_image_with_empty_text_has_no_text_part() {
+        let msg = Message::user_with_images("", vec![ImagePart::from_bytes("image/png", b"foo")]);
+        let req = build_request(
+            "gpt-5",
+            &ChatRequest {
+                messages: vec![msg],
+                ..sample_request()
+            },
+            false,
+        );
+        let v = serde_json::to_value(&req.input[0]).unwrap();
+        assert_eq!(
+            v["content"],
+            json!([{"type": "input_image", "image_url": "data:image/png;base64,Zm9v"}])
+        );
+    }
 
     #[test]
     fn test_reasoning_effort_in_responses() {

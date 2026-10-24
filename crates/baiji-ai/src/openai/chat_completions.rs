@@ -50,7 +50,7 @@ pub(crate) fn uses_max_completion_tokens(model: &str) -> bool {
 pub struct ChatMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<ChatContent>,
     /// 思考模型（DeepSeek / Kimi / GLM 等）在工具循环内要求回传
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
@@ -58,6 +58,49 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<ChatToolCallOut>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+}
+
+/// 消息内容：没有图片时是纯字符串（与不支持图片之前的序列化逐字节相同），
+/// 带图片时是内容块数组
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum ChatContent {
+    Text(String),
+    Parts(Vec<ChatPart>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatPart {
+    Text { text: String },
+    ImageUrl { image_url: ChatImageUrl },
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatImageUrl {
+    /// `data:<mime>;base64,<data>`
+    pub url: String,
+}
+
+impl ChatContent {
+    /// user 消息的内容：有图片时文字在前、图片在后，文字为空就不加文字部分
+    fn for_user(msg: &Message) -> Self {
+        if msg.images.is_empty() {
+            return Self::Text(msg.content.clone());
+        }
+        let mut parts = Vec::with_capacity(msg.images.len() + 1);
+        if !msg.content.trim().is_empty() {
+            parts.push(ChatPart::Text {
+                text: msg.content.clone(),
+            });
+        }
+        parts.extend(msg.images.iter().map(|image| ChatPart::ImageUrl {
+            image_url: ChatImageUrl {
+                url: image.data_url(),
+            },
+        }));
+        Self::Parts(parts)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -129,14 +172,14 @@ fn convert_messages(messages: &[Message]) -> Vec<ChatMessage> {
         match msg.role {
             Role::System => out.push(ChatMessage {
                 role: "system".to_string(),
-                content: Some(msg.content.clone()),
+                content: Some(ChatContent::Text(msg.content.clone())),
                 reasoning_content: None,
                 tool_calls: None,
                 tool_call_id: None,
             }),
             Role::User => out.push(ChatMessage {
                 role: "user".to_string(),
-                content: Some(msg.content.clone()),
+                content: Some(ChatContent::for_user(msg)),
                 reasoning_content: None,
                 tool_calls: None,
                 tool_call_id: None,
@@ -159,7 +202,7 @@ fn convert_messages(messages: &[Message]) -> Vec<ChatMessage> {
                     content: if msg.content.is_empty() {
                         None
                     } else {
-                        Some(msg.content.clone())
+                        Some(ChatContent::Text(msg.content.clone()))
                     },
                     tool_calls: msg.tool_calls.as_ref().map(|calls| {
                         calls
@@ -183,7 +226,7 @@ fn convert_messages(messages: &[Message]) -> Vec<ChatMessage> {
                         out.push(ChatMessage {
                             role: "tool".to_string(),
                             reasoning_content: None,
-                            content: Some(result.content.clone()),
+                            content: Some(ChatContent::Text(result.content.clone())),
                             tool_calls: None,
                             tool_call_id: Some(result.tool_call_id.clone()),
                         });
@@ -521,7 +564,39 @@ struct ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Message, ThinkingLevel, ToolCall, ToolDefinition, ToolResult};
+    use crate::types::{ImagePart, Message, ThinkingLevel, ToolCall, ToolDefinition, ToolResult};
+    use serde_json::json;
+
+    fn image_msg() -> Message {
+        Message::user_with_images("这是什么", vec![ImagePart::from_bytes("image/png", b"foo")])
+    }
+
+    #[test]
+    fn test_user_images_become_image_url_parts() {
+        let v = serde_json::to_value(&convert_messages(&[image_msg()])[0]).unwrap();
+        assert_eq!(
+            v["content"],
+            json!([{"type": "text", "text": "这是什么"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,Zm9v"}}])
+        );
+        // 没有图片的消息：content 仍是字符串，序列化结果与改动前逐字节相同
+        let plain = serde_json::to_value(&convert_messages(&[Message::user("hi")])[0]).unwrap();
+        assert_eq!(plain["content"], json!("hi"));
+        assert_eq!(
+            serde_json::to_string(&convert_messages(&[Message::user("hi")])[0]).unwrap(),
+            r#"{"role":"user","content":"hi"}"#
+        );
+    }
+
+    #[test]
+    fn test_an_image_with_empty_text_has_no_text_part() {
+        let msg = Message::user_with_images("", vec![ImagePart::from_bytes("image/png", b"foo")]);
+        let v = serde_json::to_value(&convert_messages(&[msg])[0]).unwrap();
+        assert_eq!(
+            v["content"],
+            json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,Zm9v"}}])
+        );
+    }
 
     #[test]
     fn test_reasoning_effort_field() {
