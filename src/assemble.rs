@@ -30,17 +30,13 @@ impl std::fmt::Display for SessionNotFound {
 
 impl std::error::Error for SessionNotFound {}
 
-/// 模型解析的结果：厂商、最终的 Provider 构建配置、已构建的 Provider、上限与密钥来源
+/// 模型解析的结果：厂商、最终的 Provider 构建配置、已构建的 Provider 与上限
 #[derive(Clone)]
 pub struct ModelSetup {
     pub vendor: &'static baiji_ai::VendorPreset,
     pub provider_config: baiji_ai::ProviderConfig,
     pub provider: Arc<dyn baiji_ai::Provider>,
     pub limits: baiji_ai::ModelLimits,
-    /// api_key 的来源（显式配置 / 环境变量名）。
-    /// TUI 与 headless 不读它（日志里已打印），留给 serve 的 status 使用
-    #[allow(dead_code)]
-    pub key_source: String,
 }
 
 /// 配置与 Provider：resolve → 显式模型 / 端点默认模型 / 自动发现 →
@@ -127,7 +123,6 @@ pub async fn resolve_model(app_config: &AppConfig) -> Result<ModelSetup> {
         provider_config,
         provider,
         limits,
-        key_source: resolved.key_source,
     })
 }
 
@@ -673,7 +668,6 @@ mod tests {
             ),
             provider: Arc::new(StubProvider),
             limits: baiji_ai::model_limits("mock", None),
-            key_source: "test".into(),
         }
     }
 
