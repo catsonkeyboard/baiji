@@ -533,6 +533,7 @@ async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
                 "new_string": "fn a() {\n    new_call();\n    more();\n}"
             }),
             reason: None,
+            ..Default::default()
         },
         reply,
     });
@@ -558,6 +559,7 @@ async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
             tool_name: "write".to_string(),
             args: json!({"path": "big.txt", "content": content}),
             reason: None,
+            ..Default::default()
         },
         reply,
     });
@@ -576,6 +578,7 @@ async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
             tool_name: "bash".to_string(),
             args: json!({"command": "cd /tmp &&\n  make all", "run_in_background": true}),
             reason: None,
+            ..Default::default()
         },
         reply,
     });
@@ -593,6 +596,7 @@ async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
             tool_name: "mcp.fs.delete".to_string(),
             args: json!({"target": "x"}),
             reason: None,
+            ..Default::default()
         },
         reply,
     });
@@ -609,6 +613,7 @@ async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
                  justification: user asked to drop the last commit"
                     .to_string(),
             ),
+            ..Default::default()
         },
         reply,
     });

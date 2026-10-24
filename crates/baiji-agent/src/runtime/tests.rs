@@ -1348,6 +1348,46 @@ async fn test_confirmation_allow_all_skips_reprompts() {
     assert_eq!(approver.prompts.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn test_confirmation_request_carries_the_call_id() {
+    struct RecordingApprover {
+        requests: std::sync::Mutex<Vec<crate::ConfirmationRequest>>,
+    }
+
+    #[async_trait]
+    impl crate::Approver for RecordingApprover {
+        async fn confirm(
+            &self,
+            request: crate::ConfirmationRequest,
+            _cancel: &CancellationToken,
+        ) -> crate::ConfirmationDecision {
+            self.requests.lock().unwrap().push(request);
+            crate::ConfirmationDecision::Allow
+        }
+    }
+
+    let provider = MockProvider::new(Script::ToolThenAnswer {
+        tool_id: "call_42",
+        tool_name: "append",
+        args: r#"{"text":"x"}"#,
+        answer: "ok",
+    });
+    let approver = Arc::new(RecordingApprover {
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let gate = crate::ConfirmationGate::new(vec!["append".to_string()], approver.clone());
+    let runtime = runtime_with(provider).with_confirmation(gate);
+
+    let mut messages = vec![Message::user("hi")];
+    drive(&runtime, &mut messages).await;
+
+    // 审批人拿到的是正在确认的那次调用的 id（serve 据此保证 tool_started 先于审批请求）
+    let requests = approver.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].tool_name, "append");
+    assert_eq!(requests[0].call_id.as_deref(), Some("call_42"));
+}
+
 /// 前 `failures` 次调用：先流出半截文本，再以给定 HTTP 状态失败；之后正常回答
 struct FlakyProvider {
     status: u16,

@@ -21,6 +21,10 @@ pub struct ConfirmationRequest {
     pub args: Value,
     /// 升级原因（不可逆/高危命令为何必须人工确认）；None = 普通确认
     pub reason: Option<String>,
+    /// 正在确认的那次工具调用的 id（与 `AgentEvent::ToolStarted` 的 id 相同）。
+    /// runtime 确认工具调用时总会填上；其他来源的请求为 None。
+    /// `baiji serve` 据此等这次调用的 tool_started 写出之后，才把审批请求发给桌宠
+    pub call_id: Option<String>,
 }
 
 impl ConfirmationRequest {
@@ -29,6 +33,7 @@ impl ConfirmationRequest {
             tool_name: tool_name.into(),
             args,
             reason: None,
+            call_id: None,
         }
     }
 }

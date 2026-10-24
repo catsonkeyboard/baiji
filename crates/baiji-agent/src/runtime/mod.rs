@@ -795,7 +795,10 @@ impl AgentRuntime {
                     match self
                         .confirmation
                         .confirm(
-                            ConfirmationRequest::new(name, args.clone()),
+                            ConfirmationRequest {
+                                call_id: Some(tool_call.id.clone()),
+                                ..ConfirmationRequest::new(name, args.clone())
+                            },
                             cancel,
                         )
                         .await
