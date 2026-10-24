@@ -354,7 +354,13 @@ impl AgentTool for BashTool {
                 return Ok(ToolOutput::err(self.env.truncate_output(&message)));
             }
         };
-        guard.disarm();
+        // 后台任务开着：主进程正常退出后放开进程组，用户有意放到后台的进程不受影响。
+        // 后台任务关掉（serve）：没人管 `npm run dev &` 这类子进程，guard 保持武装，
+        // 函数返回时 SIGKILL 整个进程组（短命的后台子进程仍有管道宽限期把输出写完）。
+        // 用 setsid 等方式自己换了进程组 / 会话的子进程管不到（nohup 不换进程组，照杀）
+        if self.env.background_jobs {
+            guard.disarm();
+        }
 
         let (stdout, stdout_total) = finish_capture(out_buf, out_task, PIPE_DRAIN_GRACE).await;
         let (stderr, stderr_total) = finish_capture(err_buf, err_task, PIPE_DRAIN_GRACE).await;
@@ -696,6 +702,55 @@ mod tests {
         assert_eq!(out.content, BACKGROUND_DISABLED_MESSAGE);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!dir.path().join("marker").exists());
+    }
+
+    /// 进程是否还活着（kill(pid, 0) 只探测不发信号）
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        // SAFETY: 信号 0 不发送任何信号，只做存在性检查
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_background_disabled_kills_ampersand_children_on_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = ExecutionEnv::new(dir.path()).without_background_jobs();
+        let tool = BashTool::new(Arc::new(env));
+
+        // `&` 子进程在主 shell 退出时确实活着（kill -0 成功），
+        // 但命令返回后不应继续存活
+        let out = tool
+            .execute(serde_json::json!({
+                "command": "sleep 30 & echo $! > pid.txt; kill -0 $! && echo alive-before-exit"
+            }))
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("alive-before-exit"), "{}", out.content);
+
+        let pid: i32 = std::fs::read_to_string(dir.path().join("pid.txt"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // 进程组被 SIGKILL 后可能要等被收养它的进程回收，轮询最多 2 秒
+        let mut alive = true;
+        for _ in 0..40 {
+            if !pid_alive(pid) {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if alive {
+            // 失败时也别把 sleep 留在机器上
+            // SAFETY: 只给上面读到的测试子进程发 SIGKILL
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(!alive, "the `&` child {pid} outlived the command");
     }
 
     #[test]
