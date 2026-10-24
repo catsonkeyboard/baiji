@@ -183,7 +183,8 @@ pub fn build_env(
 /// 钩子 → 遥测 → Runtime → Harness（压缩、记忆、skills、system.md、项目说明、模板、遥测）。
 ///
 /// `approver` 只在 `require_confirmation_tools` 非空时用到（与原来一致）。
-/// 续会话（`opts.session` 为 Some）时会话文件不存在，返回 [`SessionNotFound`]。
+/// 续会话（`opts.session` 为 Some）时会话文件不存在，返回 [`SessionNotFound`]
+/// （在装配任何工具之前就检查）。
 pub async fn assemble(
     app_config: &AppConfig,
     model: &ModelSetup,
@@ -191,6 +192,16 @@ pub async fn assemble(
     approver: Arc<dyn baiji_agent::Approver>,
     opts: AssembleOptions,
 ) -> Result<Assembled> {
+    // ---- 续会话先确认会话文件在 ----
+    // 放在最前面：缺了就立刻失败，不白白装配工具、启动 MCP 服务（serve 的 -32004 路径）；
+    // 给出可识别的错误，不落到 load 的泛化报错
+    let sessions_dir = baiji_dir.join("sessions");
+    if let Some(session_id) = &opts.session
+        && !baiji_harness::JsonlStore::new(&sessions_dir).exists(session_id)
+    {
+        return Err(SessionNotFound(session_id.clone()).into());
+    }
+
     // ---- 执行环境与工具 ----
     let workdir: &Path = &opts.workdir;
     let env = build_env(
@@ -443,13 +454,8 @@ pub async fn assemble(
         );
     let runtime = Arc::new(runtime_builder);
 
-    let sessions_dir = baiji_dir.join("sessions");
     let mut harness = match &opts.session {
         Some(session_id) => {
-            // 会话文件不存在时给出可识别的错误（serve 据此回 -32004），不落到 load 的泛化报错
-            if !baiji_harness::JsonlStore::new(&sessions_dir).exists(session_id) {
-                return Err(SessionNotFound(session_id.clone()).into());
-            }
             info!("resuming session {session_id}");
             AgentHarness::load(runtime, sessions_dir, session_id)?
         }
@@ -779,6 +785,42 @@ mod tests {
         assert_eq!(
             err.downcast_ref::<SessionNotFound>().map(|e| e.0.as_str()),
             Some("missing_1")
+        );
+    }
+
+    /// 续一个不存在的会话要在装配工具和 MCP 之前就失败：
+    /// serve 的 -32004 路径不该白白启动 MCP 服务
+    #[tokio::test]
+    async fn test_assemble_checks_the_session_before_starting_any_mcp_server() {
+        let work = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        // 探针 MCP 服务：一旦被启动就留下标记文件
+        let marker = work.path().join("mcp-started");
+        let config = serde_json::json!({
+            "mcpServers": {
+                "probe": {
+                    "command": "sh",
+                    "args": ["-c", format!("touch '{}'", marker.display())]
+                }
+            }
+        });
+        std::fs::write(work.path().join("mcporter.json"), config.to_string()).unwrap();
+
+        let err = assemble_in(home.path(), work.path(), Some("missing_1".into()))
+            .await
+            .err()
+            .expect("a missing session must be an error");
+        assert!(err.downcast_ref::<SessionNotFound>().is_some());
+        assert!(
+            !marker.exists(),
+            "MCP server was started before the session check"
+        );
+
+        // 对照：新会话会装配 MCP，探针确实会被启动（证明上面的断言不是空转）
+        assemble_in(home.path(), work.path(), None).await.unwrap();
+        assert!(
+            marker.exists(),
+            "the probe must start when assembly proceeds"
         );
     }
 }

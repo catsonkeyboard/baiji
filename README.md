@@ -10,7 +10,7 @@
 
 
 
-![Tests](https://img.shields.io/badge/tests-710_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-779_passing-brightgreen)
 
 ---
 
@@ -49,6 +49,8 @@ baiji                 # interactive TUI (config wizard on first run)
 baiji -e "msg" --yes  # headless one-shot run (streams to stdout)
 baiji -e "msg" --plan # read-only planning run (plan mode)
 baiji --sessions      # list sessions (no API key needed)
+baiji serve           # resident mode for the desktop pet (JSON lines on stdin/stdout)
+baiji --version       # print the version (also -V)
 ```
 
 ### Configuration
@@ -95,6 +97,37 @@ Global config lives at `~/.baiji/config.json` (a template is auto-generated on f
 
 Drop an `mcporter.json` in the project root; servers are spawned as resident stdio processes speaking native MCP (JSON-RPC), initialized once and reused for every call — millisecond round-trips instead of per-call CLI cold starts. Config format is identical to Claude Code's `.mcp.json` (`mcpServers: {command, args, env}`); tools are exposed to the model as `mcp__<server>__<tool>`. Crashed servers restart lazily on the next call.
 
+### Desktop pet integration (baiji serve)
+
+`baiji serve` is a resident mode meant to be spawned by a desktop app (the desktop pet). One process serves many runs: it reads commands from stdin and writes responses and events to stdout, one JSON object per line. stdout carries protocol messages only; logs go to `~/.baiji/logs/`, fatal errors to stderr. When stdin closes, all runs are cancelled and the process exits after a short grace period (1.5 s at most).
+
+**Messages** are plain JSON lines without a `jsonrpc` field:
+
+- request: `{"id": 1, "method": "...", "params": {...}}`
+- response: `{"id": 1, "result": {...}}` or `{"id": 1, "error": {"code": -32000, "message": "..."}}`
+- notification (no `id`): `{"method": "...", "params": {...}}`
+
+**Methods** (client → baiji):
+
+| Method | Params | Result |
+|---|---|---|
+| `status` | none | `{version, vendor, model, ready, reason?}`. Reads the config only, never touches the network; `model` is `null` when it would be auto-selected |
+| `run/start` | `{runId, cwd, prompt, sessionId?, extraRoots?}` | `{sessionId}`. Streams `run/event` notifications afterwards. `sessionId` continues an existing session; `extraRoots` are extra directories allowed for this run only |
+| `run/cancel` | `{runId}` | `{cancelled}` |
+
+**`approval/request`** goes the other way (baiji → client, a request with its own `id`): `params` is `{runId, tool, summary, reason?}`. Answer with `{"id": <same id>, "result": {"decision": "allow" | "allow_all" | "deny"}}`; any other answer, including an `error` response, counts as a denial. When the run is cancelled, its pending requests are abandoned and a late answer is ignored.
+
+**`run/event`** notifications carry `{runId, event}`, where `event.type` is one of eight types: `turn_started`, `text_delta` (`text`), `text_reset` (the streamed text so far is discarded), `tool_started` (`callId`, `name`, `summary`), `tool_finished` (`callId`, `name`, `ok`, `summary`), `completed` (`answer`), `failed` (`error`) and `cancelled`. Every run ends with exactly one of `completed` / `failed` / `cancelled`, and that is its last line; the `run/start` response always comes before the run's first event. A run that cannot be prepared ends with an error response instead and sends no events.
+
+**Error codes:** `-32601` unknown method, `-32602` invalid params, `-32000` the run could not start (config or assembly failure; the message says why, in plain words), `-32004` the session does not exist.
+
+**Differences from the terminal:**
+
+- Background commands are off: `bash` has no `run_in_background` and the `jobs` tool is not registered; a background request is refused with a message telling the model to run in the foreground.
+- No plan mode and no auto-continue: a run ends when the model answers.
+- The config is read fresh every time. `status` and every `run/start` re-read `~/.baiji/config.json` (and, for runs, `<cwd>/.baiji/config.json`), so changes made in the terminal apply to the next run without a restart. A missing or broken config is reported as an error; `serve` never generates a template file. Only the model discovery result is cached in the process, keyed by vendor, endpoint, base URL, protocol, model and a hash of the API key.
+- `cwd/mcporter.json`, if present, starts its MCP servers for every run, same as launching baiji in that directory.
+
 ---
 
 ## Architecture
@@ -116,6 +149,7 @@ crates/
   baiji-tui/         Ratatui terminal UI (streaming, steering, ghost completion,
                      wizard, i18n en/zh)
 src/                 Root bin crate `baiji`: config resolution + composition root
+                     (assemble.rs: shared runtime assembly; serve/: `baiji serve`)
 ```
 
 Dependency direction: `telemetry ← ai ← agent ← tools ← harness ← {tui, bin}`; `extensions ← agent`.
@@ -158,7 +192,7 @@ Between runs, `AgentHarness` handles compaction (keep recent N turns intact, fol
 
 ```bash
 cargo build                # Build the whole workspace
-cargo test --workspace     # Run all tests (710 total, zero warnings)
+cargo test --workspace     # Run all tests (779 total, zero warnings)
 cargo test -p baiji-agent  # Test a single crate
 RUST_LOG=debug cargo run   # Debug logs → ~/.baiji/logs/ (never pollutes the project dir)
 cargo build --release      # Optimized build

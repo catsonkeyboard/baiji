@@ -7,10 +7,12 @@ A terminal AI coding agent built on a multi-crate Rust workspace: async streamin
 ```bash
 cargo build                # Build the whole workspace
 cargo run                  # Run the TUI app (default)
-cargo test --workspace     # Run all tests (710 total)
+cargo test --workspace     # Run all tests (779 total)
 baiji -e "msg" --yes      # Headless one-shot run (streams to stdout)
 baiji -e "msg" --plan     # Read-only planning run (plan mode)
 baiji --sessions          # List sessions (no API key needed)
+baiji serve               # Resident mode for the desktop pet (JSON lines on stdin/stdout)
+baiji --version           # Print the version (also -V)
 cargo test -p baiji-agent  # Test a single crate
 cargo build --release      # Optimized build
 RUST_LOG=debug cargo run   # Debug logs (written to ./logs/)
@@ -35,6 +37,7 @@ crates/
   baiji-tui/         Ratatui terminal UI (header / chat / input / status, streaming,
                      steering, floating todo panel)
 src/                 Root bin crate `baiji`: config resolution + composition
+                     (assemble.rs: shared runtime assembly; serve/: `baiji serve` resident mode)
 ```
 
 Dependency direction: telemetry ← ai ← agent ← tools ← harness ← {tui, bin}; extensions ← {agent, command-risk}. (agent never depends on command-risk: main.rs injects the risk checks into `ConfirmationGate` as closures built in baiji-extensions.) (harness depends on tools only for the shared CCR `spill_to_store` primitive — handle format must stay single-sourced so `expand` round-trips.)

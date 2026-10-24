@@ -13,6 +13,7 @@
 //! - `run/cancel` 回 `cancelled: true` 时，这次运行的终结事件一定排在这条回应之后。
 
 pub mod approver;
+pub mod backend;
 pub mod events;
 pub mod status;
 pub mod wire;
@@ -56,6 +57,19 @@ pub const INTERNAL_ERROR: &str = "baiji 内部错误";
 
 /// 审批请求等它那次调用的 tool_started 写出的上限；超时照样发出（少一条事件也不卡住运行）
 const CALL_WAIT: Duration = Duration::from_secs(2);
+
+/// `baiji serve` 的真实入口：标准输入输出 + 读真实配置的后端，直到标准输入结束。
+///
+/// 标准输出只给协议消息；日志走 tracing（写到 `~/.baiji/logs`），致命错误由调用方写标准错误
+pub async fn run(baiji_dir: std::path::PathBuf) -> anyhow::Result<()> {
+    let global = crate::config::AppConfig::default_path()?;
+    serve(
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        Arc::new(backend::ConfigBackend::new(baiji_dir, global)),
+    )
+    .await
+}
 
 /// 跑 serve 循环，直到输入结束。
 ///

@@ -9,13 +9,13 @@
 //! - `baiji`                 交互式 TUI
 //! - `baiji -e "<msg>"`      headless 执行（`--yes` 自动放行确认、`--session <id>` 续会话）
 //! - `baiji --sessions`      列出会话
+//! - `baiji serve`           给桌面程序调用的常驻模式（标准输入输出，按行 JSON）
+//! - `baiji -V|--version`    打印版本
 
 mod assemble;
 mod cli;
 mod config;
 mod headless;
-// 入口在 A7 接上后去掉
-#[allow(dead_code)]
 mod serve;
 
 use anyhow::{Context, Result};
@@ -29,6 +29,10 @@ async fn main() -> Result<()> {
         print!("{}", cli::USAGE);
         return Ok(());
     }
+    if options.version {
+        println!("baiji {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
 
     let baiji_dir = dirs::home_dir()
         .context("无法获取用户主目录")?
@@ -39,6 +43,11 @@ async fn main() -> Result<()> {
     // --sessions：无需 Provider/密钥，直接读存储（不创建新会话）
     if options.list_sessions {
         return headless::print_sessions(&baiji_dir.join("sessions"));
+    }
+
+    // serve：常驻模式，配置每次运行时现读（不生成模板），标准输出只写协议消息
+    if options.serve {
+        return serve::run(baiji_dir).await;
     }
 
     // ---- 配置与 Provider ----

@@ -17,6 +17,10 @@ pub struct CliOptions {
     pub plan: bool,
     /// `-h/--help`
     pub help: bool,
+    /// `serve`：给桌面程序调用的常驻模式（只认第一个参数）
+    pub serve: bool,
+    /// `-V/--version`：打印版本后退出
+    pub version: bool,
 }
 
 pub const USAGE: &str = "\
@@ -28,8 +32,10 @@ baiji — 终端 AI coding agent
   baiji -e \"<消息>\" --session <id>
                                在指定历史会话上继续
   baiji --sessions             列出全部会话
+  baiji serve                  给桌面程序调用的常驻模式（标准输入输出，按行 JSON）
   baiji -e \"<消息>\" --plan     只读规划模式（给出计划，不改文件；亦可直接进 TUI）
   baiji -h | --help            本帮助
+  baiji -V | --version         打印版本
 
 选项:
   -e, --exec <msg>     headless 执行的消息
@@ -43,11 +49,16 @@ baiji — 终端 AI coding agent
 
 /// 解析参数（未知参数忽略，保持前向兼容）
 pub fn parse(args: &[String]) -> CliOptions {
-    let mut opts = CliOptions::default();
+    // serve 是子命令，只认第一个参数：`-e serve` 里的 serve 是消息正文，不是子命令
+    let mut opts = CliOptions {
+        serve: args.first().is_some_and(|a| a == "serve"),
+        ..CliOptions::default()
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => opts.help = true,
+            "-V" | "--version" => opts.version = true,
             "--sessions" | "--list-sessions" => opts.list_sessions = true,
             "-y" | "--yes" => opts.yes = true,
             "--continue-until-done" => opts.continue_until_done = true,
@@ -136,6 +147,23 @@ mod tests {
         assert!(opts.plan);
         assert_eq!(opts.exec.as_deref(), Some("先规划"));
         assert!(!parse(&args(&["-e", "x"])).plan);
+    }
+
+    #[test]
+    fn test_parse_serve_only_as_first_argument() {
+        assert!(parse(&args(&["serve"])).serve);
+        assert!(!parse(&args(&["-e", "serve"])).serve);
+        assert_eq!(
+            parse(&args(&["-e", "serve"])).exec.as_deref(),
+            Some("serve")
+        );
+        assert!(!parse(&args(&["--yes", "serve"])).serve);
+    }
+
+    #[test]
+    fn test_parse_version() {
+        assert!(parse(&args(&["--version"])).version);
+        assert!(parse(&args(&["-V"])).version);
     }
 
     #[test]
