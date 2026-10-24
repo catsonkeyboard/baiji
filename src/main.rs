@@ -14,6 +14,9 @@ mod assemble;
 mod cli;
 mod config;
 mod headless;
+// 入口在 A7 接上后去掉
+#[allow(dead_code)]
+mod serve;
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
