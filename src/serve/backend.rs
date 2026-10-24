@@ -98,6 +98,13 @@ impl Backend for ConfigBackend {
         let project = start.cwd.join(".baiji").join("config.json");
         let cfg =
             load_checked(&self.global, Some(&project), &real_env).map_err(anyhow::Error::msg)?;
+        // 续会话先确认会话文件在：缺了就立刻失败，不去联网发现模型、也不动模型缓存
+        // （assemble 里还有一道同样的检查，那是 TUI 之外的兜底）
+        if let Some(session_id) = &start.session_id
+            && !baiji_harness::JsonlStore::new(self.baiji_dir.join("sessions")).exists(session_id)
+        {
+            return Err(assemble::SessionNotFound(session_id.clone()).into());
+        }
         let model = self.model_for(&cfg).await?;
         let assembled = assemble::assemble(
             &cfg,
@@ -267,5 +274,37 @@ mod tests {
         // serve 靠这个类型回 -32004
         let missing = err.downcast_ref::<crate::assemble::SessionNotFound>();
         assert_eq!(missing.map(|e| e.0.as_str()), Some("gone_1"));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_checks_the_session_before_resolving_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("config.json");
+        // 没写 model 且地址不通：真要解析模型就得走自动发现，错误会是「模型自动发现失败」
+        std::fs::write(
+            &global,
+            r#"{"vendor":"glm","api_key":"sk","base_url":"http://127.0.0.1:9"}"#,
+        )
+        .unwrap();
+        let backend = ConfigBackend::new(dir.path().into(), global);
+        let start = RunStart {
+            run_id: "r1".into(),
+            cwd: dir.path().into(),
+            prompt: "hi".into(),
+            session_id: Some("gone_2".into()),
+            extra_roots: vec![],
+        };
+        let started = std::time::Instant::now();
+        let err = backend
+            .prepare(&start, Arc::new(baiji_agent::AutoApprover))
+            .await
+            .err()
+            .expect("a missing session must be an error");
+        // 错误是会话不存在，不是模型发现失败
+        let missing = err.downcast_ref::<crate::assemble::SessionNotFound>();
+        assert_eq!(missing.map(|e| e.0.as_str()), Some("gone_2"), "{err}");
+        // 立刻返回，模型缓存也没被碰
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(backend.cache.try_lock().unwrap().is_none());
     }
 }
