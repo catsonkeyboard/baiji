@@ -78,6 +78,11 @@ impl JsonlStore {
         self.dir.join(format!("{safe}.jsonl"))
     }
 
+    /// 会话文件是否存在（ID 先做和 `file_path` 一样的过滤，路径穿越写法一律不存在）
+    pub fn exists(&self, session_id: &str) -> bool {
+        self.file_path(session_id).is_file()
+    }
+
     /// 追加一条记录（同步小写入，O(1)）。
     ///
     /// 整行（含换行）一次 `write_all` 写出并 fsync，尽量避免崩溃留下半行；
@@ -247,6 +252,24 @@ fn read_meta(path: &std::path::Path) -> Option<SessionMeta> {
 mod tests {
     use super::*;
     use baiji_ai::Role;
+
+    #[test]
+    fn test_exists_reports_written_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(dir.path());
+        let session = crate::session::Session::new(None);
+        store
+            .append(
+                &session.meta.id,
+                &Record::Started {
+                    meta: session.meta.clone(),
+                },
+            )
+            .unwrap();
+        assert!(store.exists(&session.meta.id));
+        assert!(!store.exists("nope_1"));
+        assert!(!store.exists("../etc/passwd"));
+    }
 
     #[test]
     fn test_append_load_roundtrip() {
