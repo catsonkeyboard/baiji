@@ -11,6 +11,10 @@ use std::path::Path;
 pub const ENV_HINT: &str =
     "。在 ~/.baiji/config.json 里直接写密钥，或用 launchctl setenv 设置后重启桌宠";
 
+/// 厂商不能自动选模型、配置里又没写模型时的原因
+const NO_MODEL_REASON: &str =
+    "baiji 没有配置模型：这个厂商不能自动选择模型，请在 ~/.baiji/config.json 里写上 model";
+
 /// `status` 方法的返回内容
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusInfo {
@@ -62,7 +66,7 @@ impl Failure {
     }
 }
 
-/// 按顺序做五项检查，成功时返回（必要时补上了环境变量里密钥的）配置
+/// 按顺序做六项检查，成功时返回（必要时补上了环境变量里密钥的）配置
 fn check(
     global: &Path,
     project: Option<&Path>,
@@ -81,8 +85,10 @@ fn check(
 
     // 3. 密钥写成了没展开的环境变量：从访达打开的桌宠读不到终端里的环境变量
     if let Some(key) = cfg.api_key.as_deref().filter(|k| k.trim().starts_with('$')) {
+        // 只显示变量引用本身，不把整段原文（可能带着紧跟其后的明文）露到界面上
+        let var = env_ref_token(key);
         let reason =
-            format!("baiji 的密钥写的是环境变量 {key}，从访达打开的桌宠读不到它{ENV_HINT}");
+            format!("baiji 的密钥写的是环境变量 {var}，从访达打开的桌宠读不到它{ENV_HINT}");
         return Err(Failure::with_config(reason, cfg));
     }
 
@@ -109,7 +115,39 @@ fn check(
             cfg,
         ));
     }
+
+    // 6. 厂商不能自动选模型，配置和所选端点又都没给模型：运行时一定选不出来
+    if let Some(vendor) = baiji_ai::find_vendor(&cfg.vendor)
+        && cannot_pick_model(vendor, &cfg)
+    {
+        return Err(Failure::with_config(NO_MODEL_REASON.to_string(), cfg));
+    }
     Ok(cfg)
+}
+
+/// 密钥开头的环境变量引用：`$NAME`（`$` 加字母数字下划线）或 `${NAME}`（到第一个 `}`，含它）。
+/// 调用方保证 `key`（去掉首尾空白后）以 `$` 开头；`${` 没有闭合的 `}` 时只取 `${` 后的变量名字符。
+fn env_ref_token(key: &str) -> &str {
+    let key = key.trim();
+    // 从头数起连续的变量名字符（字母数字下划线）占多少字节
+    let name_len = |s: &str| {
+        s.char_indices()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+            .map_or(s.len(), |(i, _)| i)
+    };
+    match key.strip_prefix("${") {
+        Some(braced) => match braced.find('}') {
+            Some(close) => &key[..2 + close + 1],
+            None => &key[..2 + name_len(braced)],
+        },
+        // 以 `$` 开头（1 字节）
+        None => &key[..1 + name_len(&key[1..])],
+    }
+}
+
+/// 这个厂商不能自动发现模型，而配置（含所选端点的默认模型）里也没有模型
+fn cannot_pick_model(vendor: &baiji_ai::VendorPreset, cfg: &AppConfig) -> bool {
+    !vendor.model_discovery && model_of(cfg).is_none()
 }
 
 /// 读全局配置（+ 可选的项目配置），判断能否运行；Err 是给人看的原因（中文）。
@@ -224,6 +262,55 @@ mod tests {
     }
 
     #[test]
+    fn test_unexpanded_env_key_shows_only_the_variable_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for (key, shown, hidden) in [
+            (
+                "$BAIJI_SURELY_UNSET_VAR-suffix",
+                "$BAIJI_SURELY_UNSET_VAR",
+                "-suffix",
+            ),
+            (
+                "${BAIJI_SURELY_UNSET_VAR}-suffix",
+                "${BAIJI_SURELY_UNSET_VAR}",
+                "-suffix",
+            ),
+            (
+                "  $BAIJI_SURELY_UNSET_VAR sk-plain-text",
+                "$BAIJI_SURELY_UNSET_VAR",
+                "sk-plain-text",
+            ),
+        ] {
+            let path = write(
+                dir.path(),
+                &format!(r#"{{"vendor":"glm","api_key":"{key}"}}"#),
+            );
+            let s = status_of(&path, None, &none);
+            assert!(!s.ready);
+            let reason = s.reason.unwrap();
+            assert!(
+                reason.contains(&format!("环境变量 {shown}，")),
+                "key {key:?}: {reason}"
+            );
+            assert!(!reason.contains(hidden), "key {key:?}: {reason}");
+            assert!(reason.ends_with(ENV_HINT), "key {key:?}: {reason}");
+        }
+    }
+
+    #[test]
+    fn test_env_ref_token_edge_cases() {
+        assert_eq!(env_ref_token("$"), "$");
+        assert_eq!(env_ref_token("$-x"), "$");
+        assert_eq!(env_ref_token("${}x"), "${}");
+        // 没有闭合的 `}`：只取变量名字符
+        assert_eq!(env_ref_token("${FOO-oops"), "${FOO");
+        assert_eq!(env_ref_token("$A_b9"), "$A_b9");
+        // 变量名只认 ASCII 字母数字下划线
+        assert_eq!(env_ref_token("$KEY密钥"), "$KEY");
+        assert_eq!(env_ref_token("${密}后面"), "${密}");
+    }
+
+    #[test]
     fn test_missing_key_names_the_vendor_env_var() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), r#"{"vendor":"glm"}"#);
@@ -319,6 +406,53 @@ mod tests {
             r#"{"vendor":"kimi","endpoint":"coding","model":"k2","api_key":"sk"}"#,
         );
         assert_eq!(status_of(&path, None, &none).model.as_deref(), Some("k2"));
+    }
+
+    /// 测试专用：目前内置预设的 model_discovery 全是 true，没法用真实厂商走到
+    /// "不能自动选模型"这条分支，所以自己造一个不支持发现的预设
+    static NO_DISCOVERY: baiji_ai::VendorPreset = baiji_ai::VendorPreset {
+        id: "no-discovery",
+        display_name: "No Discovery",
+        protocol: baiji_ai::Protocol::OpenAIChat,
+        base_url: "http://127.0.0.1:9",
+        variants: &[],
+        api_key_env: "NO_DISCOVERY_KEY",
+        model_discovery: false,
+        default_model: None,
+        model_hints: &[],
+        aliases: &[],
+    };
+
+    #[test]
+    fn test_cannot_pick_model_when_discovery_is_off_and_no_model_is_set() {
+        let cfg = |json: &str| serde_json::from_str::<AppConfig>(json).unwrap();
+        // 不支持发现 + 没写模型 → 选不出来
+        assert!(cannot_pick_model(
+            &NO_DISCOVERY,
+            &cfg(r#"{"vendor":"glm"}"#)
+        ));
+        assert!(cannot_pick_model(
+            &NO_DISCOVERY,
+            &cfg(r#"{"vendor":"glm","model":"  "}"#)
+        ));
+        // 写了模型就行
+        assert!(!cannot_pick_model(
+            &NO_DISCOVERY,
+            &cfg(r#"{"vendor":"glm","model":"glm-4.6"}"#)
+        ));
+        // 支持发现的厂商：没写模型也能在运行时选
+        let glm = baiji_ai::find_vendor("glm").unwrap();
+        assert!(glm.model_discovery);
+        assert!(!cannot_pick_model(glm, &cfg(r#"{"vendor":"glm"}"#)));
+        // 端点自带默认模型（kimi coding）算有模型
+        let kimi = baiji_ai::find_vendor("kimi").unwrap();
+        let kimi_cfg = cfg(r#"{"vendor":"kimi","endpoint":"coding"}"#);
+        assert!(!cannot_pick_model(kimi, &kimi_cfg));
+        // 原因文案是约定好的
+        assert_eq!(
+            NO_MODEL_REASON,
+            "baiji 没有配置模型：这个厂商不能自动选择模型，请在 ~/.baiji/config.json 里写上 model"
+        );
     }
 
     #[test]
