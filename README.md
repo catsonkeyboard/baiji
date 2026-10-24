@@ -99,7 +99,7 @@ Drop an `mcporter.json` in the project root; servers are spawned as resident std
 
 ### Desktop pet integration (baiji serve)
 
-`baiji serve` is a resident mode meant to be spawned by a desktop app (the desktop pet). One process serves many runs: it reads commands from stdin and writes responses and events to stdout, one JSON object per line. stdout carries protocol messages only; logs go to `~/.baiji/logs/`, fatal errors to stderr. When stdin closes, all runs are cancelled and the process exits after a short grace period (1.5 s at most).
+`baiji serve` is a resident mode meant to be spawned by a desktop app (the desktop pet). One process serves many runs: it reads commands from stdin and writes responses and events to stdout, one JSON object per line. stdout carries protocol messages only; logs go to `~/.baiji/logs/`, fatal errors to stderr. When stdin closes, all runs are cancelled and the process exits after a short grace period (1.5 s at most); runs that are still stuck after the grace period are abandoned without a terminal event.
 
 **Messages** are plain JSON lines without a `jsonrpc` field:
 
@@ -117,13 +117,15 @@ Drop an `mcporter.json` in the project root; servers are spawned as resident std
 
 **`approval/request`** goes the other way (baiji → client, a request with its own `id`): `params` is `{runId, tool, summary, reason?}`. Answer with `{"id": <same id>, "result": {"decision": "allow" | "allow_all" | "deny"}}`; any other answer, including an `error` response, counts as a denial. When the run is cancelled, its pending requests are abandoned and a late answer is ignored.
 
-**`run/event`** notifications carry `{runId, event}`, where `event.type` is one of eight types: `turn_started`, `text_delta` (`text`), `text_reset` (the streamed text so far is discarded), `tool_started` (`callId`, `name`, `summary`), `tool_finished` (`callId`, `name`, `ok`, `summary`), `completed` (`answer`), `failed` (`error`) and `cancelled`. Every run ends with exactly one of `completed` / `failed` / `cancelled`, and that is its last line; the `run/start` response always comes before the run's first event. A run that cannot be prepared ends with an error response instead and sends no events.
+**`run/event`** notifications carry `{runId, event}`, where `event.type` is one of eight types: `turn_started`, `text_delta` (`text`), `text_reset` (the streamed text so far is discarded), `tool_started` (`callId`, `name`, `summary`), `tool_finished` (`callId`, `name`, `ok`, `summary`), `completed` (`answer`), `failed` (`error`) and `cancelled`. Every run ends with exactly one of `completed` / `failed` / `cancelled`, and that is its last line; the `run/start` response always comes before the run's first event. A run that cannot be prepared ends with an error response instead and sends no events. The one exception is a run abandoned at shutdown (see above), which gets no terminal event.
+
+**Summaries** (`summary` in `tool_started`, `tool_finished` and `approval/request`) are a single line: the first non-empty line of the tool's main argument (or of its output for `tool_finished`), cut at 120 characters. When anything was left out — later non-empty lines, or the rest of an over-long first line — the summary ends with `…`, so it is at most 121 characters.
 
 **Error codes:** `-32601` unknown method, `-32602` invalid params, `-32000` the run could not start (config or assembly failure; the message says why, in plain words), `-32004` the session does not exist.
 
 **Differences from the terminal:**
 
-- Background commands are off: `bash` has no `run_in_background` and the `jobs` tool is not registered; a background request is refused with a message telling the model to run in the foreground.
+- Background jobs are off: `bash` has no `run_in_background` parameter and the `jobs` tool is not registered (a background request is still refused with a message telling the model to run in the foreground). Processes started with `&` inside a command are killed when the command returns: the whole process group gets `SIGKILL`. A command that moves itself out of the group (for example with `setsid`) can still escape.
 - No plan mode and no auto-continue: a run ends when the model answers.
 - The config is read fresh every time. `status` and every `run/start` re-read `~/.baiji/config.json` (and, for runs, `<cwd>/.baiji/config.json`), so changes made in the terminal apply to the next run without a restart. A missing or broken config is reported as an error; `serve` never generates a template file. Only the model discovery result is cached in the process, keyed by vendor, endpoint, base URL, protocol, model and a hash of the API key.
 - `cwd/mcporter.json`, if present, starts its MCP servers for every run, same as launching baiji in that directory.
