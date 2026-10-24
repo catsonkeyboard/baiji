@@ -7,6 +7,7 @@
 //!
 //! id 可以是数字，也可以是字符串。本模块只做纯函数的解析与编码，不碰 I/O。
 
+use super::images::IMAGE_TYPES;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -177,15 +178,51 @@ pub fn parse_run_start(params: &Value) -> Result<RunStart, String> {
         Some(other) => return Err(extra_roots_error(other)),
     };
 
+    let images = match params.get("images") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                // 报错里放那一项的 path；没有 path 时放整一项
+                parse_image_ref(item).ok_or_else(|| images_error(item.get("path").unwrap_or(item)))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        // 不是数组时没有「那一项」，把整个值放进报错
+        Some(other) => return Err(images_error(other)),
+    };
+
     Ok(RunStart {
         run_id,
         cwd,
         prompt,
         session_id,
         extra_roots,
-        // `images` 参数的解析与校验在后面的任务里加，这里先当作没有
-        images: Vec::new(),
+        images,
     })
+}
+
+/// `images` 的一项：`{path, mimeType}`，路径是已存在的绝对路径文件，类型在支持的图片类型里。
+/// 只看文件在不在、类型对不对；大小和能不能读到 `run/start` 的运行任务里读文件时才知道
+fn parse_image_ref(item: &Value) -> Option<ImageRef> {
+    let path = Path::new(item.get("path")?.as_str()?);
+    let mime_type = item.get("mimeType")?.as_str()?;
+    (path.is_absolute() && path.is_file() && IMAGE_TYPES.contains(&mime_type)).then(|| ImageRef {
+        path: path.to_path_buf(),
+        mime_type: mime_type.to_string(),
+    })
+}
+
+/// `images` 的报错：字符串原样给出，其他类型给 JSON 写法
+fn images_error(shown: &Value) -> String {
+    let shown = match shown.as_str() {
+        Some(s) => s.to_string(),
+        None => shown.to_string(),
+    };
+    // 类型列表要和 images::IMAGE_TYPES 保持一致
+    format!(
+        "images must be existing absolute files of type image/png, image/jpeg, image/gif \
+         or image/webp: {shown}"
+    )
 }
 
 /// `extraRoots` 的报错：字符串原样给出，其他类型给 JSON 写法
@@ -381,6 +418,101 @@ mod tests {
             parse_run_start(&json!({"runId": "r", "cwd": file.to_str().unwrap(), "prompt": "p"}))
                 .unwrap_err(),
             "cwd must be an existing absolute directory"
+        );
+    }
+
+    #[test]
+    fn test_parse_run_start_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let png = dir.path().join("a.png");
+        std::fs::write(&png, b"foo").unwrap();
+        let png_str = png.to_str().unwrap();
+        let with = |images: Value| {
+            parse_run_start(&json!({"runId": "r", "cwd": cwd, "prompt": "p", "images": images}))
+        };
+        let refuse = |path: &str| {
+            format!(
+                "images must be existing absolute files of type image/png, image/jpeg, \
+                 image/gif or image/webp: {path}"
+            )
+        };
+
+        // 合法：路径和类型原样进到 RunStart
+        let ok = with(json!([{"path": png_str, "mimeType": "image/png"}])).unwrap();
+        assert_eq!(
+            ok.images,
+            vec![ImageRef {
+                path: png.clone(),
+                mime_type: "image/png".into()
+            }]
+        );
+        // 四种类型都收
+        for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+            assert_eq!(
+                with(json!([{"path": png_str, "mimeType": mime}]))
+                    .unwrap()
+                    .images[0]
+                    .mime_type,
+                mime
+            );
+        }
+
+        // 没有 images 键、null、空数组都是没有图片
+        let params = json!({"runId": "r", "cwd": cwd, "prompt": "p"});
+        assert!(parse_run_start(&params).unwrap().images.is_empty());
+        assert!(with(Value::Null).unwrap().images.is_empty());
+        assert!(with(json!([])).unwrap().images.is_empty());
+
+        // 相对路径、目录、不存在、类型不对：报那一项的 path
+        assert_eq!(
+            with(json!([{"path": "a.png", "mimeType": "image/png"}])).unwrap_err(),
+            refuse("a.png")
+        );
+        assert_eq!(
+            with(json!([{"path": cwd, "mimeType": "image/png"}])).unwrap_err(),
+            refuse(cwd)
+        );
+        let gone = dir.path().join("gone.png");
+        assert_eq!(
+            with(json!([{"path": gone.to_str().unwrap(), "mimeType": "image/png"}])).unwrap_err(),
+            refuse(gone.to_str().unwrap())
+        );
+        assert_eq!(
+            with(json!([{"path": png_str, "mimeType": "image/bmp"}])).unwrap_err(),
+            refuse(png_str)
+        );
+        // 缺 mimeType 或类型不是字符串
+        assert_eq!(
+            with(json!([{"path": png_str}])).unwrap_err(),
+            refuse(png_str)
+        );
+        assert_eq!(
+            with(json!([{"path": png_str, "mimeType": 3}])).unwrap_err(),
+            refuse(png_str)
+        );
+
+        // 好图后面跟一张坏图：报坏的那张
+        assert_eq!(
+            with(json!([
+                {"path": png_str, "mimeType": "image/png"},
+                {"path": "rel.jpg", "mimeType": "image/jpeg"},
+            ]))
+            .unwrap_err(),
+            refuse("rel.jpg")
+        );
+
+        // 不是数组、项不是对象、path 不是字符串：字符串原样给出，其他给 JSON 写法
+        assert_eq!(with(json!("x.png")).unwrap_err(), refuse("x.png"));
+        assert_eq!(
+            with(json!({"path": png_str})).unwrap_err(),
+            refuse(&json!({"path": png_str}).to_string())
+        );
+        assert_eq!(with(json!(["x.png"])).unwrap_err(), refuse("x.png"));
+        assert_eq!(with(json!([{"path": 5}])).unwrap_err(), refuse("5"));
+        assert_eq!(
+            with(json!([{"mimeType": "image/png"}])).unwrap_err(),
+            refuse(r#"{"mimeType":"image/png"}"#)
         );
     }
 }

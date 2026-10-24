@@ -7,7 +7,7 @@ A terminal AI coding agent built on a multi-crate Rust workspace: async streamin
 ```bash
 cargo build                # Build the whole workspace
 cargo run                  # Run the TUI app (default)
-cargo test --workspace     # Run all tests (779 total)
+cargo test --workspace     # Run all tests (826 total)
 baiji -e "msg" --yes      # Headless one-shot run (streams to stdout)
 baiji -e "msg" --plan     # Read-only planning run (plan mode)
 baiji --sessions          # List sessions (no API key needed)
@@ -44,13 +44,14 @@ Dependency direction: telemetry ← ai ← agent ← tools ← harness ← {tui,
 
 ## Configuration (two-scope, pi-style layered settings)
 
-**Global**: `~/.baiji/config.json` (auto-generated template on first run). **Project** (optional): `./.baiji/config.json` — deep-merged over global (objects merge recursively, arrays/scalars replace, project wins), then env-var overrides apply. Project scope is whitelist-limited for security: only `model` / `max_tokens` / `max_turns` / `llm_compaction` / `compaction` / `retry` / `ui` / `policy.{max_tool_output_bytes, bash_timeout_secs, compression_enabled, verbosity_steer}` are honored; `api_key` / `vendor` / `endpoint` / `base_url` / `protocol` (a hostile repo could redirect the global key to an arbitrary server) and `policy.{allowed_paths, require_confirmation_tools}` (a hostile repo could open the sandbox / drop HITL) are global-only — violations are dropped with a warning. Unknown fields warn and are ignored.
+**Global**: `~/.baiji/config.json` (auto-generated template on first run). **Project** (optional): `./.baiji/config.json` — deep-merged over global (objects merge recursively, arrays/scalars replace, project wins), then env-var overrides apply. Project scope is whitelist-limited for security: only `model` / `vision_model` / `max_tokens` / `max_turns` / `llm_compaction` / `compaction` / `retry` / `ui` / `policy.{max_tool_output_bytes, bash_timeout_secs, compression_enabled, verbosity_steer}` are honored; `api_key` / `vendor` / `endpoint` / `base_url` / `protocol` (a hostile repo could redirect the global key to an arbitrary server) and `policy.{allowed_paths, require_confirmation_tools}` (a hostile repo could open the sandbox / drop HITL) are global-only — violations are dropped with a warning. Unknown fields warn and are ignored.
 
 ```json
 {
   "vendor": "glm",
   "api_key": "$ZHIPU_API_KEY",
   "model": null,
+  "vision_model": null,
   "protocol": null,
   "base_url": null,
   "max_tokens": 4096,
@@ -88,6 +89,8 @@ Dependency direction: telemetry ← ai ← agent ← tools ← harness ← {tui,
 ```
 
 - Only `vendor` + API key are required; `model` is auto-discovered from the vendor's models API when omitted (first entry is used; set it explicitly to pin).
+- `vision_model` (optional, same vendor as `model`, e.g. GLM `"glm-4.6v"`; blank counts as unset) is used by `baiji serve` only: a `run/start` that carries `images` swaps `model` for it for the whole run, tool loop included (`serve/backend.rs::config_for_run`), and fails with `-32000` (`NO_VISION_MODEL`) when it is unset; runs without images keep `model`, so a follow-up question is back on `model`. Project-scope-allowed like `model`, with one catch: `status` (what the desktop pet reads to decide whether to send images) looks at the global `~/.baiji/config.json` only, so a `vision_model` set only in a project `.baiji/config.json` is not reported in `visionModel` and the pet will not send images for it.
+- `run/start` images (`serve/images.rs`): `images: [{path, mimeType}]` is validated in `wire::parse_run_start` (existing absolute file, `image/png|jpeg|gif|webp`), then read in the run task **before** `prepare` (`load_images` on a blocking thread; ≤ 20 MB by file size, also enforced while reading) — a failure answers `-32602` with no session and no `run/event`. Images go to the model via `AgentHarness::run_with_images` for that turn only; the user text that is persisted is the prompt plus one `[图片：<file name>]` line per image (`input_with_placeholders`), and `Message.images` is `#[serde(skip)]` and cleared after the run, so no image data reaches the session file or later runs.
 - `thinking` sets the reasoning level: `"minimal"` / `"low"` / `"medium"` / `"high"` (null/absent = off). Request-level field mapped per protocol — Anthropic `thinking: {type: enabled, budget_tokens}` (1024/4096/8192/16384, max_tokens auto-raised to budget+1024 when needed), OpenAI Chat `reasoning_effort`, OpenAI Responses `reasoning.effort`. Hot-swappable in the TUI via `/thinking <level|off>` (persisted to the config, next request生效); project-scope-allowed like `max_tokens`.
 - `api_key` supports `$ENV_VAR` / `${ENV_VAR}`; if omitted, the vendor's recommended env var is read (see below). Undefined vars are kept literally.
 - `endpoint` selects a vendor endpoint variant (default `"api"` = pay-per-use). Coding Plan subscriptions must use their dedicated endpoints — GLM: `"anthropic"` (`/api/anthropic`, Anthropic protocol) / `"coding"` (`/api/coding/paas/v4`, OpenAI Chat) / `"responses"` (`/api/v1`, OpenAI Responses); deepseek/kimi/minimax/mimo/bailian: `"anthropic"` (verified Anthropic-compatible endpoints). Unknown endpoint names fail fast with the available list.

@@ -3,12 +3,12 @@
 //! 结构：
 //! - 一个写任务独占输出，所有回应、通知、审批请求都经同一个 outbox 发出，顺序即发送顺序；
 //! - 读循环逐行分发请求，自己从不等待某次运行；
-//! - 每次 `run/start` 一个任务：准备 → 回 sessionId → 跑 harness → 发出恰好一个终结事件；
+//! - 每次 `run/start` 一个任务：读图片 → 准备 → 回 sessionId → 跑 harness → 发出恰好一个终结事件；
 //! - 输入结束时取消全部运行，最多等 [`SHUTDOWN_GRACE`]，写完剩下的行后返回。
 //!
 //! 对端能依赖的顺序：
 //! - `run/start` 的回应排在这次运行的所有 `run/event` 之前；
-//! - 终结事件（或准备失败时的错误回应）是这次运行的最后一行；它发出时运行已经注销，
+//! - 终结事件（或读图片、准备失败时的错误回应）是这次运行的最后一行；它发出时运行已经注销，
 //!   同一个 runId 可以马上再用，会话文件也已经写完（运行中 panic 除外：
 //!   此时发出的是顶替的 failed，会话文件可能停在写到一半的状态）；
 //! - `run/cancel` 回 `cancelled: true` 时，这次运行的终结事件一定排在这条回应之后。
@@ -16,6 +16,7 @@
 pub mod approver;
 pub mod backend;
 pub mod events;
+pub mod images;
 pub mod status;
 pub mod wire;
 
@@ -305,8 +306,25 @@ impl Server {
         self.finish(&start.run_id, serial, last_line);
     }
 
-    /// 准备并跑完这次运行，返回它的最后一行：准备失败时是错误回应，否则是终结事件
+    /// 读图片、准备并跑完这次运行，返回它的最后一行：读图片或准备失败时是错误回应，否则是终结事件
     async fn drive(&self, id: &Value, start: &RunStart, cancel: &CancellationToken) -> String {
+        // 图片先于准备读好：读不到、太大都当作参数错误，不建会话，也不发任何 run/event。
+        // 读文件放到阻塞线程上，不占着异步线程
+        let images = if start.images.is_empty() {
+            Vec::new()
+        } else {
+            let refs = start.images.clone();
+            match tokio::task::spawn_blocking(move || images::load_images(&refs)).await {
+                Ok(Ok(parts)) => parts,
+                Ok(Err(message)) => {
+                    return wire::error_response(id, wire::INVALID_PARAMS, &message);
+                }
+                Err(_) => {
+                    warn!("reading the images of run {} panicked", start.run_id);
+                    return wire::error_response(id, wire::RUN_START_FAILED, INTERNAL_ERROR);
+                }
+            }
+        };
         // 转发方写出 tool_started 后登记调用 id，审批人等到登记才发 approval/request
         let started = Arc::new(StartedCalls::default());
         let approver = Arc::new(OrderedApprover::new(
@@ -340,7 +358,7 @@ impl Server {
             json!({ "type": "cancelled" })
         } else {
             // panic 时转发也一起丢弃，留着的终结事件不会发出，由这里的 failed 顶替
-            AssertUnwindSafe(self.run_harness(&mut harness, start, cancel, &started))
+            AssertUnwindSafe(self.run_harness(&mut harness, start, images, cancel, &started))
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| {
@@ -351,18 +369,23 @@ impl Server {
         run_event_line(&start.run_id, terminal)
     }
 
-    /// 跑 harness，同时把事件转发出去；返回这次运行唯一的终结事件
+    /// 跑 harness，同时把事件转发出去；返回这次运行唯一的终结事件。
+    ///
+    /// 提问后面接上每张图的占位行，会话里留下的就是这段文字；图片本身只随这一轮发给模型。
+    /// 没有图片时和 `harness.run(prompt, …)` 完全一样
     async fn run_harness(
         &self,
         harness: &mut AgentHarness,
         start: &RunStart,
+        images: Vec<baiji_ai::ImagePart>,
         cancel: &CancellationToken,
         started: &StartedCalls,
     ) -> Value {
         let (tx, rx) = mpsc::unbounded_channel();
+        let input = images::input_with_placeholders(&start.prompt, &start.images);
         let run = async move {
             let result = harness
-                .run(start.prompt.clone(), &tx, cancel, &SteeringQueue::new())
+                .run_with_images(input, images, &tx, cancel, &SteeringQueue::new())
                 .await;
             // 发送端释放后转发才会结束（harness 返回前已把事件全部交给 tx）
             drop(tx);
@@ -465,7 +488,7 @@ mod tests {
     use crate::assemble::SessionNotFound;
     use async_trait::async_trait;
     use baiji_agent::{AgentRuntime, AgentTool, ConfirmationGate, ToolOutput, ToolRegistry};
-    use baiji_ai::{ChatRequest, ChatResponse, Protocol, Provider, StreamChunk};
+    use baiji_ai::{ChatRequest, ChatResponse, Protocol, Provider, Role, StreamChunk};
     use baiji_harness::{AgentHarness, JsonlStore};
     use futures::StreamExt as _;
     use futures::stream::BoxStream;
@@ -491,14 +514,24 @@ mod tests {
         note: bool,
         panic: bool,
         calls: AtomicU32,
+        /// 每次请求里最后一条用户消息（模型这一轮看到的提问和图片）
+        seen: Arc<Mutex<Vec<SeenUser>>>,
+    }
+
+    /// 模型看到的一条用户消息：文字，以及每张图片的 (MIME 类型, base64)
+    #[derive(Debug, Clone, PartialEq)]
+    struct SeenUser {
+        content: String,
+        images: Vec<(String, String)>,
     }
 
     impl ScriptProvider {
-        fn new(prompt: &str) -> Self {
+        fn new(prompt: &str, seen: Arc<Mutex<Vec<SeenUser>>>) -> Self {
             Self {
                 note: prompt.contains("note"),
                 panic: prompt.contains("panic"),
                 calls: AtomicU32::new(0),
+                seen,
             }
         }
     }
@@ -510,8 +543,18 @@ mod tests {
         }
         async fn chat_stream(
             &self,
-            _: ChatRequest,
+            request: ChatRequest,
         ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamChunk>>> {
+            if let Some(user) = request.messages.iter().rev().find(|m| m.role == Role::User) {
+                self.seen.lock().unwrap().push(SeenUser {
+                    content: user.content.clone(),
+                    images: user
+                        .images
+                        .iter()
+                        .map(|i| (i.mime_type.clone(), i.data.to_string()))
+                        .collect(),
+                });
+            }
             if self.panic {
                 panic!("scripted provider panic");
             }
@@ -581,6 +624,7 @@ mod tests {
     struct TestBackend {
         sessions: TempDir,
         notes: Arc<Mutex<Vec<String>>>,
+        seen: Arc<Mutex<Vec<SeenUser>>>,
         fail: bool,
     }
 
@@ -589,12 +633,18 @@ mod tests {
             Arc::new(Self {
                 sessions: tempfile::tempdir().unwrap(),
                 notes: Arc::new(Mutex::new(Vec::new())),
+                seen: Arc::new(Mutex::new(Vec::new())),
                 fail,
             })
         }
 
         fn notes(&self) -> Vec<String> {
             self.notes.lock().unwrap().clone()
+        }
+
+        /// 模型收到的每次请求里的最后一条用户消息
+        fn seen(&self) -> Vec<SeenUser> {
+            self.seen.lock().unwrap().clone()
         }
     }
 
@@ -628,9 +678,12 @@ mod tests {
                 notes: self.notes.clone(),
             }));
             let runtime = Arc::new(
-                AgentRuntime::new(Arc::new(ScriptProvider::new(&start.prompt)))
-                    .with_tools(tools)
-                    .with_confirmation(ConfirmationGate::new(vec!["note".into()], approver)),
+                AgentRuntime::new(Arc::new(ScriptProvider::new(
+                    &start.prompt,
+                    self.seen.clone(),
+                )))
+                .with_tools(tools)
+                .with_confirmation(ConfirmationGate::new(vec!["note".into()], approver)),
             );
             let sessions = self.sessions.path();
             match &start.session_id {
@@ -851,6 +904,22 @@ mod tests {
     ) -> Value {
         let mut message = run_start(id, run_id, cwd, prompt);
         message["params"]["sessionId"] = json!(session);
+        message
+    }
+
+    /// 在 run_start 上加 `images`：每项是 (路径, MIME 类型)
+    fn run_start_with_images(
+        id: u64,
+        run_id: &str,
+        cwd: &Path,
+        prompt: &str,
+        images: &[(&Path, &str)],
+    ) -> Value {
+        let mut message = run_start(id, run_id, cwd, prompt);
+        message["params"]["images"] = images
+            .iter()
+            .map(|(path, mime)| json!({ "path": path.to_str().unwrap(), "mimeType": mime }))
+            .collect();
         message
     }
 
@@ -1309,5 +1378,227 @@ mod tests {
         peer.join().await;
         assert!(started.elapsed() >= SHUTDOWN_GRACE);
         assert!(peer.recv_to_end().await.is_empty());
+    }
+
+    /// 造一张超过上限的稀疏文件：能通过参数校验（存在、是文件），但读之前就会被拒绝
+    fn oversized_image(dir: &Path) -> std::path::PathBuf {
+        let big = dir.join("big.png");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(images::MAX_IMAGE_BYTES + 1)
+            .unwrap();
+        big
+    }
+
+    /// 会话目录里一个文件也没有：没有建出会话
+    fn assert_no_session_files(backend: &TestBackend) {
+        let files: Vec<_> = std::fs::read_dir(backend.sessions.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(files.is_empty(), "unexpected session files: {files:?}");
+    }
+
+    #[tokio::test]
+    async fn test_run_with_an_image_reaches_the_harness_and_leaves_a_placeholder() {
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let pictures = tempfile::tempdir().unwrap();
+        let png = pictures.path().join("a.png");
+        std::fs::write(&png, b"foo").unwrap();
+        let mut peer = Peer::start(backend.clone());
+
+        // 不带图片的提问照旧：模型看到的就是原文，没有图片
+        peer.send(&run_start(1, "r0", cwd.path(), "hello")).await;
+        peer.recv_until(|m| is_terminal_of(m, "r0")).await;
+
+        peer.send(&run_start_with_images(
+            2,
+            "r1",
+            cwd.path(),
+            "这是什么",
+            &[(png.as_path(), "image/png")],
+        ))
+        .await;
+        let started = peer.recv().await;
+        let session = started["result"]["sessionId"].as_str().unwrap().to_string();
+        let seen = peer.recv_until(|m| is_terminal_of(m, "r1")).await;
+        assert_eq!(
+            events_of(&seen, "r1").last(),
+            Some(&json!({"type": "completed", "answer": "你好"}))
+        );
+
+        // 模型收到文字加占位行，以及那张图片的内容（"foo" 的 base64）
+        assert_eq!(
+            backend.seen(),
+            vec![
+                SeenUser {
+                    content: "hello".into(),
+                    images: vec![]
+                },
+                SeenUser {
+                    content: "这是什么\n[图片：a.png]".into(),
+                    images: vec![("image/png".into(), "Zm9v".into())],
+                },
+            ]
+        );
+
+        // 落盘的用户消息是同一段文字，没有图片
+        peer.close().await;
+        peer.join().await;
+        let stored = JsonlStore::new(backend.sessions.path())
+            .load(&session)
+            .unwrap();
+        assert_eq!(stored.messages[0].content, "这是什么\n[图片：a.png]");
+        assert!(stored.messages[0].images.is_empty());
+        let raw = std::fs::read_to_string(backend.sessions.path().join(format!("{session}.jsonl")))
+            .unwrap();
+        assert!(
+            !raw.contains("Zm9v"),
+            "image data leaked into the session file"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_two_images_leave_two_placeholder_lines_in_order() {
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let pictures = tempfile::tempdir().unwrap();
+        let a = pictures.path().join("a.png");
+        let b = pictures.path().join("b.jpg");
+        std::fs::write(&a, b"foo").unwrap();
+        std::fs::write(&b, b"fo").unwrap();
+        let mut peer = Peer::start(backend.clone());
+
+        peer.send(&run_start_with_images(
+            1,
+            "r1",
+            cwd.path(),
+            "比较一下",
+            &[(a.as_path(), "image/png"), (b.as_path(), "image/jpeg")],
+        ))
+        .await;
+        peer.recv_until(|m| is_terminal_of(m, "r1")).await;
+        assert_eq!(
+            backend.seen(),
+            vec![SeenUser {
+                content: "比较一下\n[图片：a.png]\n[图片：b.jpg]".into(),
+                images: vec![
+                    ("image/png".into(), "Zm9v".into()),
+                    ("image/jpeg".into(), "Zm8=".into()),
+                ],
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_oversized_image_fails_the_start_without_a_session() {
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let pictures = tempfile::tempdir().unwrap();
+        let big = oversized_image(pictures.path());
+        let mut peer = Peer::start(backend.clone());
+
+        // 参数校验通过（文件存在、类型对），读文件时才发现太大
+        peer.send(&run_start_with_images(
+            1,
+            "r1",
+            cwd.path(),
+            "这是什么",
+            &[(big.as_path(), "image/png")],
+        ))
+        .await;
+        assert_eq!(
+            peer.recv().await,
+            json!({"id": 1, "error": {"code": -32602,
+                "message": format!("image too large (over 20 MB): {}", big.display())}})
+        );
+
+        // 失败的运行什么也没留下：没有会话文件、模型没被调用、runId 马上可以再用，
+        // 整段输出里除了那条错误回应就是后面的回应，没有任何 run/event
+        assert_no_session_files(&backend);
+        assert!(backend.seen().is_empty());
+        peer.send(&run_start(2, "r1", cwd.path(), "hello")).await;
+        let again = peer.recv_until(|m| is_terminal_of(m, "r1")).await;
+        assert_eq!(again[0]["id"], 2);
+        assert!(again[0]["result"]["sessionId"].is_string());
+        peer.close().await;
+        peer.join().await;
+        assert!(peer.recv_to_end().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_an_unreadable_image_fails_the_start_without_a_session() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let pictures = tempfile::tempdir().unwrap();
+        let png = pictures.path().join("a.png");
+        std::fs::write(&png, b"foo").unwrap();
+        // 文件还在、类型对（参数校验通过），但进程读不了它
+        std::fs::set_permissions(&png, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&png).is_ok() {
+            // 以 root 等不受权限约束的身份运行时读得了，没法造出读不了的文件
+            return;
+        }
+        let mut peer = Peer::start(backend.clone());
+
+        peer.send(&run_start_with_images(
+            1,
+            "r1",
+            cwd.path(),
+            "这是什么",
+            &[(png.as_path(), "image/png")],
+        ))
+        .await;
+        let failed = peer.recv().await;
+        assert_eq!(failed["id"], 1);
+        assert_eq!(failed["error"]["code"], -32602);
+        let message = failed["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("cannot read image {}: ", png.display())),
+            "{message}"
+        );
+
+        assert_no_session_files(&backend);
+        assert!(backend.seen().is_empty());
+        // 之后没有这次运行的任何消息
+        peer.close().await;
+        peer.join().await;
+        assert!(peer.recv_to_end().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_images_are_read_before_the_run_is_prepared() {
+        let cwd = tempfile::tempdir().unwrap();
+        let pictures = tempfile::tempdir().unwrap();
+        let big = oversized_image(pictures.path());
+        let ok = pictures.path().join("ok.png");
+        std::fs::write(&ok, b"foo").unwrap();
+        // 准备必然失败的后端：读图失败回 -32602，说明读图排在准备之前；
+        // 图片没问题时才轮到准备，回的是准备的 -32000
+        let mut peer = Peer::start(TestBackend::new(true));
+
+        peer.send(&run_start_with_images(
+            1,
+            "r1",
+            cwd.path(),
+            "hi",
+            &[(big.as_path(), "image/png")],
+        ))
+        .await;
+        assert_eq!(peer.recv().await["error"]["code"], -32602);
+
+        peer.send(&run_start_with_images(
+            2,
+            "r1",
+            cwd.path(),
+            "hi",
+            &[(ok.as_path(), "image/png")],
+        ))
+        .await;
+        let failed = peer.recv().await;
+        assert_eq!(failed["id"], 2);
+        assert_eq!(failed["error"]["code"], -32000);
     }
 }

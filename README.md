@@ -62,6 +62,7 @@ Global config lives at `~/.baiji/config.json` (a template is auto-generated on f
   "vendor": "glm",
   "api_key": "$ZHIPU_API_KEY",
   "model": null,
+  "vision_model": null,
   "endpoint": null,
   "max_tokens": 4096,
   "thinking": null,
@@ -87,6 +88,7 @@ Global config lives at `~/.baiji/config.json` (a template is auto-generated on f
 ```
 
 - Only `vendor` + API key are required; `model` is auto-discovered from the vendor's models API when omitted (`/model` to change).
+- `vision_model` (optional) names a model of the same vendor that accepts images (e.g. GLM `"glm-4.6v"`). It only matters for `baiji serve`: a run that carries images uses it for the whole run, tool loop included, while runs without images keep using `model` (so a follow-up question goes back to `model`). With images but no `vision_model` the run does not start (`-32000`). Like `model`, a project may override it in `./.baiji/config.json`, but `status` — which is what the desktop pet checks before it sends an image — reads only the global `~/.baiji/config.json`, so a `vision_model` set only in a project config is not reported and the pet will not send images for it.
 - `api_key` supports `$ENV_VAR` / `${ENV_VAR}` syntax; if omitted, the vendor's recommended env var is read.
 - `endpoint` selects vendor endpoint variants — Coding Plan subscriptions use dedicated endpoints (e.g. GLM `"anthropic"` / `"coding"` / `"responses"`; deepseek/kimi/minimax/mimo/bailian expose verified `"anthropic"`-compatible endpoints).
 - `thinking` sets the reasoning level: `"minimal"` / `"low"` / `"medium"` / `"high"` (null = off), mapped per protocol and hot-swappable via `/thinking`.
@@ -111,9 +113,11 @@ Drop an `mcporter.json` in the project root; servers are spawned as resident std
 
 | Method | Params | Result |
 |---|---|---|
-| `status` | none | `{version, vendor, model, ready, reason?}`. Reads the config only, never touches the network; `model` is `null` when it would be auto-selected |
-| `run/start` | `{runId, cwd, prompt, sessionId?, extraRoots?}` | `{sessionId}`. Streams `run/event` notifications afterwards. `sessionId` continues an existing session; `extraRoots` are extra directories allowed for this run only |
+| `status` | none | `{version, vendor, model, visionModel, ready, reason?}`. Reads the global config only, never touches the network; `model` is `null` when it would be auto-selected, `visionModel` is `null` when no `vision_model` is set (the desktop pet sends images only when it is not `null`) |
+| `run/start` | `{runId, cwd, prompt, sessionId?, extraRoots?, images?}` | `{sessionId}`. Streams `run/event` notifications afterwards. `sessionId` continues an existing session; `extraRoots` are extra directories allowed for this run only; `images` attaches pictures to this question (see below) |
 | `run/cancel` | `{runId}` | `{cancelled}` |
+
+**Images** (`run/start`'s `images`) is an array of `{path, mimeType}`: `path` is an existing absolute file and `mimeType` is one of `image/png`, `image/jpeg`, `image/gif` or `image/webp`; each file may be at most 20 MB (by file size). baiji reads the files when `run/start` arrives, before the run is assembled, so a file that is gone, unreadable, of another type or too large is answered with `-32602` and the message names the file; no session is created and no `run/event` is sent. A run with images uses `vision_model` (see Configuration) and fails with `-32000` when there is none. Pictures are sent to the model with that one question only and are never written to the session file: one placeholder line per image, `[图片：<file name>]`, is appended to the prompt, and that text is what the session keeps. A follow-up question therefore sees the placeholders and the model's earlier answer, not the pictures, and is answered by `model` again.
 
 **`approval/request`** goes the other way (baiji → client, a request with its own `id`): `params` is `{runId, tool, summary, reason?}`. Answer with `{"id": <same id>, "result": {"decision": "allow" | "allow_all" | "deny"}}`; any other answer, including an `error` response, counts as a denial. When the run is cancelled, its pending requests are abandoned and a late answer is ignored.
 
@@ -121,13 +125,13 @@ Drop an `mcporter.json` in the project root; servers are spawned as resident std
 
 **Summaries** (`summary` in `tool_started`, `tool_finished` and `approval/request`) are a single line: the first non-empty line of the tool's main argument (or of its output for `tool_finished`), cut at 120 characters. When anything was left out — later non-empty lines, or the rest of an over-long first line — the summary ends with `…`, so it is at most 121 characters.
 
-**Error codes:** `-32601` unknown method, `-32602` invalid params, `-32000` the run could not start (config or assembly failure; the message says why, in plain words), `-32004` the session does not exist.
+**Error codes:** `-32601` unknown method, `-32602` invalid params (including an image that is missing, unreadable, of an unsupported type or over 20 MB), `-32000` the run could not start (config or assembly failure, or images without a `vision_model`; the message says why, in plain words), `-32004` the session does not exist.
 
 **Differences from the terminal:**
 
 - Background jobs are off: `bash` has no `run_in_background` parameter and the `jobs` tool is not registered (a background request is still refused with a message telling the model to run in the foreground). Processes started with `&` inside a command are killed when the command returns: the whole process group gets `SIGKILL`. A command that moves itself out of the group (for example with `setsid`) can still escape.
 - No plan mode and no auto-continue: a run ends when the model answers.
-- The config is read fresh every time. `status` and every `run/start` re-read `~/.baiji/config.json` (and, for runs, `<cwd>/.baiji/config.json`), so changes made in the terminal apply to the next run without a restart. A missing or broken config is reported as an error; `serve` never generates a template file. Only the model discovery result is cached in the process, keyed by vendor, endpoint, base URL, protocol, model and a hash of the API key.
+- The config is read fresh every time. `status` and every `run/start` re-read `~/.baiji/config.json` (and, for runs, `<cwd>/.baiji/config.json`), so changes made in the terminal apply to the next run without a restart. A missing or broken config is reported as an error; `serve` never generates a template file. Only model discovery results are cached in the process (at most four, so text runs and image runs do not push each other out), keyed by vendor, endpoint, base URL, protocol, model and a hash of the API key.
 - `cwd/mcporter.json`, if present, starts its MCP servers for every run, same as launching baiji in that directory.
 
 ---

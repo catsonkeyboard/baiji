@@ -36,7 +36,9 @@ pub struct AppConfig {
     /// 看图模型（可选，填同一厂商的支持图片输入的模型，如 glm 的 "glm-4.6v"）。
     /// 带图片的运行（`baiji serve` 的 `run/start` 带了 `images`）整轮改用它，
     /// 不带图片的运行仍用 `model`；没写时带图片的运行直接报错。
-    /// 和 `model` 一样项目级可覆盖
+    /// 和 `model` 一样项目级可覆盖。但 `baiji serve` 的 `status`（桌宠据此决定要不要发图片）
+    /// 只读全局的 `~/.baiji/config.json`：只写在项目 `.baiji/config.json` 里的 `vision_model`
+    /// 不会被报告，桌宠也就不会为它发图片
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_model: Option<String>,
     /// 厂商端点选择（默认 "api" 按量付费；如 glm 的 Coding Plan：
