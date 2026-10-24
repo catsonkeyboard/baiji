@@ -21,8 +21,10 @@ use crate::assemble::SessionNotFound;
 use approver::{Approvals, RemoteApprover};
 use baiji_agent::{AgentEvent, SteeringQueue};
 use baiji_harness::AgentHarness;
+use futures::FutureExt as _;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +50,9 @@ pub trait Backend: Send + Sync + 'static {
 
 /// 输入结束后等运行收尾的上限，到时还没结束的运行直接放弃
 pub const SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
+
+/// 准备或运行中 panic 时报给桌宠的错误（panic 的细节只写到标准错误）
+pub const INTERNAL_ERROR: &str = "baiji 内部错误";
 
 /// 跑 serve 循环，直到输入结束。
 ///
@@ -139,7 +144,7 @@ struct RunSlot {
 }
 
 impl RunSlot {
-    /// 任务还没结束（任务 panic 时不会注销，靠这里把它当作已结束）
+    /// 任务还没结束（panic 已在任务里接住；这里再兜一层，任务意外中止也不占着 runId）
     fn is_live(&self) -> bool {
         !self.task.is_finished()
     }
@@ -289,10 +294,18 @@ impl Server {
             self.out.clone(),
             self.approvals.clone(),
         ));
-        let mut harness = match self.backend.prepare(start, approver).await {
-            Ok(harness) => harness,
+        // 后端或运行里的 panic 不能让任务悄悄消失：桌宠照样要收到结尾，runId 照样要空出来
+        let prepared = AssertUnwindSafe(self.backend.prepare(start, approver))
+            .catch_unwind()
+            .await;
+        let mut harness = match prepared {
+            Ok(Ok(harness)) => harness,
             // 准备失败不发任何 run/event
-            Err(e) => return prepare_error(id, &e),
+            Ok(Err(e)) => return prepare_error(id, &e),
+            Err(_) => {
+                warn!("preparing run {} panicked", start.run_id);
+                return wire::error_response(id, wire::RUN_START_FAILED, INTERNAL_ERROR);
+            }
         };
         self.send(wire::response(
             id,
@@ -302,7 +315,14 @@ impl Server {
             // 准备期间就被取消了：不再开始
             json!({ "type": "cancelled" })
         } else {
-            self.run_harness(&mut harness, start, cancel).await
+            // panic 时转发也一起丢弃，留着的终结事件不会发出，由这里的 failed 顶替
+            AssertUnwindSafe(self.run_harness(&mut harness, start, cancel))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    warn!("run {} panicked", start.run_id);
+                    json!({ "type": "failed", "error": INTERNAL_ERROR })
+                })
         };
         run_event_line(&start.run_id, terminal)
     }
@@ -431,9 +451,11 @@ mod tests {
     /// 输入结束后 serve 必须在这段时间内返回
     const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 
-    /// 按 prompt 走脚本：含 note 的先调一次 note 工具再回答，其余直接回答「你好」
+    /// 按 prompt 走脚本：含 note 的先调一次 note 工具再回答，含 panic 的直接 panic，
+    /// 其余直接回答「你好」
     struct ScriptProvider {
         note: bool,
+        panic: bool,
         calls: AtomicU32,
     }
 
@@ -441,6 +463,7 @@ mod tests {
         fn new(prompt: &str) -> Self {
             Self {
                 note: prompt.contains("note"),
+                panic: prompt.contains("panic"),
                 calls: AtomicU32::new(0),
             }
         }
@@ -455,6 +478,9 @@ mod tests {
             &self,
             _: ChatRequest,
         ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamChunk>>> {
+            if self.panic {
+                panic!("scripted provider panic");
+            }
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             let chunks = if self.note && n == 1 {
                 vec![
@@ -599,6 +625,24 @@ mod tests {
             _: Arc<dyn baiji_agent::Approver>,
         ) -> anyhow::Result<AgentHarness> {
             std::future::pending().await
+        }
+    }
+
+    /// 准备时直接 panic 的后端
+    struct PanickingBackend;
+
+    #[async_trait]
+    impl Backend for PanickingBackend {
+        fn status(&self) -> status::StatusInfo {
+            test_status()
+        }
+
+        async fn prepare(
+            &self,
+            _: &wire::RunStart,
+            _: Arc<dyn baiji_agent::Approver>,
+        ) -> anyhow::Result<AgentHarness> {
+            panic!("scripted prepare panic");
         }
     }
 
@@ -1088,6 +1132,52 @@ mod tests {
                 .starts_with("open session file for "),
             "{events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_a_panicking_run_ends_with_failed_and_frees_the_run_id() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut peer = Peer::start(TestBackend::new(false));
+
+        peer.send(&run_start(1, "r1", cwd.path(), "panic")).await;
+        let seen = peer.recv_until(|m| is_terminal_of(m, "r1")).await;
+        assert_eq!(seen[0]["id"], 1);
+        assert!(seen[0]["result"]["sessionId"].is_string());
+        let events = events_of(&seen, "r1");
+        assert_eq!(
+            events.iter().filter(|e| events::is_terminal(e)).count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&json!({"type": "failed", "error": "baiji 内部错误"}))
+        );
+
+        // 同一个 runId 马上可以再用
+        peer.send(&run_start(2, "r1", cwd.path(), "hello")).await;
+        let again = peer.recv_until(|m| is_terminal_of(m, "r1")).await;
+        assert_eq!(again[0]["id"], 2);
+        assert!(again[0]["result"]["sessionId"].is_string());
+        assert_eq!(
+            events_of(&again, "r1").last(),
+            Some(&json!({"type": "completed", "answer": "你好"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_panicking_prepare_still_answers_the_start() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut peer = Peer::start(Arc::new(PanickingBackend));
+
+        // 两次都回 -32000：第一次的运行已经注销，第二次不是「已经在跑」
+        for id in [1, 2] {
+            peer.send(&run_start(id, "r1", cwd.path(), "hello")).await;
+            assert_eq!(
+                peer.recv().await,
+                json!({"id": id, "error": {"code": -32000, "message": "baiji 内部错误"}})
+            );
+        }
     }
 
     #[tokio::test]
