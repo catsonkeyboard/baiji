@@ -548,6 +548,7 @@ mod tests {
             }]),
             tool_results: None,
             reasoning: None,
+            images: Vec::new(),
         });
         messages.push(Message {
             role: Role::Tool,
@@ -558,6 +559,7 @@ mod tests {
                 content: "src/main.rs:1:foo".to_string(),
             }]),
             reasoning: None,
+            images: Vec::new(),
         });
 
         ChatRequest::new(messages)

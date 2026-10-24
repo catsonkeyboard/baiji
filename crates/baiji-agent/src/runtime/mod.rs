@@ -568,6 +568,7 @@ impl AgentRuntime {
                             tool_results: None,
                             // 思考模型要求在工具循环内回传（由各 provider 决定如何带上）
                             reasoning: response.reasoning.clone(),
+                            images: Vec::new(),
                         },
                     );
                     commit(
@@ -579,6 +580,7 @@ impl AgentRuntime {
                             tool_calls: None,
                             tool_results: Some(tool_results),
                             reasoning: None,
+                            images: Vec::new(),
                         },
                     );
 

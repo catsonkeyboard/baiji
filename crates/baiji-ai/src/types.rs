@@ -27,6 +27,25 @@ pub struct ReasoningBlock {
     pub id: Option<String>,
 }
 
+/// 一张随消息发送的图片：base64 内容只在内存里，序列化时整体跳过
+#[derive(Clone)]
+pub struct ImagePart {
+    pub mime_type: String,
+    /// 标准 base64（带补齐），Arc 让消息复制时不拷贝几 MB 的内容
+    pub data: std::sync::Arc<str>,
+}
+
+/// 手写 Debug：只打印 MIME 类型和长度，绝不打印图片内容，
+/// 防止 `{:?}` 把几 MB 的 base64 写进日志
+impl std::fmt::Debug for ImagePart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImagePart")
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.data.len())
+            .finish()
+    }
+}
+
 /// 消息内容
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -40,6 +59,9 @@ pub struct Message {
     /// （DeepSeek / Kimi 的 reasoning_content，Anthropic 兼容端点的 thinking block）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Vec<ReasoningBlock>>,
+    /// 这一轮附带的图片（只有 User 消息会有）；永不序列化，落盘的历史里没有图片
+    #[serde(skip)]
+    pub images: Vec<ImagePart>,
 }
 
 /// 「当前轮」的起点：最后一条 User 消息的下标。思考内容只在其后的工具循环内回传——
@@ -78,6 +100,7 @@ impl Message {
             tool_calls: None,
             tool_results: None,
             reasoning: None,
+            images: Vec::new(),
         }
     }
 
@@ -88,6 +111,7 @@ impl Message {
             tool_calls: None,
             tool_results: None,
             reasoning: None,
+            images: Vec::new(),
         }
     }
 
@@ -98,6 +122,7 @@ impl Message {
             tool_calls: None,
             tool_results: None,
             reasoning: None,
+            images: Vec::new(),
         }
     }
 
@@ -108,6 +133,15 @@ impl Message {
             tool_calls: None,
             tool_results: None,
             reasoning: None,
+            images: Vec::new(),
+        }
+    }
+
+    /// 带图片的用户消息；图片只在内存里，不会被序列化
+    pub fn user_with_images(content: impl Into<String>, images: Vec<ImagePart>) -> Self {
+        Self {
+            images,
+            ..Self::user(content)
         }
     }
 
@@ -357,6 +391,7 @@ mod tests {
                 content: "r".into(),
             }]),
             reasoning: None,
+            images: Vec::new(),
         }
     }
 
@@ -407,6 +442,23 @@ mod tests {
         let req: ChatRequest =
             serde_json::from_str(r#"{"messages":[],"thinking":"high"}"#).unwrap();
         assert_eq!(req.thinking, Some(ThinkingLevel::High));
+    }
+
+    #[test]
+    fn test_images_never_serialize_and_debug_hides_the_data() {
+        let big = vec![b'x'; 4096];
+        let msg =
+            Message::user_with_images("看看这张图", vec![ImagePart::from_bytes("image/png", &big)]);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(!json.contains("images") && !json.contains("eHh4"), "{json}");
+        let back: Message = serde_json::from_str(&json).unwrap();
+        assert!(back.images.is_empty());
+        let debug = format!("{msg:?}");
+        assert!(
+            debug.contains("image/png") && !debug.contains("eHh4"),
+            "{debug}"
+        );
+        assert!(Message::user("hi").images.is_empty());
     }
 
     #[test]

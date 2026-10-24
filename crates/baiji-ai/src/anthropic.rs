@@ -823,6 +823,7 @@ mod tests {
             }]),
             tool_results: None,
             reasoning: None,
+            images: Vec::new(),
         });
         messages.push(Message {
             role: Role::Tool,
@@ -833,6 +834,7 @@ mod tests {
                 content: "match".to_string(),
             }]),
             reasoning: None,
+            images: Vec::new(),
         });
         messages.push(Message::user("[system notice] FINAL TURN"));
 
@@ -887,6 +889,7 @@ mod tests {
                 }]),
                 tool_results: None,
                 reasoning: None,
+                images: Vec::new(),
             },
             Message {
                 role: Role::Tool,
@@ -897,6 +900,7 @@ mod tests {
                     content: "r".to_string(),
                 }]),
                 reasoning: None,
+                images: Vec::new(),
             },
         ];
         let mut body =
@@ -947,6 +951,7 @@ mod tests {
             }]),
             tool_results: None,
             reasoning: None,
+            images: Vec::new(),
         });
         messages.push(Message {
             role: Role::Tool,
@@ -957,6 +962,7 @@ mod tests {
                 content: "a.rs:1:foo".to_string(),
             }]),
             reasoning: None,
+            images: Vec::new(),
         });
 
         let request = ChatRequest::new(messages).with_max_tokens(1024);

@@ -1555,6 +1555,7 @@ mod tests {
                     content: "x".repeat(1200),
                 }]),
                 reasoning: None,
+                images: Vec::new(),
             });
         }
 

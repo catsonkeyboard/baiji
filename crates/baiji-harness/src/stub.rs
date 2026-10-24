@@ -118,6 +118,7 @@ mod tests {
                 content: content.into(),
             }]),
             reasoning: None,
+            images: Vec::new(),
         }
     }
 

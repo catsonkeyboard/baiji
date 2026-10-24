@@ -8,6 +8,7 @@
 
 pub mod anthropic;
 pub mod error;
+pub mod image;
 pub mod models;
 pub mod openai;
 pub mod provider;
@@ -20,7 +21,7 @@ pub use models::{
     discover_models, list_models, model_limits, pick_default_model, ModelInfo, ModelLimits,
 };
 pub use provider::{build_provider, Protocol, Provider, ProviderConfig};
-pub use types::{current_turn_start, ReasoningBlock, StopReason,
+pub use types::{current_turn_start, ImagePart, ReasoningBlock, StopReason,
     ChatRequest, ChatResponse, Message, Role, StreamChunk, ThinkingLevel, TokenUsage, ToolCall, ToolDefinition,
     ToolResult,
 };

@@ -176,6 +176,7 @@ fn rebuild(
         tool_calls: None,
         tool_results: None,
         reasoning: None,
+        images: Vec::new(),
     }];
     for turn in all_turns.iter().skip(keep) {
         rebuilt.extend(turn.iter().cloned());
@@ -457,6 +458,7 @@ mod tests {
                 }]),
                 tool_results: None,
                 reasoning: None,
+                images: Vec::new(),
             },
             Message {
                 role: Role::Tool,
@@ -467,6 +469,7 @@ mod tests {
                     content: "match".into(),
                 }]),
                 reasoning: None,
+                images: Vec::new(),
             },
             Message::assistant("done"),
             Message::user("q2"),
@@ -520,6 +523,7 @@ mod tests {
             ),
             tool_results: None,
             reasoning: None,
+            images: Vec::new(),
         });
         turn.push(Message {
             role: Role::Tool,
@@ -535,6 +539,7 @@ mod tests {
                     .collect(),
             ),
             reasoning: None,
+            images: Vec::new(),
         });
         turn
     }
