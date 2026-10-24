@@ -9,7 +9,8 @@
 //! 对端能依赖的顺序：
 //! - `run/start` 的回应排在这次运行的所有 `run/event` 之前；
 //! - 终结事件（或准备失败时的错误回应）是这次运行的最后一行；它发出时运行已经注销，
-//!   同一个 runId 可以马上再用，会话文件也已经写完；
+//!   同一个 runId 可以马上再用，会话文件也已经写完（运行中 panic 除外：
+//!   此时发出的是顶替的 failed，会话文件可能停在写到一半的状态）；
 //! - `run/cancel` 回 `cancelled: true` 时，这次运行的终结事件一定排在这条回应之后。
 
 pub mod approver;
@@ -381,7 +382,8 @@ impl Server {
     /// tool_started 那一行交给 outbox 之后才登记调用 id：等它的审批请求只会排在这一行之后。
     ///
     /// 终结事件先留着，交给 [`Server::finish`] 和注销一起发：这样它一定是这次运行的最后一行，
-    /// 发出时 harness 也已经把会话写完（桌宠紧接着续这个会话不会读到写了一半的文件）
+    /// 发出时 harness 也已经把会话写完（桌宠紧接着续这个会话不会读到写了一半的文件）。
+    /// 例外是运行中 panic：这时转发被丢弃、由 failed 顶替，会话文件可能没写完
     async fn forward(
         &self,
         mut agent_events: UnboundedReceiver<AgentEvent>,
@@ -1034,17 +1036,29 @@ mod tests {
         assert_eq!(bad["error"]["code"], -32602);
     }
 
-    /// 跑 20 轮：每一轮里 note 调用的 tool_started 都必须先于它的 approval/request 到达
+    /// 审批请求应当在 run/start 之后多久内到达：远小于 [`CALL_WAIT`]，
+    /// 所以审批人退到超时兜底才发出的话，测试会失败
+    const APPROVAL_DEADLINE: Duration = Duration::from_secs(1);
+
+    /// 跑 20 轮：每一轮里 note 调用的 tool_started 都必须先于它的 approval/request 到达，
+    /// 而且 approval/request 要在 [`APPROVAL_DEADLINE`] 内到（不是靠 2 秒的超时兜底才发出的）
     async fn assert_tool_started_precedes_its_approval() {
+        assert!(APPROVAL_DEADLINE < CALL_WAIT);
         for round in 0..20 {
             let cwd = tempfile::tempdir().unwrap();
             let mut peer = Peer::start(TestBackend::new(false));
+            let started = std::time::Instant::now();
             peer.send(&run_start(1, "r1", cwd.path(), "note")).await;
             let seen = peer.recv_until(|m| m["method"] == "approval/request").await;
+            let elapsed = started.elapsed();
             assert!(
                 seen.iter().any(|m| event_of(m, "r1")
                     .is_some_and(|e| e["type"] == "tool_started" && e["callId"] == "c1")),
                 "round {round}: approval/request arrived before tool_started: {seen:?}"
+            );
+            assert!(
+                elapsed < APPROVAL_DEADLINE,
+                "round {round}: approval/request took {elapsed:?} (fell back to the {CALL_WAIT:?} wait?)"
             );
         }
     }
