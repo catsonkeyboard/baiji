@@ -485,6 +485,8 @@ pub async fn assemble(
 
     // spec 驱动模式的规格文件目录（项目内 .baiji/specs）
     harness.set_spec_dir(workdir.join(".baiji/specs"));
+    // 系统提示的 {{cwd}} 取这次运行的工作目录（serve 常驻进程的当前目录是 Host 的，不能用）
+    harness.set_workdir(workdir);
 
     // LLM 压缩摘要（可选）
     if app_config.llm_compaction.unwrap_or(false) {

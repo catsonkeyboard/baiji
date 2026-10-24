@@ -160,6 +160,9 @@ pub struct AgentHarness {
     workflow: Workflow,
     /// spec 文件目录（默认 .baiji/specs；main 装配注入）
     spec_dir: Option<PathBuf>,
+    /// 本次运行的工作目录（装配注入；`{{cwd}}` 优先取它，缺省回退进程当前目录）。
+    /// serve 常驻进程的当前目录是 Host 的目录，不是每个 run 的 cwd
+    workdir: Option<PathBuf>,
     /// usage 锚点：最近一次厂商上报的真实上下文占用 + 当时的消息数。
     /// 压缩触发估算 = usage + 锚点后新增消息的字符估算（参考 pi 的
     /// estimateContextTokens——不可见的系统提示/工具定义/tokenizer 差异
@@ -243,6 +246,7 @@ impl AgentHarness {
             subagents: None,
             workflow: Workflow::default(),
             spec_dir: None,
+            workdir: None,
             usage_anchor: None,
             history_version: 0,
             telemetry: Arc::new(NoopTelemetry),
@@ -275,6 +279,7 @@ impl AgentHarness {
             subagents: None,
             workflow: Workflow::default(),
             spec_dir: None,
+            workdir: None,
             usage_anchor: None,
             history_version: 0,
             telemetry: Arc::new(NoopTelemetry),
@@ -552,6 +557,12 @@ impl AgentHarness {
         self.spec_dir = Some(dir.into());
     }
 
+    /// 本次运行的工作目录：系统提示与模板里的 `{{cwd}}` 取它，
+    /// 不再读进程当前目录（serve 常驻进程里两者不同）
+    pub fn set_workdir(&mut self, dir: impl Into<PathBuf>) {
+        self.workdir = Some(dir.into());
+    }
+
     /// 开始 spec 草稿阶段：<slug>.md 由模型起草（软约束：只写这个文件）
     pub fn spec_start(&mut self, slug: &str, description: &str) -> Result<PathBuf> {
         let dir = self.spec_dir.clone().unwrap_or_else(|| {
@@ -720,12 +731,14 @@ impl AgentHarness {
     /// 模板可用的环境变量
     fn template_vars(&self) -> std::collections::HashMap<&'static str, String> {
         let mut vars = std::collections::HashMap::new();
-        vars.insert(
-            "cwd",
-            std::env::current_dir()
+        // 优先用装配注入的 workdir；未设置时（测试 / 兼容路径）回退进程当前目录
+        let cwd = match &self.workdir {
+            Some(dir) => dir.display().to_string(),
+            None => std::env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-        );
+        };
+        vars.insert("cwd", cwd);
         vars.insert("date", chrono::Local::now().format("%Y-%m-%d").to_string());
         vars.insert("os", std::env::consts::OS.to_string());
         vars.insert("model", self.runtime.provider().model().to_string());
@@ -2114,6 +2127,42 @@ mod tests {
         assert!(section > base_end, "after the base prompt");
         // 说明文件不是模板：{{cwd}} 原样保留
         assert!(prompt.contains("use {{cwd}} literally"), "{prompt}");
+    }
+
+    #[test]
+    fn test_cwd_template_var_prefers_workdir_over_process_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("run-cwd");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let process_dir = std::env::current_dir().unwrap();
+        assert_ne!(workdir, process_dir, "the test needs two distinct dirs");
+
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut harness = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+
+        // 未设置 workdir：回退进程当前目录（旧行为）
+        let prompt = harness.system_prompt();
+        assert!(
+            prompt.contains(&format!("- Working directory: {}", process_dir.display())),
+            "{prompt}"
+        );
+
+        // 设置后：系统提示里的 {{cwd}} 是 run 的工作目录，不是进程目录
+        harness.set_workdir(&workdir);
+        let prompt = harness.system_prompt();
+        assert!(
+            prompt.contains(&format!("- Working directory: {}", workdir.display())),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains(process_dir.display().to_string().as_str()),
+            "the process dir must not leak into the prompt: {prompt}"
+        );
+        // 同一份变量也供 prompt 模板使用
+        assert_eq!(
+            harness.template_vars().get("cwd"),
+            Some(&workdir.display().to_string())
+        );
     }
 
     #[tokio::test]
