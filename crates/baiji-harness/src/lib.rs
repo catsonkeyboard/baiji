@@ -845,7 +845,42 @@ impl AgentHarness {
         cancel: &CancellationToken,
         steering: &SteeringQueue,
     ) -> Result<String> {
-        let user_input = user_input.into();
+        self.run_with_images(user_input, Vec::new(), events, cancel, steering)
+            .await
+    }
+
+    /// 同 `run`，并把 `images` 放进这一轮的用户消息；运行结束（成功、失败、取消）后
+    /// 从内存历史里去掉这些图片。落盘的消息本来就不带图片（`Message.images` 是 serde skip），
+    /// 所以会话文件里只有 `user_input` 这段文字（调用方在其中写好占位行）
+    pub async fn run_with_images(
+        &mut self,
+        user_input: impl Into<String>,
+        images: Vec<baiji_ai::ImagePart>,
+        events: &UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+        steering: &SteeringQueue,
+    ) -> Result<String> {
+        let result = self
+            .run_turn(user_input.into(), images, events, cancel, steering)
+            .await;
+        // 无论成败（含 run_turn 里 `?` 的提前返回）都在这里统一清掉：
+        // 同一个进程里后面的运行不会重发图片，几 MB 的 base64 也不会留在内存里。
+        // 压缩可能重排过消息，所以不按下标找，整张历史扫一遍
+        for message in &mut self.session.messages {
+            message.images.clear();
+        }
+        result
+    }
+
+    /// `run_with_images` 的主体；图片的清理由外层负责，这里的任何返回路径都不必操心
+    async fn run_turn(
+        &mut self,
+        user_input: String,
+        images: Vec<baiji_ai::ImagePart>,
+        events: &UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+        steering: &SteeringQueue,
+    ) -> Result<String> {
         if let Some(cursor) = &self.session_cursor
             && let Ok(mut current) = cursor.write()
         {
@@ -856,8 +891,10 @@ impl AgentHarness {
             templates::expand_invocation(&user_input, &self.templates, &self.template_vars())
                 .unwrap_or(user_input);
 
-        // 1. 记录用户输入
-        self.session.messages.push(Message::user(&user_input));
+        // 1. 记录用户输入：内存里的这条带图片，落盘的永远只有文字
+        self.session
+            .messages
+            .push(Message::user_with_images(&user_input, images));
         self.store.append(
             &self.session.meta.id,
             &Record::Message {
@@ -1409,6 +1446,170 @@ mod tests {
         assert!(systems[0].contains("Project memory"), "{}", systems[0]);
         assert!(systems[0].contains("构建前必须 cargo fmt"));
         assert!(systems[0].contains("gotcha"));
+    }
+
+    /// 记录每次请求里每条消息（角色、内容、图片数）的 Mock；`fail` 为真时直接返回 Err
+    struct ImageCaptureProvider {
+        requests: std::sync::Mutex<Vec<Vec<(baiji_ai::Role, String, usize)>>>,
+        fail: bool,
+    }
+
+    impl ImageCaptureProvider {
+        fn new(fail: bool) -> Arc<Self> {
+            Arc::new(Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+                fail,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ImageCaptureProvider {
+        async fn chat(&self, _: ChatRequest) -> Result<ChatResponse> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            request: ChatRequest,
+        ) -> Result<BoxStream<'static, Result<StreamChunk>>> {
+            self.requests.lock().unwrap().push(
+                request
+                    .messages
+                    .iter()
+                    .map(|m| (m.role, m.content.clone(), m.images.len()))
+                    .collect(),
+            );
+            if self.fail {
+                anyhow::bail!("invalid request");
+            }
+            Ok(futures::stream::iter(vec![
+                Ok(StreamChunk::Content("看到了".into())),
+                Ok(StreamChunk::Done),
+            ])
+            .boxed())
+        }
+        fn protocol(&self) -> Protocol {
+            Protocol::OpenAIChat
+        }
+        fn model(&self) -> &str {
+            "mock"
+        }
+        fn provider_name(&self) -> &str {
+            "mock"
+        }
+    }
+
+    #[tokio::test]
+    async fn test_images_reach_the_request_and_are_dropped_afterwards() {
+        let provider = ImageCaptureProvider::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let runtime = Arc::new(AgentRuntime::new(provider.clone()).with_tools(ToolRegistry::new()));
+        let mut harness = AgentHarness::new(runtime, &sessions).unwrap();
+
+        let image = baiji_ai::ImagePart::from_bytes("image/png", b"fake-png-bytes-for-test");
+        let base64 = image.data.to_string();
+        let question = "看图\n[图片：a.png]";
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // 第一轮：这一轮的 user 消息带 1 张图片，文字原样
+        let answer = harness
+            .run_with_images(
+                question,
+                vec![image],
+                &tx,
+                &CancellationToken::new(),
+                &SteeringQueue::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, "看到了");
+        {
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let last_user = requests[0]
+                .iter()
+                .rev()
+                .find(|(role, _, _)| *role == baiji_ai::Role::User)
+                .unwrap();
+            assert_eq!(last_user.1, question);
+            assert_eq!(last_user.2, 1);
+        }
+
+        // 运行结束后：内存历史里没有任何图片，文字（占位行）还在
+        let messages = &harness.session().messages;
+        assert!(messages.iter().all(|m| m.images.is_empty()));
+        assert_eq!(messages[0].content, question);
+
+        // 第二轮：同一个进程里追问，不再重发图片
+        harness
+            .run(
+                "接着说",
+                &tx,
+                &CancellationToken::new(),
+                &SteeringQueue::new(),
+            )
+            .await
+            .unwrap();
+        {
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].iter().all(|(_, _, images)| *images == 0));
+            // 模型看到的是占位行和它之前的回答
+            assert!(
+                requests[1]
+                    .iter()
+                    .any(|(_, content, _)| content == question)
+            );
+            assert!(requests[1].iter().any(|(role, content, _)| *role
+                == baiji_ai::Role::Assistant
+                && content == "看到了"));
+        }
+
+        // 落盘：第一条 user 消息是占位文字，不带图片，文件里也找不到 base64
+        let id = harness.session().meta.id.clone();
+        let loaded = JsonlStore::new(&sessions).load(&id).unwrap();
+        assert_eq!(loaded.messages[0].role, baiji_ai::Role::User);
+        assert_eq!(loaded.messages[0].content, question);
+        assert!(loaded.messages.iter().all(|m| m.images.is_empty()));
+        for entry in std::fs::read_dir(&sessions).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(
+                !text.contains(&base64),
+                "image data leaked into the session file"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_images_are_dropped_even_when_the_run_fails() {
+        let provider = ImageCaptureProvider::new(true);
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(provider.clone()).with_tools(ToolRegistry::new()));
+        let mut harness = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = harness
+            .run_with_images(
+                "看图\n[图片：a.png]",
+                vec![baiji_ai::ImagePart::from_bytes("image/png", b"x")],
+                &tx,
+                &CancellationToken::new(),
+                &SteeringQueue::new(),
+            )
+            .await;
+
+        assert!(result.is_err());
+        // 厂商确实收到过图片，失败之后内存历史里一张都不剩
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert!(
+            harness
+                .session()
+                .messages
+                .iter()
+                .all(|m| m.images.is_empty())
+        );
+        assert!(!harness.session().messages.is_empty());
     }
 
     #[tokio::test]
