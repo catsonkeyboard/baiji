@@ -18,7 +18,7 @@ pub mod status;
 pub mod wire;
 
 use crate::assemble::SessionNotFound;
-use approver::{Approvals, RemoteApprover};
+use approver::{Approvals, OrderedApprover, RemoteApprover, StartedCalls};
 use baiji_agent::{AgentEvent, SteeringQueue};
 use baiji_harness::AgentHarness;
 use futures::FutureExt as _;
@@ -53,6 +53,9 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 
 /// 准备或运行中 panic 时报给桌宠的错误（panic 的细节只写到标准错误）
 pub const INTERNAL_ERROR: &str = "baiji 内部错误";
+
+/// 审批请求等它那次调用的 tool_started 写出的上限；超时照样发出（少一条事件也不卡住运行）
+const CALL_WAIT: Duration = Duration::from_secs(2);
 
 /// 跑 serve 循环，直到输入结束。
 ///
@@ -289,10 +292,16 @@ impl Server {
 
     /// 准备并跑完这次运行，返回它的最后一行：准备失败时是错误回应，否则是终结事件
     async fn drive(&self, id: &Value, start: &RunStart, cancel: &CancellationToken) -> String {
-        let approver = Arc::new(RemoteApprover::new(
-            start.run_id.clone(),
-            self.out.clone(),
-            self.approvals.clone(),
+        // 转发方写出 tool_started 后登记调用 id，审批人等到登记才发 approval/request
+        let started = Arc::new(StartedCalls::default());
+        let approver = Arc::new(OrderedApprover::new(
+            RemoteApprover::new(
+                start.run_id.clone(),
+                self.out.clone(),
+                self.approvals.clone(),
+            ),
+            started.clone(),
+            CALL_WAIT,
         ));
         // 后端或运行里的 panic 不能让任务悄悄消失：桌宠照样要收到结尾，runId 照样要空出来
         let prepared = AssertUnwindSafe(self.backend.prepare(start, approver))
@@ -316,7 +325,7 @@ impl Server {
             json!({ "type": "cancelled" })
         } else {
             // panic 时转发也一起丢弃，留着的终结事件不会发出，由这里的 failed 顶替
-            AssertUnwindSafe(self.run_harness(&mut harness, start, cancel))
+            AssertUnwindSafe(self.run_harness(&mut harness, start, cancel, &started))
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| {
@@ -333,6 +342,7 @@ impl Server {
         harness: &mut AgentHarness,
         start: &RunStart,
         cancel: &CancellationToken,
+        started: &StartedCalls,
     ) -> Value {
         let (tx, rx) = mpsc::unbounded_channel();
         let run = async move {
@@ -343,7 +353,7 @@ impl Server {
             drop(tx);
             result
         };
-        let (result, terminal) = tokio::join!(run, self.forward(rx, &start.run_id));
+        let (result, terminal) = tokio::join!(run, self.forward(rx, &start.run_id, started));
         // 运行时每次运行恰好发一个终结事件；harness 在运行时开始前就出错时没有，这里补上
         terminal.unwrap_or_else(|| match &result {
             _ if cancel.is_cancelled() => json!({ "type": "cancelled" }),
@@ -354,23 +364,31 @@ impl Server {
 
     /// 把运行时事件包成 run/event 发出。
     ///
+    /// tool_started 那一行交给 outbox 之后才登记调用 id：等它的审批请求只会排在这一行之后。
+    ///
     /// 终结事件先留着，交给 [`Server::finish`] 和注销一起发：这样它一定是这次运行的最后一行，
     /// 发出时 harness 也已经把会话写完（桌宠紧接着续这个会话不会读到写了一半的文件）
     async fn forward(
         &self,
         mut agent_events: UnboundedReceiver<AgentEvent>,
         run_id: &str,
+        started: &StartedCalls,
     ) -> Option<Value> {
         let mut terminal = None;
-        while let Some(event) = agent_events.recv().await {
-            let Some(event) = events::run_event(&event) else {
+        while let Some(agent_event) = agent_events.recv().await {
+            let Some(event) = events::run_event(&agent_event) else {
                 continue;
             };
             if events::is_terminal(&event) {
                 // 万一多出来，只留第一个
                 terminal.get_or_insert(event);
-            } else {
-                self.send(run_event_line(run_id, event));
+                continue;
+            }
+            self.send(run_event_line(run_id, event));
+            match &agent_event {
+                AgentEvent::ToolStarted { id, .. } => started.started(id),
+                AgentEvent::ToolFinished { id, .. } => started.finished(id),
+                _ => {}
             }
         }
         terminal
@@ -751,8 +769,8 @@ mod tests {
 
         /// 收到这次运行的 approval/request 和它的 tool_started 为止。
         ///
-        /// 审批请求直接写往输出，tool_started 要多经过 harness 的转发，两者先后不定；
-        /// 两条都到了，运行就一定停在审批上，之后不会再有它的消息
+        /// serve 保证 tool_started 先于审批请求（顺序本身由专门的测试检查）；这里两条都等，
+        /// 不依赖这一点。两条都到了，运行就一定停在审批上，之后不会再有它的消息
         async fn recv_approval(&mut self, run_id: &str) -> (Value, Vec<Value>) {
             let mut approval = None;
             let mut tool_started = false;
@@ -1000,6 +1018,31 @@ mod tests {
         let bad = peer.recv().await;
         assert_eq!(bad["id"], 11);
         assert_eq!(bad["error"]["code"], -32602);
+    }
+
+    /// 跑 20 轮：每一轮里 note 调用的 tool_started 都必须先于它的 approval/request 到达
+    async fn assert_tool_started_precedes_its_approval() {
+        for round in 0..20 {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut peer = Peer::start(TestBackend::new(false));
+            peer.send(&run_start(1, "r1", cwd.path(), "note")).await;
+            let seen = peer.recv_until(|m| m["method"] == "approval/request").await;
+            assert!(
+                seen.iter().any(|m| event_of(m, "r1")
+                    .is_some_and(|e| e["type"] == "tool_started" && e["callId"] == "c1")),
+                "round {round}: approval/request arrived before tool_started: {seen:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tool_started_precedes_its_approval_current_thread() {
+        assert_tool_started_precedes_its_approval().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tool_started_precedes_its_approval_multi_thread() {
+        assert_tool_started_precedes_its_approval().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2,18 +2,23 @@
 //!
 //! baiji 的确认门控需要人工裁决时，`serve` 不弹终端对话框，而是往标准输出发一条
 //! `approval/request`，再等桌宠用同一个 id 回应。回应由读标准输入的循环交给 [`Approvals::resolve`]。
+//!
+//! 交给 harness 的是 [`OrderedApprover`]：它先等这次调用的 `tool_started` 写出，再交给
+//! [`RemoteApprover`] 发请求，所以桌宠总是先看到 `tool_started`，再看到 `approval/request`。
 
 use super::events::tool_summary;
 use super::wire::{self, Outbox};
 use async_trait::async_trait;
 use baiji_agent::{Approver, ConfirmationDecision, ConfirmationRequest};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::oneshot;
+use std::time::Duration;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 /// 桌宠拒绝（或回答无法识别、回了 error）时回传给模型的理由
 pub const DENIED_BY_PET: &str = "denied by the user in the desktop pet";
@@ -125,6 +130,93 @@ impl Approver for RemoteApprover {
             // 发送端被丢弃（登记被清掉）按没有回答处理，同样拒绝
             answer = reply => decision_from(answer.ok().flatten().as_deref()),
         }
+    }
+}
+
+/// 一次运行里 `tool_started` 已经写往输出、还没被审批取走的调用 id。
+///
+/// runtime 先把 `ToolStarted` 交给 harness，再问确认门控；但 harness 经自己的转发任务把事件
+/// 交给 serve，审批请求却是门控直接发的，不等一下就可能抢在 `tool_started` 前面
+#[derive(Default)]
+pub struct StartedCalls {
+    ids: Mutex<HashSet<String>>,
+    changed: Notify,
+}
+
+impl StartedCalls {
+    /// 这次调用的 `tool_started` 已经交给 outbox（转发方发出那一行之后调用）
+    pub fn started(&self, call_id: &str) {
+        self.ids.lock().unwrap().insert(call_id.to_string());
+        self.changed.notify_waiters();
+    }
+
+    /// 这次调用的 `tool_finished` 已经发出：同一个 id 以后再出现，要重新等它的 `tool_started`
+    pub fn finished(&self, call_id: &str) {
+        self.ids.lock().unwrap().remove(call_id);
+    }
+
+    /// 等到这次调用的 `tool_started` 写出并取走登记；超过 `limit` 返回 false
+    async fn wait(&self, call_id: &str, limit: Duration) -> bool {
+        let written = async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                // 先登记等待再查表：查表之后、开始等之前写进来的，也会把这里叫醒
+                changed.as_mut().enable();
+                if self.ids.lock().unwrap().remove(call_id) {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(limit, written).await.is_ok()
+    }
+}
+
+/// 交给 harness 的审批人：请求带着调用 id 时，先等这次调用的 `tool_started` 写出，
+/// 再交给 [`RemoteApprover`]。等待期间运行被取消就直接拒绝；等满 `limit` 还没等到
+/// （少了一条事件）就照样发出，运行不会因此卡住
+pub struct OrderedApprover {
+    inner: RemoteApprover,
+    started: Arc<StartedCalls>,
+    limit: Duration,
+}
+
+impl OrderedApprover {
+    pub fn new(inner: RemoteApprover, started: Arc<StartedCalls>, limit: Duration) -> Self {
+        Self {
+            inner,
+            started,
+            limit,
+        }
+    }
+}
+
+#[async_trait]
+impl Approver for OrderedApprover {
+    async fn confirm(
+        &self,
+        request: ConfirmationRequest,
+        cancel: &CancellationToken,
+    ) -> ConfirmationDecision {
+        if let Some(call_id) = request.call_id.as_deref() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return ConfirmationDecision::Deny(RUN_CANCELLED.to_string());
+                }
+                written = self.started.wait(call_id, self.limit) => {
+                    if !written {
+                        warn!(
+                            "tool_started for call {call_id} was not written within {:?}; \
+                             sending the approval request anyway",
+                            self.limit
+                        );
+                    }
+                }
+            }
+        }
+        self.inner.confirm(request, cancel).await
     }
 }
 
@@ -250,6 +342,115 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(pending_count(&approvals), 0);
         assert!(!approvals.resolve(1, Some("allow".into())));
+    }
+
+    /// 等待中的 OrderedApprover：调用 id 为 c1，等待上限由测试给出
+    fn ordered(
+        limit: Duration,
+    ) -> (
+        Arc<OrderedApprover>,
+        Arc<StartedCalls>,
+        Arc<Approvals>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let approvals = Approvals::new();
+        let started = Arc::new(StartedCalls::default());
+        let approver = Arc::new(OrderedApprover::new(
+            RemoteApprover::new("r1".into(), tx, approvals.clone()),
+            started.clone(),
+            limit,
+        ));
+        (approver, started, approvals, rx)
+    }
+
+    fn c1_request() -> ConfirmationRequest {
+        ConfirmationRequest {
+            call_id: Some("c1".into()),
+            ..bash_request(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ordered_approver_waits_for_the_tool_started() {
+        let (approver, started, approvals, mut rx) = ordered(Duration::from_secs(30));
+        let task = tokio::spawn({
+            let approver = approver.clone();
+            async move {
+                approver
+                    .confirm(c1_request(), &CancellationToken::new())
+                    .await
+            }
+        });
+        // tool_started 还没写出：审批请求不发
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(rx.try_recv().is_err());
+        // 写出之后才发，并且登记被取走（同一个 id 再来要重新等）
+        started.started("c1");
+        let line: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(line["method"], "approval/request");
+        assert!(approvals.resolve(1, Some("allow".into())));
+        assert_eq!(task.await.unwrap(), ConfirmationDecision::Allow);
+        assert!(!started.ids.lock().unwrap().contains("c1"));
+    }
+
+    #[tokio::test]
+    async fn test_ordered_approver_without_call_id_does_not_wait() {
+        let (approver, _started, approvals, mut rx) = ordered(Duration::from_secs(30));
+        let task = tokio::spawn(async move {
+            approver
+                .confirm(bash_request(None), &CancellationToken::new())
+                .await
+        });
+        let line = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a request without call_id is sent at once")
+            .unwrap();
+        assert!(line.contains("approval/request"));
+        assert!(approvals.resolve(1, Some("deny".into())));
+        assert_eq!(
+            task.await.unwrap(),
+            ConfirmationDecision::Deny(DENIED_BY_PET.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ordered_approver_sends_anyway_after_the_limit() {
+        // tool_started 永远不来：等满上限后照样发出，运行不会卡住
+        let (approver, _started, approvals, mut rx) = ordered(Duration::from_millis(50));
+        let task = tokio::spawn(async move {
+            approver
+                .confirm(c1_request(), &CancellationToken::new())
+                .await
+        });
+        let line = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the request is sent after the limit")
+            .unwrap();
+        assert!(line.contains("approval/request"));
+        assert!(approvals.resolve(1, Some("allow".into())));
+        assert_eq!(task.await.unwrap(), ConfirmationDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn test_ordered_approver_cancel_while_waiting_denies() {
+        let (approver, _started, approvals, mut rx) = ordered(Duration::from_secs(30));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { approver.confirm(c1_request(), &cancel).await }
+        });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        assert_eq!(
+            task.await.unwrap(),
+            ConfirmationDecision::Deny(RUN_CANCELLED.into())
+        );
+        // 没有发出请求，也没有留下挂起的登记
+        assert!(rx.try_recv().is_err());
+        assert_eq!(pending_count(&approvals), 0);
     }
 
     #[tokio::test]
