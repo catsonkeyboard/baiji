@@ -1528,6 +1528,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_images_over_the_total_limit_fail_the_start_without_a_session() {
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let pictures = tempfile::tempdir().unwrap();
+        // 每张都在单张上限内，合计 41 MB
+        let sparse = |name: &str, len: u64| {
+            let path = pictures.path().join(name);
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            path
+        };
+        let a = sparse("a.png", images::MAX_IMAGE_BYTES);
+        let b = sparse("b.png", images::MAX_IMAGE_BYTES);
+        let c = sparse("c.png", 1024 * 1024);
+        let mut peer = Peer::start(backend.clone());
+
+        peer.send(&run_start_with_images(
+            1,
+            "r1",
+            cwd.path(),
+            "这是什么",
+            &[
+                (a.as_path(), "image/png"),
+                (b.as_path(), "image/png"),
+                (c.as_path(), "image/png"),
+            ],
+        ))
+        .await;
+        assert_eq!(
+            peer.recv().await,
+            json!({"id": 1, "error": {"code": -32602,
+                "message": "images too large in total (over 40 MB)"}})
+        );
+
+        // 和单张太大一样：没有会话、模型没被调用、没有任何 run/event
+        assert_no_session_files(&backend);
+        assert!(backend.seen().is_empty());
+        peer.close().await;
+        peer.join().await;
+        assert!(peer.recv_to_end().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_too_many_images_are_refused_as_invalid_params() {
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let pictures = tempfile::tempdir().unwrap();
+        let png = pictures.path().join("a.png");
+        std::fs::write(&png, b"foo").unwrap();
+        let mut peer = Peer::start(backend.clone());
+
+        let nine = vec![(png.as_path(), "image/png"); 9];
+        peer.send(&run_start_with_images(1, "r1", cwd.path(), "hi", &nine))
+            .await;
+        assert_eq!(
+            peer.recv().await,
+            json!({"id": 1, "error": {"code": -32602, "message": "too many images (max 8)"}})
+        );
+        assert_no_session_files(&backend);
+        assert!(backend.seen().is_empty());
+
+        // 刚好 8 张照常运行
+        peer.send(&run_start_with_images(
+            2,
+            "r1",
+            cwd.path(),
+            "hi",
+            &nine[..8],
+        ))
+        .await;
+        let ok = peer.recv_until(|m| is_terminal_of(m, "r1")).await;
+        assert!(ok[0]["result"]["sessionId"].is_string());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn test_an_unreadable_image_fails_the_start_without_a_session() {
         use std::os::unix::fs::PermissionsExt as _;
         let backend = TestBackend::new(false);

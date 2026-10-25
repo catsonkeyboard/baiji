@@ -10,28 +10,47 @@ use std::path::Path;
 
 /// 单张图片的大小上限（按文件大小，不是编码后的大小）
 pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+/// 一次提问最多带几张图片
+pub const MAX_IMAGES: usize = 8;
+/// 一次提问所有图片的大小总和上限（按文件大小）；防止几张大图合起来把内存和请求体撑爆
+pub const MAX_TOTAL_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
 /// 接受的图片类型；对端声明的类型不在这里就拒绝，不去嗅探文件内容
 pub const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// 读文件、编码；任何一张失败就返回给人看的原因（英文，协议错误）
 pub fn load_images(refs: &[ImageRef]) -> Result<Vec<ImagePart>, String> {
-    refs.iter().map(load_image).collect()
+    // 先量好每个文件的大小：单张超限、总和超限都在读任何一个字节之前拒绝
+    let sizes = refs.iter().map(image_size).collect::<Result<Vec<_>, _>>()?;
+    if sizes.iter().sum::<u64>() > MAX_TOTAL_IMAGE_BYTES {
+        return Err("images too large in total (over 40 MB)".to_string());
+    }
+    refs.iter()
+        .zip(sizes)
+        .map(|(image, size)| read_image(image, size))
+        .collect()
 }
 
-fn load_image(image: &ImageRef) -> Result<ImagePart, String> {
-    let shown = image.path.display();
-    let unreadable = |e: std::io::Error| format!("cannot read image {shown}: {e}");
+fn unreadable(image: &ImageRef, e: std::io::Error) -> String {
+    format!("cannot read image {}: {e}", image.path.display())
+}
 
-    // 先按文件大小拒绝，超大的文件一个字节也不读
-    let size = std::fs::metadata(&image.path).map_err(unreadable)?.len();
+/// 文件大小；单张超过上限就拒绝，超大的文件一个字节也不读
+fn image_size(image: &ImageRef) -> Result<u64, String> {
+    let size = std::fs::metadata(&image.path)
+        .map_err(|e| unreadable(image, e))?
+        .len();
     if size > MAX_IMAGE_BYTES {
         return Err(too_large(&image.path));
     }
+    Ok(size)
+}
+
+fn read_image(image: &ImageRef, size: u64) -> Result<ImagePart, String> {
     // 读的时候再设一次上限：文件在检查之后变大（或者不是普通文件）也读不出超过上限的内容
     let mut bytes = Vec::with_capacity(size as usize);
     std::fs::File::open(&image.path)
         .and_then(|file| file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(unreadable)?;
+        .map_err(|e| unreadable(image, e))?;
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(too_large(&image.path));
     }
@@ -161,6 +180,56 @@ mod tests {
         let parts = load_images(&[image_ref(&edge, "image/png")]).unwrap();
         // 20 MiB 的零字节：base64 长度是 ceil(n / 3) * 4
         assert_eq!(parts[0].data.len() as u64, MAX_IMAGE_BYTES.div_ceil(3) * 4);
+    }
+
+    /// 造一个指定大小的稀疏文件：不占磁盘，读出来是零
+    fn sparse_image(dir: &Path, name: &str, len: u64) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_images_exactly_at_the_total_limit_are_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = sparse_image(dir.path(), "a.png", MAX_IMAGE_BYTES);
+        let b = sparse_image(dir.path(), "b.png", MAX_IMAGE_BYTES);
+        // 两张刚好 20 MB，合计刚好 40 MB：每张都不超、合计也不超
+        assert_eq!(2 * MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES);
+        let parts = load_images(&[image_ref(&a, "image/png"), image_ref(&b, "image/png")]).unwrap();
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn test_images_over_the_total_limit_are_refused_before_reading_any_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = sparse_image(dir.path(), "a.png", MAX_IMAGE_BYTES);
+        let b = sparse_image(dir.path(), "b.png", MAX_IMAGE_BYTES);
+        let c = sparse_image(dir.path(), "c.png", 1024 * 1024);
+        let total_error = "images too large in total (over 40 MB)";
+
+        // 每张都在单张上限内，合计 41 MB：读文件之前就拒绝
+        let refs = [
+            image_ref(&a, "image/png"),
+            image_ref(&b, "image/png"),
+            image_ref(&c, "image/png"),
+        ];
+        assert_eq!(load_images(&refs).unwrap_err(), total_error);
+
+        // 一个读不了的目录排在最前面：真去读就会报 cannot read，报的是总和超限，说明一个文件也没读
+        let mut with_unreadable = vec![image_ref(dir.path(), "image/png")];
+        with_unreadable.extend(refs);
+        assert_eq!(load_images(&with_unreadable).unwrap_err(), total_error);
+
+        // 刚好超出 1 字节也拒绝
+        let one = sparse_image(dir.path(), "one.png", 1);
+        let err = load_images(&[
+            image_ref(&a, "image/png"),
+            image_ref(&b, "image/png"),
+            image_ref(&one, "image/png"),
+        ])
+        .unwrap_err();
+        assert_eq!(err, total_error);
     }
 
     #[cfg(unix)]

@@ -7,7 +7,7 @@
 //!
 //! id 可以是数字，也可以是字符串。本模块只做纯函数的解析与编码，不碰 I/O。
 
-use super::images::IMAGE_TYPES;
+use super::images::{IMAGE_TYPES, MAX_IMAGES};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -180,6 +180,10 @@ pub fn parse_run_start(params: &Value) -> Result<RunStart, String> {
 
     let images = match params.get("images") {
         None | Some(Value::Null) => Vec::new(),
+        // 张数先于逐项校验：太多就直接拒绝，不去检查每一项
+        Some(Value::Array(items)) if items.len() > MAX_IMAGES => {
+            return Err(format!("too many images (max {MAX_IMAGES})"));
+        }
         Some(Value::Array(items)) => items
             .iter()
             .map(|item| {
@@ -457,6 +461,20 @@ mod tests {
                 mime
             );
         }
+
+        // 张数上限：刚好 8 张收，9 张拒绝（先于逐项校验，所以第 9 项再坏也报张数）
+        let item = json!({"path": png_str, "mimeType": "image/png"});
+        assert_eq!(with(json!(vec![item.clone(); 8])).unwrap().images.len(), 8);
+        assert_eq!(
+            with(json!(vec![item.clone(); 9])).unwrap_err(),
+            "too many images (max 8)"
+        );
+        let mut nine_with_a_bad_one = vec![item; 8];
+        nine_with_a_bad_one.push(json!("x.png"));
+        assert_eq!(
+            with(json!(nine_with_a_bad_one)).unwrap_err(),
+            "too many images (max 8)"
+        );
 
         // 没有 images 键、null、空数组都是没有图片
         let params = json!({"runId": "r", "cwd": cwd, "prompt": "p"});
