@@ -619,7 +619,7 @@ struct ContentBlock {
 }
 
 /// image 块的 base64 来源（`{"type":"base64","media_type":…,"data":…}`）
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct ImageSource {
     #[serde(rename = "type")]
     source_type: &'static str,
@@ -627,6 +627,17 @@ struct ImageSource {
     /// 不开 serde 的 `rc` 特性（那要改 Cargo.toml），手写序列化直接按字符串输出
     #[serde(serialize_with = "serialize_arc_str")]
     data: Arc<str>,
+}
+
+/// 手写 Debug：只打印 MIME 类型和 base64 的长度，绝不打印图片内容，
+/// 防止包含它的请求被 `{:?}` 时把几 MB 的 base64 写进日志
+impl std::fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageSource")
+            .field("media_type", &self.media_type)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
 }
 
 fn serialize_arc_str<S: serde::Serializer>(
@@ -878,6 +889,18 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&plain[0]).unwrap(),
             r#"{"role":"user","content":[{"type":"text","text":"hi"}]}"#
+        );
+    }
+
+    #[test]
+    fn test_debug_output_of_an_image_block_does_not_contain_the_base64() {
+        let (_, msgs) = AnthropicProvider::convert_messages(&[image_msg()]);
+        let shown = format!("{msgs:?}");
+        assert!(!shown.contains("Zm9v"), "{shown}");
+        // 仍然说得清是什么图片、多大
+        assert!(
+            shown.contains(r#"ImageSource { media_type: "image/png", data_len: 4 }"#),
+            "{shown}"
         );
     }
 

@@ -87,7 +87,7 @@ pub enum InputContent {
     Parts(Vec<InputPart>),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputPart {
     InputText {
@@ -97,6 +97,20 @@ pub enum InputPart {
     InputImage {
         image_url: String,
     },
+}
+
+/// 手写 Debug：InputImage 带着整张图片的 base64，只打印长度，
+/// 防止包含它的请求被 `{:?}` 时把几 MB 的内容写进日志；InputText 照常打印文字
+impl std::fmt::Debug for InputPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InputText { text } => f.debug_struct("InputText").field("text", text).finish(),
+            Self::InputImage { image_url } => f
+                .debug_struct("InputImage")
+                .field("image_url_len", &image_url.len())
+                .finish(),
+        }
+    }
 }
 
 impl InputContent {
@@ -633,6 +647,25 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&plain.input[0]).unwrap(),
             r#"{"role":"user","content":"hi"}"#
+        );
+    }
+
+    #[test]
+    fn test_debug_output_of_an_input_image_does_not_contain_the_base64() {
+        let request = ChatRequest {
+            messages: vec![image_msg()],
+            ..sample_request()
+        };
+        let shown = format!("{:?}", build_request("gpt-5", &request, false));
+        assert!(!shown.contains("Zm9v"), "{shown}");
+        // 文字部分照常打印；图片只剩长度（"data:image/png;base64,Zm9v" 共 26 字节）
+        assert!(
+            shown.contains(r#"InputText { text: "这是什么" }"#),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("InputImage { image_url_len: 26 }"),
+            "{shown}"
         );
     }
 

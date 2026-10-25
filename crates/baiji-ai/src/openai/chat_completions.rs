@@ -76,10 +76,20 @@ pub enum ChatPart {
     ImageUrl { image_url: ChatImageUrl },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct ChatImageUrl {
     /// `data:<mime>;base64,<data>`
     pub url: String,
+}
+
+/// 手写 Debug：url 里带着整张图片的 base64，只打印长度，
+/// 防止包含它的请求被 `{:?}` 时把几 MB 的内容写进日志
+impl std::fmt::Debug for ChatImageUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatImageUrl")
+            .field("url_len", &self.url.len())
+            .finish()
+    }
 }
 
 impl ChatContent {
@@ -586,6 +596,18 @@ mod tests {
             serde_json::to_string(&convert_messages(&[Message::user("hi")])[0]).unwrap(),
             r#"{"role":"user","content":"hi"}"#
         );
+    }
+
+    #[test]
+    fn test_debug_output_of_an_image_part_does_not_contain_the_base64() {
+        let request = ChatRequest {
+            messages: vec![image_msg()],
+            ..sample_request()
+        };
+        let shown = format!("{:?}", build_request("gpt-4o", &request, false));
+        assert!(!shown.contains("Zm9v"), "{shown}");
+        // 仍然说得清有多长（"data:image/png;base64,Zm9v" 共 26 字节）
+        assert!(shown.contains("ChatImageUrl { url_len: 26 }"), "{shown}");
     }
 
     #[test]
