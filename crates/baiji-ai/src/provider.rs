@@ -62,12 +62,21 @@ pub trait Provider: Send + Sync {
 }
 
 /// Provider 构建配置
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProviderConfig {
     pub protocol: Protocol,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+}
+
+// 网关地址可能携带私有路径或查询参数。调试输出与上层 ResolvedProvider 一样只列安全字段。
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("protocol", &self.protocol)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProviderConfig {
@@ -161,6 +170,22 @@ pub fn build_provider(config: ProviderConfig) -> Result<Arc<dyn Provider>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_debug_omits_credentials_and_gateway() {
+        let config = ProviderConfig::new(
+            Protocol::OpenAIChat,
+            "https://example.invalid/private-route?token=private-query",
+            "synthetic-credential",
+            "example-model",
+        );
+        for text in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(text.contains("OpenAIChat"));
+            assert!(!text.contains("synthetic-credential"));
+            assert!(!text.contains("private-"));
+            assert!(!text.contains("example.invalid"));
+        }
+    }
 
     #[test]
     fn test_protocol_parse() {
