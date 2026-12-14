@@ -280,35 +280,7 @@ impl JsonlStore {
             session.meta.id == session_id,
             "session id does not match its record"
         );
-        // 调用和结果同批写入，异常断电仍可能只留下完整的调用行。
-        // 恢复视图保留一条明确的中断说明，不把孤立的调用发给严格配对的 API。
-        // 不改原始日志、不改变消息条数，确保以后重放 Summary 的计数仍然有效。
-        for index in 0..messages.len() {
-            if messages
-                .get(index + 1)
-                .is_some_and(|next| next.role == baiji_ai::Role::Tool)
-            {
-                continue;
-            }
-            let message = &mut messages[index];
-            if message.role == baiji_ai::Role::Assistant
-                && let Some(calls) = message.tool_calls.take()
-                && !calls.is_empty()
-            {
-                let names = calls
-                    .iter()
-                    .map(|call| call.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                message.reasoning = None;
-                if !message.content.is_empty() {
-                    message.content.push('\n');
-                }
-                message.content.push_str(&format!(
-                    "[Interrupted] No results recorded for {names}. Execution status unknown. Verify any side effects before retrying."
-                ));
-            }
-        }
+        reconcile_tool_history(&mut messages);
         session.messages = messages;
         session.derive_title();
         Ok(session)
@@ -333,6 +305,80 @@ impl JsonlStore {
             }
         }
         Ok(metas)
+    }
+}
+
+/// 崩溃或跳过损坏的行后，按每批调用的 ID 核对紧随其后的结果。
+/// 仅调整回放视图，保留原始日志和消息条数，避免后续 Summary 的计数偏移。
+fn reconcile_tool_history(mut messages: &mut [Message]) {
+    use baiji_ai::Role;
+    use std::collections::HashMap;
+
+    while let Some((message, tail)) = messages.split_first_mut() {
+        messages = tail;
+        if message.role == Role::Tool {
+            // 没有对应调用。各协议只会发送实际存在的 tool_results。
+            message.tool_results = None;
+            continue;
+        }
+        let Some(calls) = message
+            .tool_calls
+            .as_mut()
+            .filter(|_| message.role == Role::Assistant)
+        else {
+            continue;
+        };
+        let count = messages.iter().take_while(|m| m.role == Role::Tool).count();
+        let (rows, rest) = messages.split_at_mut(count);
+        messages = rest;
+        // 最常见的单次调用不分配索引。
+        if let ([call], [row]) = (calls.as_slice(), &*rows)
+            && let Some([result]) = row.tool_results.as_deref()
+            && !call.id.is_empty()
+            && call.id == result.tool_call_id
+        {
+            continue;
+        }
+        let mut counts = HashMap::<String, (usize, usize)>::new();
+        for call in calls.iter() {
+            counts.entry(call.id.clone()).or_default().0 += 1;
+        }
+        for result in rows.iter().flat_map(|m| m.tool_results.iter().flatten()) {
+            if let Some(pair) = counts.get_mut(&result.tool_call_id) {
+                pair.1 += 1;
+            }
+        }
+        let paired = |id: &str| !id.is_empty() && counts.get(id) == Some(&(1, 1));
+        for row in rows {
+            if let Some(results) = &mut row.tool_results {
+                results.retain(|r| paired(&r.tool_call_id));
+                if results.is_empty() {
+                    row.tool_results = None;
+                }
+            }
+        }
+        let mut missing = Vec::new();
+        calls.retain(|call| {
+            if paired(&call.id) {
+                true
+            } else {
+                missing.push(call.name.clone());
+                false
+            }
+        });
+        if calls.is_empty() {
+            message.tool_calls = None;
+        }
+        if !missing.is_empty() {
+            message.reasoning = None;
+            if !message.content.is_empty() {
+                message.content.push('\n');
+            }
+            message.content.push_str(&format!(
+                "[Interrupted] No unambiguous results for {}. Execution status unknown. Verify any side effects before retrying.",
+                missing.join(", ")
+            ));
+        }
     }
 }
 
@@ -757,6 +803,66 @@ mod tests {
             vec!["[Conversation Summary]\nq1/q2 condensed", "q3", "a3"],
             "resume must not reload history that was already compacted"
         );
+    }
+
+    #[test]
+    fn partial_tool_batch_keeps_only_unambiguous_pairs_on_replay() {
+        use baiji_ai::{ToolCall, ToolResult, ToolStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(dir.path());
+        let mut session = Session::new(None);
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: format!("tool_{id}"),
+            arguments: serde_json::json!({}),
+        };
+        let result = |id: &str| ToolResult {
+            tool_call_id: id.into(),
+            content: format!("result_{id}"),
+            status: Some(ToolStatus::Success),
+        };
+        session.messages = vec![
+            Message::user("start"),
+            Message::assistant("working").with_tool_calls(vec![
+                call("lost"),
+                call("ok"),
+                call("duplicate"),
+                call("later"),
+            ]),
+            Message::tool("").with_tool_results(vec![
+                result("ok"),
+                result("unknown"),
+                result("duplicate"),
+                result("duplicate"),
+            ]),
+            Message::tool("").with_tool_results(vec![result("later")]),
+            Message::user("next"),
+            Message::tool("").with_tool_results(vec![result("orphan")]),
+        ];
+        let id = &session.meta.id;
+        store.create_session(&session).unwrap();
+        let path = store.file_path(id).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let messages = store.load(id).unwrap().messages;
+        assert_eq!(messages.len(), session.messages.len());
+        let calls = messages[1].tool_calls.as_ref().unwrap();
+        assert_eq!(
+            calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["ok", "later"]
+        );
+        assert!(messages[1].content.starts_with("working"));
+        assert!(messages[1].content.contains("tool_lost"));
+        assert!(messages[1].content.contains("Execution status unknown"));
+        for (message, id) in [(&messages[2], "ok"), (&messages[3], "later")] {
+            let [item] = message.tool_results.as_deref().unwrap() else {
+                panic!("expected one matching result");
+            };
+            assert_eq!(item.tool_call_id, id);
+            assert_eq!(item.content, format!("result_{id}"));
+            assert_eq!(item.status, Some(ToolStatus::Success));
+        }
+        assert!(messages[5].tool_results.is_none());
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 
     #[test]
