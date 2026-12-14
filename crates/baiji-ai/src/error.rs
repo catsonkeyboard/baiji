@@ -17,7 +17,11 @@ pub struct ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} API error (HTTP {}): {}", self.provider, self.status, self.body)
+        write!(
+            f,
+            "{} API error (HTTP {}): {}",
+            self.provider, self.status, self.body
+        )
     }
 }
 
@@ -47,34 +51,178 @@ impl ApiError {
 
     /// 408 超时 / 409 冲突 / 425 / 429 限流 / 5xx（含 Anthropic 529 overloaded）
     pub fn is_transient(&self) -> bool {
-        matches!(self.status, 408 | 409 | 425 | 429) || self.status >= 500
+        ProviderFailure {
+            kind: ProviderErrorKind::from_http(self.status),
+            http_status: Some(self.status),
+            retry_after: self.retry_after,
+        }
+        .retryable()
     }
 }
 
-/// 该错误是否值得重试
-pub fn is_transient_error(error: &anyhow::Error) -> bool {
+/// 重试、追踪和客户端共用的错误分类。此处没有 URL、请求正文和服务端原始报错。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderErrorKind {
+    Authentication,
+    Permission,
+    RateLimit,
+    Timeout,
+    Transport,
+    Server,
+    Request,
+    Protocol,
+    Other,
+}
+
+impl ProviderErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Authentication => "authentication",
+            Self::Permission => "permission",
+            Self::RateLimit => "rate_limit",
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::Server => "server",
+            Self::Request => "request",
+            Self::Protocol => "protocol",
+            Self::Other => "provider",
+        }
+    }
+
+    fn from_http(status: u16) -> Self {
+        match status {
+            401 => Self::Authentication,
+            403 => Self::Permission,
+            429 => Self::RateLimit,
+            408 | 504 => Self::Timeout,
+            500.. => Self::Server,
+            _ => Self::Request,
+        }
+    }
+
+    pub(crate) fn from_stream(code: Option<&str>, message: &str) -> Self {
+        match code {
+            Some(
+                "overloaded_error"
+                | "overloaded"
+                | "server_error"
+                | "internal_server_error"
+                | "api_error",
+            ) => Self::Server,
+            Some("rate_limit" | "rate_limit_error" | "rate_limit_exceeded") => Self::RateLimit,
+            Some("timeout" | "request_timeout" | "timeout_error") => Self::Timeout,
+            Some("authentication_error" | "invalid_api_key") => Self::Authentication,
+            Some("permission_error" | "insufficient_quota") => Self::Permission,
+            Some("invalid_request_error") => Self::Request,
+            Some(_) => Self::Other,
+            None => {
+                let lower = message.to_lowercase();
+                if lower.contains("overloaded") || lower.contains("server_error") {
+                    Self::Server
+                } else if lower.contains("rate_limit") || lower.contains("rate limit") {
+                    Self::RateLimit
+                } else if lower.contains("timeout") || lower.contains("timed out") {
+                    Self::Timeout
+                } else {
+                    Self::Other
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderFailure {
+    pub kind: ProviderErrorKind,
+    pub http_status: Option<u16>,
+    pub retry_after: Option<Duration>,
+}
+
+impl ProviderFailure {
+    pub fn retryable(self) -> bool {
+        matches!(self.http_status, Some(409 | 425))
+            || matches!(
+                self.kind,
+                ProviderErrorKind::RateLimit
+                    | ProviderErrorKind::Timeout
+                    | ProviderErrorKind::Transport
+                    | ProviderErrorKind::Server
+            )
+    }
+}
+
+pub fn classify_error(error: &anyhow::Error) -> ProviderFailure {
+    let plain = |kind| ProviderFailure {
+        kind,
+        http_status: None,
+        retry_after: None,
+    };
     for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<crate::sse::StreamFailure>() {
+            return plain(failure.kind);
+        }
         if let Some(api) = cause.downcast_ref::<ApiError>() {
-            return api.is_transient();
+            return ProviderFailure {
+                kind: ProviderErrorKind::from_http(api.status),
+                http_status: Some(api.status),
+                retry_after: api.retry_after,
+            };
         }
         if let Some(http) = cause.downcast_ref::<reqwest::Error>() {
-            // 连接失败 / 超时 / 响应体中途断开可重试；请求构造、重定向、解码错误不可
-            return http.is_timeout() || http.is_connect() || http.is_body() || http.is_request();
+            if let Some(status) = http.status() {
+                let status = status.as_u16();
+                return ProviderFailure {
+                    kind: ProviderErrorKind::from_http(status),
+                    http_status: Some(status),
+                    retry_after: None,
+                };
+            }
+            return plain(if http.is_timeout() {
+                ProviderErrorKind::Timeout
+            } else if http.is_builder() || http.is_redirect() {
+                ProviderErrorKind::Request
+            } else if http.is_connect() || http.is_body() || http.is_request() {
+                ProviderErrorKind::Transport
+            } else {
+                ProviderErrorKind::Protocol
+            });
         }
     }
-    // 流内错误事件只有文本（StreamChunk::Error）：仅认厂商明确的过载/限流类型
-    let text = error.to_string().to_lowercase();
-    ["overloaded", "rate_limit", "rate limit", "server_error", "timeout", "timed out"]
-        .iter()
-        .any(|kw| text.contains(kw))
+    // 外部 Provider 可能只返回 StreamChunk::Error 字符串。
+    plain(
+        error
+            .to_string()
+            .strip_prefix("Stream error: ")
+            .map_or(ProviderErrorKind::Other, |msg| {
+                ProviderErrorKind::from_stream(None, msg)
+            }),
+    )
 }
 
-/// 服务端建议的重试等待（`Retry-After`）
+pub fn is_transient_error(error: &anyhow::Error) -> bool {
+    classify_error(error).retryable()
+}
+
 pub fn retry_after(error: &anyhow::Error) -> Option<Duration> {
-    error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<ApiError>())
-        .and_then(|api| api.retry_after)
+    classify_error(error).retry_after
+}
+
+fn allow_redirect(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    previous.len() < 10
+        && previous
+            .first()
+            .is_some_and(|first| first.origin() == next.origin())
+}
+
+/// 带凭证的模型请求仅跟随同源跳转。其他跳转交给调用方按 HTTP 错误处理。
+pub(crate) fn provider_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if allow_redirect(attempt.previous(), attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 /// 共享的 HTTP 客户端配置。
@@ -83,15 +231,40 @@ pub fn retry_after(error: &anyhow::Error) -> Option<Duration> {
 ///   但卡死的连接会在超时后报错（此前会一直挂到用户手动取消）
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(provider_redirects())
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(180))
         .build()
-        .unwrap_or_default()
+        .or_else(|_| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        })
+        .expect("failed to initialize provider HTTP client")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirects_stay_on_the_configured_origin_and_stop_at_the_limit() {
+        let url = |value| reqwest::Url::parse(value).unwrap();
+        let initial = url("https://gateway.invalid/v1/models");
+        let next = url("https://gateway.invalid:443/models");
+        assert!(allow_redirect(std::slice::from_ref(&initial), &next));
+        for target in [
+            "http://gateway.invalid/models",
+            "https://gateway.invalid:9443/models",
+            "https://different.invalid/models",
+        ] {
+            assert!(!allow_redirect(
+                std::slice::from_ref(&initial),
+                &url(target)
+            ));
+        }
+        assert!(!allow_redirect(&vec![initial; 10], &next));
+    }
 
     fn api(status: u16) -> anyhow::Error {
         anyhow::Error::new(ApiError {
@@ -117,8 +290,12 @@ mod tests {
 
         // 文本里碰巧有 "500"/"connection" 的普通错误不再被重试
         assert!(!is_transient_error(&anyhow::anyhow!("file has 500 lines")));
-        assert!(!is_transient_error(&anyhow::anyhow!("invalid connection string in args")));
+        assert!(!is_transient_error(&anyhow::anyhow!(
+            "invalid connection string in args"
+        )));
         // 流内过载事件可重试
-        assert!(is_transient_error(&anyhow::anyhow!("Stream error: overloaded_error")));
+        assert!(is_transient_error(&anyhow::anyhow!(
+            "Stream error: overloaded_error"
+        )));
     }
 }

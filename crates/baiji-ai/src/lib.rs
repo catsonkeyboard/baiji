@@ -13,16 +13,24 @@ pub mod models;
 pub mod openai;
 pub mod provider;
 pub mod schema;
+mod sse;
 pub mod types;
 pub mod vendors;
 
-pub use error::{http_client, is_transient_error, retry_after, ApiError};
+pub use error::{
+    ApiError, ProviderErrorKind, ProviderFailure, classify_error, http_client, is_transient_error,
+    retry_after,
+};
 pub use models::{
-    discover_models, list_models, model_limits, pick_default_model, ModelInfo, ModelLimits,
+    ModelInfo, ModelLimits, discover_models, list_models, model_limits, pick_default_model,
 };
-pub use provider::{build_provider, Protocol, Provider, ProviderConfig};
-pub use types::{current_turn_start, ImagePart, ReasoningBlock, StopReason,
-    ChatRequest, ChatResponse, Message, Role, StreamChunk, ThinkingLevel, TokenUsage, ToolCall, ToolDefinition,
-    ToolResult,
+pub use provider::{Protocol, Provider, ProviderConfig, build_provider};
+pub use types::{
+    ChatRequest, ChatResponse, ImagePart, Message, ReasoningBlock, Role, StopReason, StreamChunk,
+    ThinkingLevel, TokenUsage, ToolCall, ToolDefinition, ToolResult,
+    current_turn_start,
 };
-pub use vendors::{all_vendors, auto_endpoint, expand_env_vars, find_vendor, resolve_vendor, EndpointVariant, VendorPreset};
+pub use vendors::{
+    EndpointVariant, VendorPreset, all_vendors, auto_endpoint, expand_env_vars, find_vendor,
+    resolve_vendor,
+};

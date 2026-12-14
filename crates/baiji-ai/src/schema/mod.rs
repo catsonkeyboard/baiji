@@ -418,7 +418,13 @@ mod tests {
             }
         });
         let out = normalize(&schema, &OPENAI_COMPATIBLE);
-        assert_eq!(out["properties"]["kind"]["enum"], json!(["format", "uniqueItems"]));
-        assert_eq!(out["properties"]["cfg"]["default"], json!({"format": "uri"}));
+        assert_eq!(
+            out["properties"]["kind"]["enum"],
+            json!(["format", "uniqueItems"])
+        );
+        assert_eq!(
+            out["properties"]["cfg"]["default"],
+            json!({"format": "uri"})
+        );
     }
 }

@@ -4,12 +4,12 @@
 //! 用户只需提供 API Key 即可接入。所有字段都可在配置中覆盖。
 //!
 //! 接入地址来源（2026-09 查证）：
-//! - TokenHub: https://cloud.tencent.com/document/product/1823/130079
-//! - OpenCode Zen: https://opencode.ai/docs/zen/
-//! - Kimi Code: https://www.kimi.com/code/docs/en/third-party-tools/claude-code.html
-//! - GLM Coding Plan: https://docs.bigmodel.cn/cn/coding-plan/tool/others
-//! - MiniMax: https://platform.minimax.io/docs/api-reference/text-openai-api
-//! - MiMo: https://mimo.mi.com/docs/zh-CN/quick-start/summary/first-api-call
+//! - [TokenHub](https://cloud.tencent.com/document/product/1823/130079)
+//! - [OpenCode Zen](https://opencode.ai/docs/zen/)
+//! - [Kimi Code](https://www.kimi.com/code/docs/en/third-party-tools/claude-code.html)
+//! - [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/tool/others)
+//! - [MiniMax](https://platform.minimax.io/docs/api-reference/text-openai-api)
+//! - [MiMo](https://mimo.mi.com/docs/zh-CN/quick-start/summary/first-api-call)
 
 use crate::provider::Protocol;
 
@@ -68,7 +68,7 @@ impl VendorPreset {
 
 static VENDORS: &[VendorPreset] = &[
     VendorPreset {
-variants: &[],
+        variants: &[],
         id: "openai",
         display_name: "OpenAI",
         protocol: Protocol::OpenAIChat,
@@ -80,7 +80,7 @@ variants: &[],
         aliases: &[],
     },
     VendorPreset {
-variants: &[],
+        variants: &[],
         id: "anthropic",
         display_name: "Anthropic",
         protocol: Protocol::Anthropic,
@@ -92,7 +92,7 @@ variants: &[],
         aliases: &["claude"],
     },
     VendorPreset {
-variants: &[],
+        variants: &[],
         id: "openrouter",
         display_name: "OpenRouter",
         protocol: Protocol::OpenAIChat,
@@ -104,15 +104,13 @@ variants: &[],
         aliases: &["router"],
     },
     VendorPreset {
-variants: &[
-            EndpointVariant {
-                name: "anthropic",
-                protocol: Protocol::Anthropic,
-                base_url: "https://dashscope.aliyuncs.com/apps/anthropic",
-                note: "Anthropic 兼容（Claude Code 接入）；另有 coding.dashscope… 编程专用端点",
-                default_model: None,
-            },
-        ],
+        variants: &[EndpointVariant {
+            name: "anthropic",
+            protocol: Protocol::Anthropic,
+            base_url: "https://dashscope.aliyuncs.com/apps/anthropic",
+            note: "Anthropic 兼容（Claude Code 接入）；另有 coding.dashscope… 编程专用端点",
+            default_model: None,
+        }],
         id: "bailian",
         display_name: "阿里云百炼 (DashScope)",
         protocol: Protocol::OpenAIChat,
@@ -124,7 +122,7 @@ variants: &[
         aliases: &["dashscope", "aliyun", "qwen"],
     },
     VendorPreset {
-variants: &[],
+        variants: &[],
         id: "tencent",
         display_name: "腾讯云 TokenHub",
         protocol: Protocol::OpenAIChat,
@@ -137,7 +135,7 @@ variants: &[],
         aliases: &["tokenhub", "hunyuan"],
     },
     VendorPreset {
-variants: &[
+        variants: &[
             EndpointVariant {
                 name: "anthropic",
                 protocol: Protocol::Anthropic,
@@ -171,7 +169,7 @@ variants: &[
         aliases: &["zhipu", "bigmodel"],
     },
     VendorPreset {
-variants: &[
+        variants: &[
             EndpointVariant {
                 name: "anthropic",
                 protocol: Protocol::Anthropic,
@@ -207,15 +205,13 @@ variants: &[
         aliases: &["moonshot"],
     },
     VendorPreset {
-variants: &[
-            EndpointVariant {
-                name: "anthropic",
-                protocol: Protocol::Anthropic,
-                base_url: "https://api.deepseek.com/anthropic",
-                note: "Anthropic 协议兼容端点",
-                default_model: None,
-            },
-        ],
+        variants: &[EndpointVariant {
+            name: "anthropic",
+            protocol: Protocol::Anthropic,
+            base_url: "https://api.deepseek.com/anthropic",
+            note: "Anthropic 协议兼容端点",
+            default_model: None,
+        }],
         id: "deepseek",
         display_name: "DeepSeek",
         protocol: Protocol::OpenAIChat,
@@ -227,15 +223,13 @@ variants: &[
         aliases: &[],
     },
     VendorPreset {
-variants: &[
-            EndpointVariant {
-                name: "anthropic",
-                protocol: Protocol::Anthropic,
-                base_url: "https://api.minimaxi.com/anthropic",
-                note: "MiniMax Coding Plan（国内）；国际站为 https://api.minimax.io/anthropic",
-                default_model: None,
-            },
-        ],
+        variants: &[EndpointVariant {
+            name: "anthropic",
+            protocol: Protocol::Anthropic,
+            base_url: "https://api.minimaxi.com/anthropic",
+            note: "MiniMax Coding Plan（国内）；国际站为 https://api.minimax.io/anthropic",
+            default_model: None,
+        }],
         id: "minimax",
         display_name: "MiniMax",
         protocol: Protocol::OpenAIChat,
@@ -247,15 +241,13 @@ variants: &[
         aliases: &[],
     },
     VendorPreset {
-variants: &[
-            EndpointVariant {
-                name: "anthropic",
-                protocol: Protocol::Anthropic,
-                base_url: "https://api.xiaomimimo.com/anthropic",
-                note: "MiMo Token Plan / Claude Code 接入（Anthropic 协议）",
-                default_model: None,
-            },
-        ],
+        variants: &[EndpointVariant {
+            name: "anthropic",
+            protocol: Protocol::Anthropic,
+            base_url: "https://api.xiaomimimo.com/anthropic",
+            note: "MiMo Token Plan / Claude Code 接入（Anthropic 协议）",
+            default_model: None,
+        }],
         id: "mimo",
         display_name: "小米 MiMo",
         protocol: Protocol::OpenAIChat,
@@ -267,7 +259,7 @@ variants: &[
         aliases: &["xiaomi"],
     },
     VendorPreset {
-// 协议按模型家族划分（https://opencode.ai/docs/zen/）：选错端点会被拒绝
+        // 协议按模型家族划分（https://opencode.ai/docs/zen/）：选错端点会被拒绝
         variants: &[
             EndpointVariant {
                 name: "responses",
@@ -297,7 +289,7 @@ variants: &[
         aliases: &["zen"],
     },
     VendorPreset {
-variants: &[],
+        variants: &[],
         id: "xai",
         display_name: "xAI (Grok)",
         protocol: Protocol::OpenAIChat,
@@ -318,11 +310,13 @@ pub fn all_vendors() -> &'static [VendorPreset] {
 /// 按 ID 或别名查找厂商预设（大小写不敏感）
 pub fn find_vendor(name: &str) -> Option<&'static VendorPreset> {
     let lower = name.to_ascii_lowercase();
-    VENDORS.iter().find(|v| v.id == lower || v.aliases.contains(&lower.as_str()))
+    VENDORS
+        .iter()
+        .find(|v| v.id == lower || v.aliases.contains(&lower.as_str()))
 }
 
 /// 协议随模型家族而定的聚合厂商：按模型 id 推断应走的端点名（"api" = 默认端点）。
-/// 目前只有 OpenCode Zen（https://opencode.ai/docs/zen/）：
+/// 目前只有 [OpenCode Zen](https://opencode.ai/docs/zen/)：
 /// Claude / Qwen → Anthropic Messages，GPT / Grok → Responses，其余 → Chat Completions。
 /// 用户显式配置了 `endpoint` 时不应调用本函数覆盖。
 pub fn auto_endpoint(vendor: &VendorPreset, model: &str) -> Option<&'static str> {
@@ -337,6 +331,26 @@ pub fn auto_endpoint(vendor: &VendorPreset, model: &str) -> Option<&'static str>
     } else {
         "api"
     })
+}
+
+/// 启动和热切换共用。聚合厂商仅在未指定端点及协议时按模型自动路由。
+pub fn resolve_model_route(
+    vendor: &VendorPreset,
+    model: &str,
+    endpoint: Option<&str>,
+    base_url: Option<&str>,
+    protocol: Option<&str>,
+) -> anyhow::Result<crate::provider::ProviderConfig> {
+    let endpoint = endpoint.or_else(|| {
+        if protocol.is_some() || model.is_empty() {
+            None
+        } else {
+            auto_endpoint(vendor, model)
+        }
+    });
+    let mut config = resolve_vendor(vendor, endpoint, base_url, protocol)?;
+    config.model = model.to_owned();
+    Ok(config)
 }
 
 /// 厂商预设 + 端点选择 + 用户覆盖项 → Provider 配置。
@@ -361,10 +375,15 @@ pub fn resolve_vendor(
         base_url = variant.base_url;
     }
     if let Some(s) = protocol_override {
-        protocol = crate::provider::Protocol::parse(s)
-            .ok_or_else(|| anyhow::anyhow!("未知的协议 '{}'，可选: anthropic / chat / responses", s))?;
+        protocol = crate::provider::Protocol::parse(s).ok_or_else(|| {
+            anyhow::anyhow!("未知的协议 '{}'，可选: anthropic / chat / responses", s)
+        })?;
     }
     if let Some(s) = base_url_override.filter(|s| !s.trim().is_empty()) {
+        anyhow::ensure!(
+            crate::provider::valid_base_url(s),
+            crate::provider::InvalidBaseUrl
+        );
         base_url = s;
     }
     Ok(crate::provider::ProviderConfig {
@@ -413,8 +432,13 @@ mod tests {
         assert_eq!(cfg.base_url, "https://open.bigmodel.cn/api/paas/v4");
         assert_eq!(cfg.protocol, Protocol::OpenAIChat);
 
-        let cfg = resolve_vendor(preset, None, Some("https://relay.local/v1"), Some("anthropic"))
-            .unwrap();
+        let cfg = resolve_vendor(
+            preset,
+            None,
+            Some("https://relay.local/v1"),
+            Some("anthropic"),
+        )
+        .unwrap();
         assert_eq!(cfg.base_url, "https://relay.local/v1");
         assert_eq!(cfg.protocol, Protocol::Anthropic);
 
@@ -492,32 +516,19 @@ pub fn expand_env_vars(content: &str) -> String {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(body.len());
         let name = &body[..name_end];
-        if name.is_empty() {
+        let tail = &body[name_end..];
+        if name.is_empty() || (braced && !tail.starts_with('}')) {
+            // 占位符不完整时只消费 '$'，不能跳过下一字符的第一个 UTF-8 字节。
             out.push('$');
             rest = after;
             continue;
         }
+        let next = if braced { &tail[1..] } else { tail };
         match std::env::var(name) {
             Ok(value) => out.push_str(&value),
-            Err(_) => {
-                out.push('$');
-                if braced {
-                    out.push('{');
-                    out.push_str(name);
-                    out.push('}');
-                    rest = &body[name_end + 1.min(body.len() - name_end)..];
-                } else {
-                    out.push_str(name);
-                    rest = &body[name_end..];
-                }
-                continue;
-            }
+            Err(_) => out.push_str(&rest[pos..rest.len() - next.len()]),
         }
-        rest = if braced {
-            &body[name_end + 1.min(body.len() - name_end)..]
-        } else {
-            &body[name_end..]
-        };
+        rest = next;
     }
     out.push_str(rest);
     out
@@ -526,6 +537,13 @@ pub fn expand_env_vars(content: &str) -> String {
 #[cfg(test)]
 mod env_tests {
     use super::*;
+
+    #[test]
+    fn malformed_braced_placeholders_preserve_adjacent_unicode() {
+        for original in ["${NO_SUCH_BAIJI_ENV中文}", "${BAIJI_UNFINISHED", "${NAME!}"] {
+            assert_eq!(expand_env_vars(original), original);
+        }
+    }
 
     #[test]
     fn test_expand_env_vars() {

@@ -372,7 +372,8 @@ fn extract_text(content: Option<&Value>) -> String {
 #[derive(Debug, Default)]
 pub struct ResponsesStreamState {
     /// (item_id, 缓冲的工具调用)，按 output_item.added 到达顺序排列
-    tools: Vec<(String, BufferedTool)>,
+    tools: Vec<BufferedTool>,
+    saw_text: bool,
     /// response.incomplete 的原因（如 max_output_tokens）
     incomplete_reason: Option<String>,
     /// 是否收到 response.completed / response.incomplete
@@ -381,11 +382,27 @@ pub struct ResponsesStreamState {
     finished: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct BufferedTool {
+    item_id: Option<String>,
+    output_index: Option<usize>,
+    sealed: bool,
     call_id: String,
     name: String,
     arguments: String,
+}
+
+impl BufferedTool {
+    fn finish_arguments(&mut self, snapshot: Option<String>) -> Result<(), &'static str> {
+        if let Some(args) = snapshot.filter(|s| !s.trim().is_empty()) {
+            if self.sealed && !self.arguments.is_empty() && self.arguments != args {
+                return Err("conflicting final function arguments");
+            }
+            self.arguments = args;
+        }
+        self.sealed = true;
+        Ok(())
+    }
 }
 
 impl ResponsesStreamState {
@@ -411,12 +428,21 @@ impl ResponsesStreamState {
 
         match event.event_type.as_str() {
             "response.output_text.delta" => match event.delta {
-                Some(d) if !d.is_empty() => vec![StreamChunk::Content(d)],
+                Some(d) if !d.is_empty() => {
+                    self.saw_text = true;
+                    vec![StreamChunk::Content(d)]
+                }
                 _ => Vec::new(),
             },
             "response.output_item.done" => {
                 // reasoning 项完成：密文此时才完整
                 match event.item {
+                    Some(item) if item.item_type == "function_call" => {
+                        if let Err(reason) = self.record_item(item, event.output_index, true) {
+                            return self.fail(reason);
+                        }
+                        Vec::new()
+                    }
                     Some(item) if item.item_type == "reasoning" => {
                         match (item.id, item.encrypted_content) {
                             (Some(id), Some(encrypted_content))
@@ -447,53 +473,84 @@ impl ResponsesStreamState {
                 }
             }
             "response.output_item.added" => {
-                if let Some(item) = event.item {
-                    if item.item_type == "function_call" {
-                        self.tools.push((
-                            item.id.unwrap_or_default(),
-                            BufferedTool {
-                                call_id: item.call_id.unwrap_or_default(),
-                                name: item.name.unwrap_or_default(),
-                                arguments: String::new(),
-                            },
-                        ));
-                    }
+                if let Some(item) = event.item
+                    && item.item_type == "function_call"
+                    && let Err(reason) = self.record_item(item, event.output_index, false)
+                {
+                    return self.fail(reason);
                 }
                 Vec::new()
             }
-            "response.function_call_arguments.delta" => {
-                if let Some(delta) = event.delta {
-                    if !delta.is_empty() {
-                        let idx = event
-                            .item_id
-                            .as_deref()
-                            .and_then(|id| self.tools.iter().rposition(|(iid, _)| iid == id))
-                            .unwrap_or_else(|| self.tools.len().saturating_sub(1));
-                        if let Some((_, tool)) = self.tools.get_mut(idx) {
-                            tool.arguments.push_str(&delta);
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let id = event.item_id.as_deref().filter(|s| !s.is_empty());
+                let index = match self.locate(id, event.output_index, None) {
+                    Ok(Some(i)) => i,
+                    Ok(None)
+                        if id.is_none()
+                            && event.output_index.is_none()
+                            && self.tools.len() == 1 =>
+                    {
+                        0
+                    }
+                    _ => return self.fail("unmatched function argument event"),
+                };
+                let tool = &mut self.tools[index];
+                if event.event_type.ends_with(".done") {
+                    if let Err(reason) = tool.finish_arguments(event.arguments) {
+                        return self.fail(reason);
+                    }
+                } else if let Some(delta) = event.delta.filter(|s| !s.is_empty()) {
+                    if tool.sealed {
+                        return self.fail("arguments after function completion");
+                    }
+                    tool.arguments.push_str(&delta);
+                }
+                Vec::new()
+            }
+            "response.completed" | "response.incomplete" => {
+                if event.event_type == "response.incomplete" {
+                    self.incomplete_reason = Some(
+                        event
+                            .response
+                            .as_ref()
+                            .and_then(|r| {
+                                r.pointer("/incomplete_details/reason")
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("incomplete")
+                            .to_string(),
+                    );
+                }
+                let mut out = Vec::new();
+                self.saw_terminal = true;
+                self.capture_usage(event.response.as_ref());
+                // 有些兼容端点只在终帧返回完整输出。已有增量时不重复发送正文或调用。
+                if let Some(Value::Array(items)) = event
+                    .response
+                    .and_then(|mut r| r.get_mut("output").map(Value::take))
+                {
+                    for (index, value) in items.into_iter().enumerate() {
+                        let Ok(item) = serde_json::from_value::<OutputItem>(value) else {
+                            return self.fail("invalid response output item");
+                        };
+                        match item.item_type.as_str() {
+                            "function_call" => {
+                                if let Err(reason) = self.record_item(item, Some(index), true) {
+                                    return self.fail(reason);
+                                }
+                            }
+                            "message" if !self.saw_text => {
+                                let text = extract_text(item.content.as_ref());
+                                if !text.is_empty() {
+                                    out.push(StreamChunk::Content(text));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
-                Vec::new()
-            }
-            "response.completed" => {
-                self.saw_terminal = true;
-                self.capture_usage(event.response.as_ref());
-                self.finish()
-            }
-            "response.incomplete" => {
-                let reason = event
-                    .response
-                    .as_ref()
-                    .and_then(|r| {
-                        r.pointer("/incomplete_details/reason")
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or("incomplete");
-                self.incomplete_reason = Some(reason.to_string());
-                self.capture_usage(event.response.as_ref());
-                self.saw_terminal = true;
-                self.finish()
+                out.extend(self.finish());
+                out
             }
             "response.failed" | "error" => {
                 self.finished = true;
@@ -510,6 +567,74 @@ impl ResponsesStreamState {
             // response.created / response.in_progress / *.done 等事件忽略
             _ => Vec::new(),
         }
+    }
+
+    fn fail(&mut self, reason: &str) -> Vec<StreamChunk> {
+        self.finished = true;
+        self.tools.clear();
+        vec![StreamChunk::Error(reason.to_owned())]
+    }
+
+    /// 输出项 ID、函数调用 ID 和输出序号若同时出现，必须指向同一项。
+    fn locate(
+        &self,
+        item_id: Option<&str>,
+        output_index: Option<usize>,
+        call_id: Option<&str>,
+    ) -> Result<Option<usize>, &'static str> {
+        let mut found = None;
+        for (i, tool) in self.tools.iter().enumerate() {
+            let comparisons = [
+                item_id.zip(tool.item_id.as_deref()).map(|(a, b)| a == b),
+                output_index.zip(tool.output_index).map(|(a, b)| a == b),
+                call_id
+                    .filter(|_| !tool.call_id.is_empty())
+                    .map(|id| id == tool.call_id),
+            ];
+            if comparisons.contains(&Some(true)) {
+                if comparisons.contains(&Some(false)) || found.is_some() {
+                    return Err("conflicting function call identifiers");
+                }
+                found = Some(i);
+            }
+        }
+        Ok(found)
+    }
+
+    fn record_item(
+        &mut self,
+        item: OutputItem,
+        output_index: Option<usize>,
+        done: bool,
+    ) -> Result<(), &'static str> {
+        let item_id = item.id.filter(|s| !s.is_empty());
+        let call_id = item.call_id.filter(|s| !s.is_empty());
+        let index = self.locate(item_id.as_deref(), output_index, call_id.as_deref())?;
+        let tool = match index {
+            Some(i) if done => &mut self.tools[i],
+            Some(_) => return Err("duplicate function call start"),
+            None => {
+                self.tools.push(BufferedTool::default());
+                self.tools.last_mut().unwrap()
+            }
+        };
+        tool.item_id = item_id.or(tool.item_id.take());
+        tool.output_index = output_index.or(tool.output_index);
+        if let Some(id) = call_id {
+            tool.call_id = id;
+        }
+        if let Some(name) = item.name.filter(|n| !n.is_empty()) {
+            if !tool.name.is_empty() && tool.name != name {
+                return Err("conflicting function names");
+            }
+            tool.name = name;
+        }
+        if done {
+            tool.finish_arguments(item.arguments)?;
+        } else {
+            tool.arguments = item.arguments.unwrap_or_default();
+        }
+        Ok(())
     }
 
     /// SSE 流终止（即使服务端未发 response.completed）时的兜底 flush
@@ -544,9 +669,9 @@ impl ResponsesStreamState {
         let mut out = Vec::new();
 
         let tools = std::mem::take(&mut self.tools);
-        for (i, (_, mut tool)) in tools.into_iter().enumerate() {
+        for (i, mut tool) in tools.into_iter().enumerate() {
             if tool.name.is_empty() {
-                continue;
+                return vec![StreamChunk::Error("missing function name".into())];
             }
             if tool.call_id.is_empty() {
                 tool.call_id = format!("call_{}", i);
@@ -591,6 +716,10 @@ struct ResponsesStreamEvent {
     /// output_text.delta / function_call_arguments.delta 携带的增量文本
     #[serde(default)]
     delta: Option<String>,
+    #[serde(default)]
+    output_index: Option<usize>,
+    #[serde(default)]
+    arguments: Option<String>,
     /// function_call_arguments.delta 通过 item_id（fc_*）定位调用
     #[serde(default)]
     item_id: Option<String>,
@@ -797,6 +926,92 @@ mod tests {
     }
 
     #[test]
+    fn output_index_and_repeated_final_snapshots_deliver_each_call_once() {
+        let mut state = ResponsesStreamState::default();
+        for data in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_a","name":"first","call_id":"a"}}"#,
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_b","name":"second","call_id":"b"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"n\":1}"}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_b","arguments":"{\"n\":2}"}}"#,
+        ] {
+            assert!(state.process_data(data).is_empty());
+        }
+        let out = state.process_data(r#"{"type":"response.completed","response":{"output":[
+            {"type":"function_call","id":"fc_a","call_id":"a","name":"first","arguments":"{\"n\":1}"},
+            {"type":"function_call","id":"fc_b","call_id":"b","name":"second","arguments":"{\"n\":2}"}
+        ]}}"#);
+        assert_eq!(out.len(), 6);
+        assert_eq!(
+            out[1],
+            StreamChunk::ToolCallArguments {
+                id: "a".into(),
+                arguments: r#"{"n":1}"#.into()
+            }
+        );
+        assert_eq!(
+            out[3],
+            StreamChunk::ToolCallArguments {
+                id: "b".into(),
+                arguments: r#"{"n":2}"#.into()
+            }
+        );
+        assert!(state.process_end().is_empty());
+    }
+
+    #[test]
+    fn completion_only_output_is_recovered_without_repeating_text_deltas() {
+        for with_delta in [false, true] {
+            let mut state = ResponsesStreamState::default();
+            let mut chunks = Vec::new();
+            if with_delta {
+                chunks.extend(
+                    state.process_data(r#"{"type":"response.output_text.delta","delta":"ok"}"#),
+                );
+            }
+            chunks.extend(state.process_data(
+                r#"{"type":"response.completed","response":{"output":[
+                {"type":"message","content":[{"type":"output_text","text":"ok"}]},
+                {"type":"function_call","id":"item","call_id":"call","name":"read","arguments":"{}"}
+            ]}}"#,
+            ));
+            assert!(
+                matches!(chunks.as_slice(), [StreamChunk::Content(text),StreamChunk::ToolCallStart{id,..},StreamChunk::ToolCallArguments{..},StreamChunk::Stop(_),StreamChunk::Done] if text == "ok" && id == "call")
+            );
+        }
+    }
+
+    #[test]
+    fn final_arguments_replace_partial_deltas_without_duplication() {
+        let mut state = ResponsesStreamState::default();
+        for data in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"c","name":"read","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{\"path\":"}"#,
+            r#"{"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"path\":\"lib.rs\"}"}"#,
+        ] {
+            assert!(state.process_data(data).is_empty());
+        }
+        let chunks = state.process_data(r#"{"type":"response.completed"}"#);
+        assert_eq!(
+            chunks[1],
+            StreamChunk::ToolCallArguments {
+                id: "c".into(),
+                arguments: r#"{"path":"lib.rs"}"#.into()
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_item_does_not_receive_or_redirect_arguments() {
+        let mut state = ResponsesStreamState::default();
+        state.process_data(r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"known","call_id":"c","name":"read"}}"#);
+        let chunks = state.process_data(
+            r#"{"type":"response.function_call_arguments.delta","item_id":"unknown","delta":"{}"}"#,
+        );
+        assert!(matches!(chunks.as_slice(), [StreamChunk::Error(_)]));
+        assert!(state.process_end().is_empty());
+    }
+
+    #[test]
     fn test_stream_function_call_events() {
         let mut state = ResponsesStreamState::default();
 
@@ -862,6 +1077,24 @@ mod tests {
         assert_eq!(
             chunks,
             vec![StreamChunk::Error("Model overloaded".to_string())]
+        );
+    }
+
+    #[test]
+    fn incomplete_terminal_preserves_text_for_continuation() {
+        let mut state = ResponsesStreamState::default();
+        let chunks = state.process_data(
+            r#"{"type":"response.incomplete","response":{
+            "incomplete_details":{"reason":"max_output_tokens"},
+            "output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}}"#,
+        );
+        assert_eq!(
+            chunks,
+            [
+                StreamChunk::Content("partial".into()),
+                StreamChunk::Stop(crate::StopReason::MaxTokens),
+                StreamChunk::Done
+            ]
         );
     }
 

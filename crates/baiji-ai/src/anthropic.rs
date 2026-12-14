@@ -6,13 +6,13 @@
 //! `content_block_delta`(input_json_delta) 按同一 index 增量下发参数。
 
 use crate::provider::{Protocol, Provider};
+use crate::sse::StreamState;
 use crate::types::{
     ChatRequest, ChatResponse, ImagePart, Message, Role, StreamChunk, TokenUsage, ToolCall,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::BoxStream;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,7 +35,8 @@ pub struct AnthropicProvider {
 
 impl AnthropicProvider {
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
-        let prompt_caching = base_url.contains("api.anthropic.com");
+        let prompt_caching = reqwest::Url::parse(&base_url)
+            .is_ok_and(|url| url.host_str() == Some("api.anthropic.com"));
         Self {
             client: Arc::new(crate::error::http_client()),
             base_url,
@@ -88,7 +89,7 @@ impl AnthropicProvider {
     }
 
     fn messages_url(&self) -> String {
-        format!("{}/v1/messages", self.base_url.trim_end_matches('/'))
+        crate::provider::endpoint(&self.base_url, "/messages")
     }
 
     /// 转换消息格式为 Anthropic 格式。
@@ -324,29 +325,10 @@ impl Provider for AnthropicProvider {
                 .into());
         }
 
-        let stream = response
-            .bytes_stream()
-            .eventsource()
-            .map(|ev| ev.map(|e| Some(e.data)).map_err(|e| e.to_string()))
-            .chain(futures::stream::once(futures::future::ready(Ok(None))))
-            .scan(AnthropicStreamState::default(), |state, data| {
-                // None 哨兵 = SSE 流自然结束（服务端未发 message_stop 也不至于挂起）
-                let result: Result<Vec<StreamChunk>> = match data {
-                    Ok(Some(d)) => Ok(state.process_data(&d)),
-                    Ok(None) => Ok(state.process_end()),
-                    Err(e) => Err(anyhow::anyhow!("SSE error: {}", e)),
-                };
-                futures::future::ready(Some(result))
-            })
-            .flat_map(|result| {
-                futures::stream::iter(match result {
-                    Ok(chunks) => chunks.into_iter().map(Ok).collect::<Vec<_>>(),
-                    Err(e) => vec![Err(e)],
-                })
-            })
-            .boxed();
-
-        Ok(stream)
+        Ok(crate::sse::decode(
+            response.bytes_stream(),
+            StreamState::Anthropic(AnthropicStreamState::default()),
+        ))
     }
 
     fn protocol(&self) -> Protocol {
@@ -371,10 +353,10 @@ impl Provider for AnthropicProvider {
 #[derive(Debug, Default)]
 pub struct AnthropicStreamState {
     /// content block index → tool_use id
-    block_ids: Vec<Option<String>>,
+    block_ids: std::collections::BTreeMap<u32, String>,
     /// message_delta 携带的 stop_reason（message_stop 时随 Done 一并发出）
     stop_reason: Option<String>,
-    usage: TokenUsage,
+    usage: StreamUsage,
     finished: bool,
 }
 
@@ -384,6 +366,9 @@ impl AnthropicStreamState {
             return Vec::new();
         }
 
+        if data.trim() == "[DONE]" {
+            return self.process_end();
+        }
         let event: StreamEvent = match serde_json::from_str(data) {
             Ok(e) => e,
             Err(e) => {
@@ -400,12 +385,7 @@ impl AnthropicStreamState {
             "message_start" => {
                 // 输入 token 数在 message_start，输出 token 数在 message_delta
                 if let Some(usage) = event.message.and_then(|m| m.usage) {
-                    self.usage = TokenUsage::from_anthropic(
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.cache_read_input_tokens,
-                        usage.cache_creation_input_tokens,
-                    );
+                    self.usage.merge(usage);
                 }
                 Vec::new()
             }
@@ -418,14 +398,28 @@ impl AnthropicStreamState {
                             .unwrap_or_default();
                     }
                     if block.block_type == "tool_use" {
-                        if let (Some(id), Some(name)) = (block.id.clone(), block.name.clone()) {
-                            let index = event.index.unwrap_or(self.block_ids.len() as u32) as usize;
-                            while self.block_ids.len() <= index {
-                                self.block_ids.push(None);
-                            }
-                            self.block_ids[index] = Some(id.clone());
-                            return vec![StreamChunk::ToolCallStart { id, name }];
+                        let (Some(id), Some(name)) = (block.id, block.name) else {
+                            self.finished = true;
+                            return vec![StreamChunk::Error("missing tool_use identity".into())];
+                        };
+                        let index = event.index.unwrap_or(self.block_ids.len() as u32);
+                        if self.block_ids.insert(index, id.clone()).is_some() {
+                            self.finished = true;
+                            return vec![StreamChunk::Error("duplicate tool_use block".into())];
                         }
+                        let mut out = vec![StreamChunk::ToolCallStart {
+                            id: id.clone(),
+                            name,
+                        }];
+                        if let Some(input) = block.input.filter(|v| {
+                            !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty())
+                        }) {
+                            out.push(StreamChunk::ToolCallArguments {
+                                id,
+                                arguments: input.to_string(),
+                            });
+                        }
+                        return out;
                     }
                 }
                 Vec::new()
@@ -449,12 +443,19 @@ impl AnthropicStreamState {
                         },
                         "input_json_delta" => match delta.partial_json {
                             Some(json) if !json.is_empty() => {
-                                let id = event
-                                    .index
-                                    .and_then(|i| self.block_ids.get(i as usize))
-                                    .cloned()
-                                    .flatten()
-                                    .unwrap_or_default();
+                                let id = match event.index {
+                                    Some(index) => self.block_ids.get(&index),
+                                    None if self.block_ids.len() == 1 => {
+                                        self.block_ids.values().next()
+                                    }
+                                    None => None,
+                                };
+                                let Some(id) = id.cloned() else {
+                                    self.finished = true;
+                                    return vec![StreamChunk::Error(
+                                        "unmatched tool_use block".into(),
+                                    )];
+                                };
                                 vec![StreamChunk::ToolCallArguments {
                                     id,
                                     arguments: json,
@@ -473,19 +474,7 @@ impl AnthropicStreamState {
                     self.stop_reason = Some(reason);
                 }
                 if let Some(usage) = event.usage {
-                    // 部分兼容端点只在 message_delta 给出 input/缓存 token
-                    if usage.input_tokens > 0
-                        || usage.cache_read_input_tokens > 0
-                        || usage.cache_creation_input_tokens > 0
-                    {
-                        self.usage = TokenUsage::from_anthropic(
-                            usage.input_tokens,
-                            usage.output_tokens,
-                            usage.cache_read_input_tokens,
-                            usage.cache_creation_input_tokens,
-                        );
-                    }
-                    self.usage.output_tokens = usage.output_tokens;
+                    self.usage.merge(usage);
                 }
                 Vec::new()
             }
@@ -516,8 +505,9 @@ impl AnthropicStreamState {
 
     fn done_chunks(&mut self) -> Vec<StreamChunk> {
         let mut out = Vec::new();
-        if self.usage != TokenUsage::default() {
-            out.push(StreamChunk::Usage(self.usage));
+        let usage = self.usage.normalized();
+        if usage != TokenUsage::default() {
+            out.push(StreamChunk::Usage(usage));
         }
         if let Some(reason) = self.stop_reason.take() {
             out.push(StreamChunk::Stop(crate::types::StopReason::parse(&reason)));
@@ -826,16 +816,35 @@ struct StreamMessageStart {
 }
 
 /// 流式事件里的 usage：字段可能缺失，全部宽松解析
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct StreamUsage {
-    #[serde(default)]
-    input_tokens: u32,
-    #[serde(default)]
-    output_tokens: u32,
-    #[serde(default)]
-    cache_read_input_tokens: u32,
-    #[serde(default)]
-    cache_creation_input_tokens: u32,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
+    cache_creation_input_tokens: Option<u32>,
+}
+
+impl StreamUsage {
+    // 增量只覆盖确实上报的字段，避免丢失 message_start 给出的缓存量。
+    fn merge(&mut self, next: Self) {
+        self.input_tokens = next.input_tokens.or(self.input_tokens);
+        self.output_tokens = next.output_tokens.or(self.output_tokens);
+        self.cache_read_input_tokens = next
+            .cache_read_input_tokens
+            .or(self.cache_read_input_tokens);
+        self.cache_creation_input_tokens = next
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+    }
+
+    fn normalized(&self) -> TokenUsage {
+        TokenUsage::from_anthropic(
+            self.input_tokens.unwrap_or_default(),
+            self.output_tokens.unwrap_or_default(),
+            self.cache_read_input_tokens.unwrap_or_default(),
+            self.cache_creation_input_tokens.unwrap_or_default(),
+        )
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1063,6 +1072,16 @@ mod tests {
             "deepseek-chat".into(),
         );
         assert!(!compat.prompt_caching);
+        let gateway = AnthropicProvider::new(
+            "https://gateway.invalid/api.anthropic.com/v1/messages".into(),
+            "test".into(),
+            "model".into(),
+        );
+        assert!(!gateway.prompt_caching);
+        assert_eq!(
+            gateway.messages_url(),
+            "https://gateway.invalid/api.anthropic.com/v1/messages"
+        );
         assert!(compat.with_prompt_caching(true).prompt_caching);
     }
 
@@ -1265,6 +1284,35 @@ mod tests {
         }
         assert_eq!(content, "Answer");
         assert_eq!(tool_calls[0].id, "tu_1");
+    }
+
+    #[test]
+    fn sparse_tool_blocks_and_inline_arguments_preserve_identity() {
+        let mut state = AnthropicStreamState::default();
+        let chunks = state.process_data(r#"{"type":"content_block_start","index":4294967295,"content_block":{"type":"tool_use","id":"a","name":"read","input":{"path":"a"}}}"#);
+        assert_eq!(state.block_ids.len(), 1);
+        assert_eq!(
+            chunks[1],
+            StreamChunk::ToolCallArguments {
+                id: "a".into(),
+                arguments: r#"{"path":"a"}"#.into()
+            }
+        );
+        let unknown = state.process_data(r#"{"type":"content_block_delta","index":10,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#);
+        assert!(matches!(unknown.as_slice(), [StreamChunk::Error(_)]));
+        assert!(state.process_end().is_empty());
+    }
+
+    #[test]
+    fn partial_usage_updates_preserve_cache_and_input_fields() {
+        let mut state = AnthropicStreamState::default();
+        state.process_data(r#"{"type":"message_start","message":{"usage":{"input_tokens":13,"cache_read_input_tokens":900}}}"#);
+        state.process_data(r#"{"type":"message_delta","usage":{"output_tokens":21,"cache_creation_input_tokens":20}}"#);
+        state.process_data(r#"{"type":"message_delta","usage":{"input_tokens":15}}"#);
+        assert_eq!(
+            state.process_end()[0],
+            StreamChunk::Usage(TokenUsage::from_anthropic(15, 21, 900, 20))
+        );
     }
 
     #[test]

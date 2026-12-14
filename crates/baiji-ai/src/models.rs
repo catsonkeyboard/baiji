@@ -2,6 +2,7 @@
 //!
 //! - OpenAI 兼容厂商：`GET {base}/models`（Bearer 认证）
 //! - Anthropic：`GET {base}/v1/models`（x-api-key + anthropic-version）
+//!
 //! 两者返回结构一致（`{"data": [{"id": ...}]}`），可统一解析。
 //! OpenRouter 等厂商会附带 context_length 等额外字段，尽力提取。
 
@@ -39,12 +40,12 @@ const MAX_PAGES: usize = 20;
 
 /// 拉取模型列表（Anthropic 协议自动翻页）
 pub async fn list_models(config: &ProviderConfig) -> Result<Vec<ModelInfo>> {
-    let client = reqwest::Client::builder().timeout(TIMEOUT).build()?;
-
-    let url = match config.protocol {
-        Protocol::Anthropic => format!("{}/v1/models", config.base_url.trim_end_matches('/')),
-        _ => crate::openai::endpoint(&config.base_url, "/models"),
-    };
+    let client = reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .redirect(crate::error::provider_redirects())
+        .build()?;
+    let url = reqwest::Url::parse(&crate::provider::endpoint(&config.base_url, "/models"))
+        .context("Invalid models API URL")?;
 
     let mut models = Vec::new();
     let mut after_id: Option<String> = None;
@@ -52,44 +53,35 @@ pub async fn list_models(config: &ProviderConfig) -> Result<Vec<ModelInfo>> {
         let request = match config.protocol {
             Protocol::Anthropic => {
                 // 默认每页 20 条：拉满单页上限并按 last_id 翻页
-                let mut page_url = format!("{url}?limit=1000");
+                let mut page_url = url.clone();
+                page_url.query_pairs_mut().append_pair("limit", "1000");
                 if let Some(after) = &after_id {
-                    // 模型 id 只含 URL 安全字符；防御性地丢弃其它字符
-                    let safe: String = after
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                        .collect();
-                    page_url.push_str(&format!("&after_id={safe}"));
+                    page_url.query_pairs_mut().append_pair("after_id", after);
                 }
                 client
-                    .get(&page_url)
+                    .get(page_url)
                     .header("x-api-key", &config.api_key)
                     .header("anthropic-version", "2023-06-01")
             }
-            _ => client.get(&url).bearer_auth(&config.api_key),
+            _ => client.get(url.clone()).bearer_auth(&config.api_key),
         };
 
         let response = request
             .send()
             .await
-            .with_context(|| format!("Failed to fetch models from {}", url))?;
+            .map_err(reqwest::Error::without_url)
+            .context("Failed to fetch models")?;
 
         let status = response.status();
         if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow::anyhow!(
-                "Models API error (HTTP {}): {}",
-                status.as_u16(),
-                error_text
-            ));
+            // 网关错误页可能回显认证信息。界面和日志仅使用状态码。
+            anyhow::bail!("Models API error (HTTP {})", status.as_u16());
         }
 
         let body: ModelsResponse = response
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("Failed to parse models response")?;
 
         let next = body.has_more.then_some(body.last_id).flatten();
@@ -102,6 +94,16 @@ pub async fn list_models(config: &ProviderConfig) -> Result<Vec<ModelInfo>> {
     Ok(models)
 }
 
+/// 自定义网关即使使用 Anthropic 协议，也不应向厂商主站发送它的凭证。
+fn uses_preset_fallback(vendor: &crate::vendors::VendorPreset, config: &ProviderConfig) -> bool {
+    config.protocol == Protocol::Anthropic
+        && vendor.protocol != Protocol::Anthropic
+        && vendor.variants.iter().any(|variant| {
+            variant.protocol == config.protocol
+                && variant.base_url.trim_end_matches('/') == config.base_url.trim_end_matches('/')
+        })
+}
+
 /// 面向厂商预设的模型发现。
 ///
 /// 选用了 Anthropic 兼容端点变体（如 `https://api.deepseek.com/anthropic`）时，
@@ -111,10 +113,7 @@ pub async fn discover_models(
     vendor: &crate::vendors::VendorPreset,
     config: &ProviderConfig,
 ) -> Result<Vec<ModelInfo>> {
-    let via_variant = config.base_url.trim_end_matches('/') != vendor.base_url.trim_end_matches('/')
-        && config.protocol == Protocol::Anthropic
-        && vendor.protocol != Protocol::Anthropic;
-    if !via_variant {
+    if !uses_preset_fallback(vendor, config) {
         return list_models(config).await;
     }
 
@@ -136,9 +135,28 @@ pub async fn discover_models(
 /// 明显不是对话模型的 id（embedding / 语音 / 图像 / 审核 / 重排等）
 fn is_chat_model(id: &str) -> bool {
     const NON_CHAT: &[&str] = &[
-        "embed", "whisper", "tts", "dall-e", "image", "moderation", "audio", "realtime",
-        "transcribe", "rerank", "babbage", "davinci", "speech", "video", "ocr", "sora",
-        "asr", "wanx", "cosyvoice", "paraformer", "vl-ocr", "guard",
+        "embed",
+        "whisper",
+        "tts",
+        "dall-e",
+        "image",
+        "moderation",
+        "audio",
+        "realtime",
+        "transcribe",
+        "rerank",
+        "babbage",
+        "davinci",
+        "speech",
+        "video",
+        "ocr",
+        "sora",
+        "asr",
+        "wanx",
+        "cosyvoice",
+        "paraformer",
+        "vl-ocr",
+        "guard",
     ];
     let lower = id.to_lowercase();
     !NON_CHAT.iter().any(|kw| lower.contains(kw))
@@ -379,7 +397,51 @@ mod tests {
         // 具体条目优先于宽泛条目
         assert_eq!(model_limits("glm-4.6", None).context_length, 200_000);
         assert_eq!(model_limits("glm-4.5-air", None).context_length, 128_000);
-        assert_eq!(model_limits("totally-unknown", None).context_length, FALLBACK_CONTEXT);
+        assert_eq!(
+            model_limits("totally-unknown", None).context_length,
+            FALLBACK_CONTEXT
+        );
+    }
+
+    #[test]
+    fn only_known_anthropic_variants_try_the_vendor_primary() {
+        let vendor = crate::find_vendor("glm").unwrap();
+        let mut config = crate::resolve_vendor(vendor, Some("anthropic"), None, None).unwrap();
+        assert!(uses_preset_fallback(vendor, &config));
+        config.base_url.push('/');
+        assert!(uses_preset_fallback(vendor, &config));
+        for url in [
+            "https://gateway.invalid/anthropic",
+            "https://open.bigmodel.cn/api/anthropic/custom",
+            "https://gateway.invalid/v1/messages",
+        ] {
+            config.base_url = url.to_owned();
+            assert!(!uses_preset_fallback(vendor, &config));
+        }
+    }
+
+    #[test]
+    fn discovery_and_inference_use_sibling_paths_on_gateways() {
+        use crate::provider::endpoint;
+        for path in ["/messages", "/responses", "/chat/completions"] {
+            for prefix in ["/v1", "/proxy/v4", "/custom"] {
+                let base = format!("https://gateway.invalid{prefix}");
+                let full = format!("{base}{path}?region=test");
+                assert_eq!(endpoint(&full, path), full);
+                assert_eq!(
+                    endpoint(&full, "/models"),
+                    format!("{base}/models?region=test")
+                );
+            }
+        }
+        assert_eq!(
+            endpoint("https://gateway.invalid/proxy/v1/", "/messages"),
+            "https://gateway.invalid/proxy/v1/messages"
+        );
+        assert_eq!(
+            endpoint("https://gateway.invalid/anthropic", "/messages"),
+            "https://gateway.invalid/anthropic/v1/messages"
+        );
     }
 
     #[test]

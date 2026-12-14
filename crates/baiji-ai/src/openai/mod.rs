@@ -8,13 +8,12 @@ pub mod chat_completions;
 pub mod responses;
 
 use crate::provider::{Protocol, Provider};
+use crate::sse::StreamState;
 use crate::types::{ChatRequest, ChatResponse, StreamChunk};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chat_completions::ChatStreamState;
-use eventsource_stream::Eventsource;
-use futures::future::ready;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::BoxStream;
 use reqwest::Client;
 use responses::ResponsesStreamState;
 use serde::Serialize;
@@ -84,9 +83,11 @@ impl OpenAIProvider {
             .with_context(|| format!("Failed to send request to {}", url))?;
 
         if !response.status().is_success() {
-            return Err(crate::error::ApiError::from_response("OpenAI-compatible", response)
-                .await
-                .into());
+            return Err(
+                crate::error::ApiError::from_response("OpenAI-compatible", response)
+                    .await
+                    .into(),
+            );
         }
 
         Ok(response)
@@ -148,41 +149,14 @@ impl Provider for OpenAIProvider {
             .with_context(|| format!("Failed to send streaming request to {}", url))?;
 
         if !response.status().is_success() {
-            return Err(crate::error::ApiError::from_response("OpenAI-compatible", response)
-                .await
-                .into());
+            return Err(
+                crate::error::ApiError::from_response("OpenAI-compatible", response)
+                    .await
+                    .into(),
+            );
         }
 
-        // SSE 事件流 + 终止哨兵：即使服务端没有发 [DONE] / response.completed，
-        // 流自然结束时也会触发一次 flush，避免缓冲中的工具调用丢失
-        let stream = response
-            .bytes_stream()
-            .eventsource()
-            .map(|ev| ev.map(|e| Some(e.data)).map_err(|e| e.to_string()))
-            .chain(futures::stream::once(ready(Ok(None))))
-            .scan(state, |state, data| {
-                let result: Result<Vec<StreamChunk>> = match data {
-                    Ok(Some(data)) => match state {
-                        StreamState::Chat(s) => Ok(s.process_data(&data)),
-                        StreamState::Responses(s) => Ok(s.process_data(&data)),
-                    },
-                    Ok(None) => match state {
-                        StreamState::Chat(s) => Ok(s.process_end()),
-                        StreamState::Responses(s) => Ok(s.process_end()),
-                    },
-                    Err(e) => Err(anyhow::anyhow!("SSE error: {}", e)),
-                };
-                ready(Some(result))
-            })
-            .flat_map(|result| {
-                futures::stream::iter(match result {
-                    Ok(chunks) => chunks.into_iter().map(Ok).collect::<Vec<_>>(),
-                    Err(e) => vec![Err(e)],
-                })
-            })
-            .boxed();
-
-        Ok(stream)
+        Ok(crate::sse::decode(response.bytes_stream(), state))
     }
 
     fn protocol(&self) -> Protocol {
@@ -201,38 +175,7 @@ impl Provider for OpenAIProvider {
     }
 }
 
-/// 流状态：None 是追加在事件流末尾的终止哨兵
-enum StreamState {
-    Chat(ChatStreamState),
-    Responses(ResponsesStreamState),
-}
-
-/// 拼接最终请求端点。
-/// `versionless_path` 形如 `"/chat/completions"` / `"/responses"`，规则：
-/// - base_url 已以完整路径结尾（如 `.../v4/chat/completions`）→ 原样使用
-/// - base_url 以版本段结尾（`/v1`、`/v4`、`/plan/v3` 等）→ 仅追加路径
-/// - 其余（裸主机根）→ 追加 `/v1<path>`
-pub fn endpoint(base_url: &str, versionless_path: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    if base.ends_with(versionless_path) {
-        base.to_string()
-    } else if ends_with_version_segment(base) {
-        format!("{}{}", base, versionless_path)
-    } else {
-        format!("{}/v1{}", base, versionless_path)
-    }
-}
-
-/// 判断 URL 最后一段是否是版本段（v + 数字，如 /v1、/v4）
-fn ends_with_version_segment(base: &str) -> bool {
-    base.rsplit('/')
-        .next()
-        .map(|last| {
-            let digits = last.strip_prefix('v').unwrap_or("");
-            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
-        })
-        .unwrap_or(false)
-}
+pub use crate::provider::endpoint;
 
 #[cfg(test)]
 mod tests {
@@ -278,7 +221,10 @@ mod tests {
             "https://open.bigmodel.cn/api/paas/v4/chat/completions"
         );
         assert_eq!(
-            endpoint("https://api.lkeap.cloud.tencent.com/plan/v3", "/chat/completions"),
+            endpoint(
+                "https://api.lkeap.cloud.tencent.com/plan/v3",
+                "/chat/completions"
+            ),
             "https://api.lkeap.cloud.tencent.com/plan/v3/chat/completions"
         );
 
@@ -364,7 +310,11 @@ mod tests {
     async fn test_chat_stream_end_to_end() {
         let (addr, server) = spawn_sse_server(|request| {
             assert!(request.starts_with("POST /v1/chat/completions"));
-            assert!(request.to_lowercase().contains("authorization: bearer sk-test"));
+            assert!(
+                request
+                    .to_lowercase()
+                    .contains("authorization: bearer sk-test")
+            );
             assert!(request.contains(r#""stream":true"#));
             sse_response(concat!(
                 r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#,

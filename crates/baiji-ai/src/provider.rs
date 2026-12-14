@@ -86,6 +86,55 @@ impl ProviderConfig {
     }
 }
 
+/// 错误中不携带地址，避免在诊断输出中暴露网关参数。
+#[derive(Debug)]
+pub struct InvalidBaseUrl;
+
+impl std::fmt::Display for InvalidBaseUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("模型服务地址应为有效的 HTTP 或 HTTPS 地址，请检查 base_url")
+    }
+}
+
+impl std::error::Error for InvalidBaseUrl {}
+
+/// 仅校验模型服务地址的结构，不执行 DNS 查询或网络请求。
+pub fn valid_base_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+/// 将裸根、版本根或已配置的完整推理路径解析为模型列表或推理端点。
+/// 路径变换不影响网关的查询参数。
+pub fn endpoint(base_url: &str, resource: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(base_url) else {
+        // 保留原始输入，交给 HTTP 层返回地址解析错误。
+        return base_url.to_owned();
+    };
+    let path = url.path().trim_end_matches('/');
+    let sibling = ["/chat/completions", "/responses", "/messages"]
+        .iter()
+        .find_map(|suffix| path.strip_suffix(suffix));
+    let versioned = path
+        .rsplit('/')
+        .next()
+        .and_then(|segment| segment.strip_prefix('v'))
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()));
+    let target = if path.ends_with(resource) {
+        path.to_owned()
+    } else if resource == "/models"
+        && let Some(parent) = sibling
+    {
+        format!("{parent}{resource}")
+    } else if versioned {
+        format!("{path}{resource}")
+    } else {
+        format!("{path}/v1{resource}")
+    };
+    url.set_path(&target);
+    url.into()
+}
+
 /// 根据配置构建 Provider
 pub fn build_provider(config: ProviderConfig) -> Result<Arc<dyn Provider>> {
     match config.protocol {
@@ -119,7 +168,10 @@ mod tests {
         assert_eq!(Protocol::parse("Messages"), Some(Protocol::Anthropic));
         assert_eq!(Protocol::parse("chat"), Some(Protocol::OpenAIChat));
         assert_eq!(Protocol::parse("openai-chat"), Some(Protocol::OpenAIChat));
-        assert_eq!(Protocol::parse("responses"), Some(Protocol::OpenAIResponses));
+        assert_eq!(
+            Protocol::parse("responses"),
+            Some(Protocol::OpenAIResponses)
+        );
         assert_eq!(Protocol::parse("other"), None);
     }
 

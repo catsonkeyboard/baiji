@@ -370,19 +370,18 @@ pub fn parse_response(resp: ChatCompletionsResponse) -> ChatResponse {
 //
 // OpenAI 流式的 tool_calls 以 index 定位、分片到达（首片携带 id/name，
 // 后续片只有 arguments 增量），且多个并行调用的分片可能交错。
-// Agent 侧按「当前工具」追加参数，无法表达交错，因此这里按 index
-// 缓冲，文本增量立即下发、工具调用在流结束时按序一次性下发。
+// 按 index 缓冲，正文立即下发，流结束后按序交付工具。稀疏索引不需要为中间空位分配空间。
 
 #[derive(Debug, Default)]
 pub struct ChatStreamState {
-    tools: Vec<BufferedTool>,
+    tools: std::collections::BTreeMap<u32, BufferedTool>,
     /// 最后一个 choice chunk 携带的 finish_reason（随 Done 一并发出）
     finish_reason: Option<String>,
     usage: Option<TokenUsage>,
     finished: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct BufferedTool {
     id: String,
     name: String,
@@ -429,27 +428,31 @@ impl ChatStreamState {
             }
             let Some(delta) = choice.delta else { continue };
 
-            if let Some(text) = delta.reasoning_content {
-                if !text.is_empty() {
-                    out.push(StreamChunk::Reasoning(text));
-                }
+            if let Some(text) = delta.reasoning_content
+                && !text.is_empty()
+            {
+                out.push(StreamChunk::Reasoning(text));
             }
-            if let Some(text) = delta.content {
-                if !text.is_empty() {
-                    out.push(StreamChunk::Content(text));
-                }
+            if let Some(text) = delta.content
+                && !text.is_empty()
+            {
+                out.push(StreamChunk::Content(text));
             }
 
             if let Some(fragments) = delta.tool_calls {
                 for fragment in fragments {
-                    self.absorb(fragment);
+                    if let Err(reason) = self.absorb(fragment) {
+                        self.finished = true;
+                        self.tools.clear();
+                        return vec![StreamChunk::Error(reason.into())];
+                    }
                 }
             }
         }
         out
     }
 
-    /// SSE 流终止（即使服务端未发 [DONE]）时的兜底 flush，避免缓冲的工具调用丢失
+    /// SSE 流终止（即使服务端未发 `[DONE]`）时的兜底 flush，避免缓冲的工具调用丢失
     pub fn process_end(&mut self) -> Vec<StreamChunk> {
         if self.finished {
             return Vec::new();
@@ -462,9 +465,9 @@ impl ChatStreamState {
         let mut out = Vec::new();
 
         let tools = std::mem::take(&mut self.tools);
-        for (i, mut tool) in tools.into_iter().enumerate() {
+        for (i, mut tool) in tools {
             if tool.name.is_empty() {
-                continue;
+                return vec![StreamChunk::Error("missing function name".into())];
             }
             if tool.id.is_empty() {
                 tool.id = format!("call_{}", i);
@@ -488,32 +491,54 @@ impl ChatStreamState {
         out
     }
 
-    fn absorb(&mut self, fragment: StreamToolCallFragment) {
-        let index = fragment.index.unwrap_or(self.tools.len() as u32) as usize;
-        while self.tools.len() <= index {
-            self.tools.push(BufferedTool {
-                id: String::new(),
-                name: String::new(),
-                arguments: String::new(),
-            });
-        }
-
-        let tool = &mut self.tools[index];
-        if let Some(id) = fragment.id {
-            if !id.is_empty() {
-                tool.id = id;
+    fn absorb(&mut self, fragment: StreamToolCallFragment) -> Result<(), &'static str> {
+        let id = fragment.id.filter(|id| !id.is_empty());
+        let by_id = id.as_ref().and_then(|id| {
+            self.tools
+                .iter()
+                .find(|(_, tool)| &tool.id == id)
+                .map(|(&i, _)| i)
+        });
+        let has_name = fragment
+            .function
+            .as_ref()
+            .and_then(|f| f.name.as_deref())
+            .is_some_and(|name| !name.is_empty());
+        let index = match (fragment.index, by_id) {
+            (Some(index), Some(found)) if index != found => {
+                return Err("conflicting tool call index");
             }
+            (Some(index), _) | (_, Some(index)) => index,
+            (None, None) if id.is_none() && !has_name => {
+                if self.tools.len() != 1 {
+                    return Err("ambiguous tool argument fragment");
+                }
+                *self.tools.first_key_value().unwrap().0
+            }
+            (None, None) => match self.tools.last_key_value() {
+                Some((&last, _)) => last.checked_add(1).ok_or("missing tool index")?,
+                None => 0,
+            },
+        };
+        let tool = self.tools.entry(index).or_default();
+        if let Some(id) = id {
+            if !tool.id.is_empty() && tool.id != id {
+                return Err("conflicting tool call id");
+            }
+            tool.id = id;
         }
         if let Some(function) = fragment.function {
-            if let Some(name) = function.name {
-                if !name.is_empty() {
-                    tool.name = name;
+            if let Some(name) = function.name.filter(|name| !name.is_empty()) {
+                if !tool.name.is_empty() && tool.name != name {
+                    return Err("conflicting function names");
                 }
+                tool.name = name;
             }
             if let Some(args) = function.arguments {
                 tool.arguments.push_str(&args);
             }
         }
+        Ok(())
     }
 }
 
@@ -741,6 +766,38 @@ mod tests {
         assert_eq!(calls[0].arguments, serde_json::json!({"pattern": "foo"}));
         let usage = parsed.usage.unwrap();
         assert_eq!((usage.input_tokens, usage.output_tokens), (10, 5));
+    }
+
+    #[test]
+    fn sparse_tool_index_and_indexless_fragments_keep_their_ids() {
+        let mut state = ChatStreamState::default();
+        for data in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":4294967295,"id":"last","function":{"name":"read","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"ls"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"first","function":{"arguments":"{}"}}]}}]}"#,
+        ] {
+            assert!(state.process_data(data).is_empty());
+        }
+        assert_eq!(state.tools.len(), 2);
+        let out = state.process_end();
+        assert!(
+            matches!(&out[1], StreamChunk::ToolCallArguments {id,arguments} if id=="first" && arguments=="{}")
+        );
+        assert!(
+            matches!(&out[3], StreamChunk::ToolCallArguments {id,arguments} if id=="last" && arguments=="{}")
+        );
+    }
+
+    #[test]
+    fn ambiguous_fragment_does_not_flush_a_partial_batch() {
+        let mut state = ChatStreamState::default();
+        state.process_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read"}},{"index":1,"id":"b","function":{"name":"read"}}]}}]}"#);
+        let out = state.process_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}"#,
+        );
+        assert!(matches!(out.as_slice(), [StreamChunk::Error(_)]));
+        assert!(state.process_end().is_empty());
     }
 
     #[test]
