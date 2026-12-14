@@ -118,7 +118,10 @@ fn writes_and_side_effects_are_not_read_only() {
         "",
         "   ",
     ] {
-        assert!(!is_read_only(cmd, &policy), "must not be read-only: {cmd:?}");
+        assert!(
+            !is_read_only(cmd, &policy),
+            "must not be read-only: {cmd:?}"
+        );
     }
 }
 

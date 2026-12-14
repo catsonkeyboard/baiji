@@ -799,10 +799,22 @@ fn piping_downloads_into_a_shell_needs_confirmation() {
         assert_eq!(assess(cmd, &ctx).level, RiskLevel::Confirm, "{cmd}");
     }
     // A shell reading its script from an argument is assessed recursively.
-    assert!(assess("echo hi | bash -c 'cat'", &ctx).level.runs_immediately());
+    assert!(
+        assess("echo hi | bash -c 'cat'", &ctx)
+            .level
+            .runs_immediately()
+    );
     // Interpreters running a named script / module on piped data are fine.
-    assert!(assess("cat data.json | python3 -m json.tool", &ctx).level.runs_immediately());
-    assert!(assess("cat x | node script.js", &ctx).level.runs_immediately());
+    assert!(
+        assess("cat data.json | python3 -m json.tool", &ctx)
+            .level
+            .runs_immediately()
+    );
+    assert!(
+        assess("cat x | node script.js", &ctx)
+            .level
+            .runs_immediately()
+    );
 }
 
 #[test]
@@ -823,7 +835,12 @@ fn tilde_user_and_brace_expansion_do_not_bypass_the_home_check() {
         assert_eq!(assess(&cmd, &ctx).level, RiskLevel::Catastrophic, "{cmd}");
     }
     // 其它 ~user、花括号展开、工作区外的方括号通配：目标无法静态确定 → 需复核
-    for cmd in ["rm -rf ~bob", "rm -rf {~,x}", "rm -rf /tmp/{a,b}", "rm -rf /home/[u]"] {
+    for cmd in [
+        "rm -rf ~bob",
+        "rm -rf {~,x}",
+        "rm -rf /tmp/{a,b}",
+        "rm -rf /home/[u]",
+    ] {
         assert!(
             assess(cmd, &ctx).level >= RiskLevel::Confirm,
             "{cmd}: {:?}",

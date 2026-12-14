@@ -645,21 +645,25 @@ fn assess_git(tokens: &[Token]) -> Option<RiskFinding> {
         }
     }
     let sub = tokens.get(index)?.text.as_str();
-    let args: Vec<&str> = tokens[index + 1..].iter().map(|t| t.text.as_str()).collect();
+    let args: Vec<&str> = tokens[index + 1..]
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect();
     let has = |flag: &str| args.contains(&flag);
     let reason = match sub {
         "reset" if has("--hard") || has("--merge") || has("--keep") => {
             "`git reset --hard` discards uncommitted changes irreversibly"
         }
-        "push" if args.iter().any(|a| {
-            matches!(*a, "--force" | "--mirror" | "--delete")
+        "push"
+            if args.iter().any(|a| {
+                matches!(*a, "--force" | "--mirror" | "--delete")
                 // short bundles: `-f`, `-fu`, `-df`
                 || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains(['f', 'd']))
                 || a.starts_with("--force-with-lease")
                 || a.starts_with("--force-if-includes")
                 || (a.starts_with('+') && a.len() > 1)
                 || (a.starts_with(':') && a.len() > 1)
-        }) =>
+            }) =>
         {
             "force-push or remote deletion rewrites shared history"
         }
@@ -669,7 +673,9 @@ fn assess_git(tokens: &[Token]) -> Option<RiskFinding> {
         "restore" if !has("--staged") || has("--worktree") || has("-W") => {
             "`git restore` discards uncommitted changes in the work tree"
         }
-        "branch" if has("-D") || (has("-d") && has("--force")) || has("--delete") && has("--force") => {
+        "branch"
+            if has("-D") || (has("-d") && has("--force")) || has("--delete") && has("--force") =>
+        {
             "force-deleting a branch can lose unmerged commits"
         }
         "stash" if matches!(args.first(), Some(&"drop" | &"clear")) => {

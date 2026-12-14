@@ -73,11 +73,56 @@ impl ReadOnlyPolicy {
 /// environment), `xxd` (`xxd in out` / `-r` write files), `less` (`LESSOPEN`
 /// preprocessors, `!cmd`), `env`/`printenv` (secrets), `tee`, `cargo`.
 const READ_ONLY_PROGRAMS: &[&str] = &[
-    "ls", "cat", "head", "tail", "wc", "pwd", "which", "whoami", "stat", "file", "du", "df",
-    "tree", "echo", "basename", "dirname", "realpath", "readlink", "grep", "egrep", "fgrep", "rg",
-    "diff", "cut", "nl", "date", "uname", "true", "false", "test", "[", "md5sum", "sha256sum",
-    "shasum", "cksum", "hexdump", "od", "strings", "column", "tac", "rev", "fold", "comm", "join",
-    "paste", "expand", "unexpand", "type", "sort", "uniq",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "pwd",
+    "which",
+    "whoami",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "tree",
+    "echo",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "diff",
+    "cut",
+    "nl",
+    "date",
+    "uname",
+    "true",
+    "false",
+    "test",
+    "[",
+    "md5sum",
+    "sha256sum",
+    "shasum",
+    "cksum",
+    "hexdump",
+    "od",
+    "strings",
+    "column",
+    "tac",
+    "rev",
+    "fold",
+    "comm",
+    "join",
+    "paste",
+    "expand",
+    "unexpand",
+    "type",
+    "sort",
+    "uniq",
 ];
 
 /// Per-program flags that write files, run programs or read file lists outside
@@ -95,15 +140,40 @@ fn forbidden_flags(program: &str) -> (&'static str, &'static [&'static str]) {
         // `--pre CMD` runs a preprocessor; `--hostname-bin` runs a program
         "rg" => ("", &["--pre", "--hostname-bin"]),
         // `-O<pager>` runs a pager (with the matched files) through sh
-        "git" => ("O", &["--open-files-in-pager", "--output", "--ext-diff", "--config", "--exec-path", "--upload-pack", "--receive-pack"]),
+        "git" => (
+            "O",
+            &[
+                "--open-files-in-pager",
+                "--output",
+                "--ext-diff",
+                "--config",
+                "--exec-path",
+                "--upload-pack",
+                "--receive-pack",
+            ],
+        ),
         _ => ("", &[]),
     }
 }
 
 /// `git` subcommands that never write the work tree, index, refs or remotes.
 const GIT_READ_ONLY: &[&str] = &[
-    "status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog",
-    "grep", "ls-tree", "cat-file", "rev-list", "merge-base", "name-rev", "whatchanged",
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "blame",
+    "describe",
+    "shortlog",
+    "grep",
+    "ls-tree",
+    "cat-file",
+    "rev-list",
+    "merge-base",
+    "name-rev",
+    "whatchanged",
 ];
 
 /// Long flags that make any otherwise read-only program write a file, run code,
@@ -295,9 +365,24 @@ fn find_is_read_only(args: &[Token], policy: &ReadOnlyPolicy, ctx: &RiskContext)
         // Predicate operands are patterns, not paths.
         if matches!(
             text,
-            "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-regex" | "-iregex"
-                | "-type" | "-maxdepth" | "-mindepth" | "-newer" | "-mtime" | "-mmin" | "-size"
-                | "-printf" | "-user" | "-group" | "-perm"
+            "-name"
+                | "-iname"
+                | "-path"
+                | "-ipath"
+                | "-wholename"
+                | "-regex"
+                | "-iregex"
+                | "-type"
+                | "-maxdepth"
+                | "-mindepth"
+                | "-newer"
+                | "-mtime"
+                | "-mmin"
+                | "-size"
+                | "-printf"
+                | "-user"
+                | "-group"
+                | "-perm"
         ) {
             iter.next();
             continue;
@@ -324,7 +409,11 @@ fn sed_is_print_only(args: &[Token], policy: &ReadOnlyPolicy, ctx: &RiskContext)
     };
     let script = script.text.as_str();
     let body = script.strip_suffix('p').unwrap_or("");
-    if body.is_empty() || !body.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '$')) {
+    if body.is_empty()
+        || !body
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '$'))
+    {
         return false;
     }
     // GNU sed keeps parsing options after the script (`-e 'w /x'`, `-i`, `-f`):
@@ -413,9 +502,7 @@ fn plain_args_ok(
             }
             // `--file=/etc/x`, `--git-dir=…`: check the value like a path.
             return match text.split_once('=') {
-                Some((_, value)) if looks_like_path(value) => {
-                    path_inside_roots(value, policy, ctx)
-                }
+                Some((_, value)) if looks_like_path(value) => path_inside_roots(value, policy, ctx),
                 _ => true,
             };
         }
