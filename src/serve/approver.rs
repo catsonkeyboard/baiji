@@ -118,7 +118,7 @@ impl Approver for RemoteApprover {
         }
 
         let line = wire::request(id, "approval/request", Value::Object(params));
-        if self.out.send(line).is_err() {
+        if self.out.send(line.into()).is_err() {
             // 标准输出的写线程已经没了，不会有人回答（守卫随返回撤销登记）
             return ConfirmationDecision::Deny(DENIED_BY_PET.to_string());
         }
@@ -254,7 +254,7 @@ mod tests {
                 .confirm(bash_request(Some("删除目录")), &CancellationToken::new())
                 .await
         });
-        let line: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
         assert_eq!(
             line,
             json!({"id": 1, "method": "approval/request",
@@ -275,7 +275,7 @@ mod tests {
                 .confirm(bash_request(None), &CancellationToken::new())
                 .await
         });
-        let line: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
         let params = line["params"].as_object().unwrap();
         assert!(!params.contains_key("reason"));
         assert_eq!(params["runId"], "r1");
@@ -351,7 +351,7 @@ mod tests {
         Arc<OrderedApprover>,
         Arc<StartedCalls>,
         Arc<Approvals>,
-        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::sync::mpsc::UnboundedReceiver<wire::OutputLine>,
     ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let approvals = Approvals::new();
@@ -389,7 +389,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         // 写出之后才发，并且登记被取走（同一个 id 再来要重新等）
         started.started("c1");
-        let line: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let line: Value = serde_json::from_str(&rx.recv().await.unwrap().text).unwrap();
         assert_eq!(line["method"], "approval/request");
         assert!(approvals.resolve(1, Some("allow".into())));
         assert_eq!(task.await.unwrap(), ConfirmationDecision::Allow);
@@ -408,7 +408,7 @@ mod tests {
             .await
             .expect("a request without call_id is sent at once")
             .unwrap();
-        assert!(line.contains("approval/request"));
+        assert!(line.text.contains("approval/request"));
         assert!(approvals.resolve(1, Some("deny".into())));
         assert_eq!(
             task.await.unwrap(),
@@ -429,7 +429,7 @@ mod tests {
             .await
             .expect("the request is sent after the limit")
             .unwrap();
-        assert!(line.contains("approval/request"));
+        assert!(line.text.contains("approval/request"));
         assert!(approvals.resolve(1, Some("allow".into())));
         assert_eq!(task.await.unwrap(), ConfirmationDecision::Allow);
     }

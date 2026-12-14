@@ -103,6 +103,7 @@ pub fn run_event(event: &AgentEvent) -> Option<Value> {
 }
 
 /// 这个 event 是否标志一次运行的结束（完成、失败或已取消）
+#[cfg(test)]
 pub fn is_terminal(event: &Value) -> bool {
     matches!(
         event.get("type").and_then(Value::as_str),

@@ -7,6 +7,7 @@ use super::wire::ImageRef;
 use baiji_ai::ImagePart;
 use std::io::Read as _;
 use std::path::Path;
+use tokio_util::sync::CancellationToken;
 
 /// 单张图片的大小上限（按文件大小，不是编码后的大小）
 pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
@@ -18,16 +19,33 @@ pub const MAX_TOTAL_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
 pub const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// 读文件、编码；任何一张失败就返回给人看的原因（英文，协议错误）
+#[cfg(test)]
 pub fn load_images(refs: &[ImageRef]) -> Result<Vec<ImagePart>, String> {
-    // 先量好每个文件的大小：单张超限、总和超限都在读任何一个字节之前拒绝
+    load_images_cancellable(refs, &CancellationToken::new())
+}
+
+pub fn load_images_cancellable(
+    refs: &[ImageRef],
+    cancel: &CancellationToken,
+) -> Result<Vec<ImagePart>, String> {
     let sizes = refs.iter().map(image_size).collect::<Result<Vec<_>, _>>()?;
     if sizes.iter().sum::<u64>() > MAX_TOTAL_IMAGE_BYTES {
         return Err("images too large in total (over 40 MB)".to_string());
     }
-    refs.iter()
-        .zip(sizes)
-        .map(|(image, size)| read_image(image, size))
-        .collect()
+    let mut remaining = MAX_TOTAL_IMAGE_BYTES;
+    let mut parts = Vec::with_capacity(refs.len());
+    for (image, size) in refs.iter().zip(sizes) {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let bytes = read_image(image, size, remaining, cancel)?;
+        remaining -= bytes.len() as u64;
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        parts.push(ImagePart::from_bytes(image.mime_type.clone(), &bytes));
+    }
+    Ok(parts)
 }
 
 fn unreadable(image: &ImageRef, e: std::io::Error) -> String {
@@ -45,16 +63,37 @@ fn image_size(image: &ImageRef) -> Result<u64, String> {
     Ok(size)
 }
 
-fn read_image(image: &ImageRef, size: u64) -> Result<ImagePart, String> {
-    // 读的时候再设一次上限：文件在检查之后变大（或者不是普通文件）也读不出超过上限的内容
-    let mut bytes = Vec::with_capacity(size as usize);
-    std::fs::File::open(&image.path)
-        .and_then(|file| file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| unreadable(image, e))?;
+fn read_image(
+    image: &ImageRef,
+    size: u64,
+    remaining: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, String> {
+    let limit = MAX_IMAGE_BYTES.min(remaining);
+    let mut bytes = Vec::with_capacity(size.min(limit) as usize);
+    let mut file = std::fs::File::open(&image.path)
+        .map_err(|e| unreadable(image, e))?
+        .take(limit + 1);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(unreadable(image, e)),
+        };
+        bytes.extend_from_slice(&chunk[..n]);
+    }
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(too_large(&image.path));
     }
-    Ok(ImagePart::from_bytes(image.mime_type.clone(), &bytes))
+    if bytes.len() as u64 > remaining {
+        return Err("images too large in total (over 40 MB)".into());
+    }
+    Ok(bytes)
 }
 
 fn too_large(path: &Path) -> String {
@@ -88,6 +127,23 @@ mod tests {
             path: path.to_path_buf(),
             mime_type: mime.into(),
         }
+    }
+
+    #[test]
+    fn image_loader_honors_cancellation_and_actual_remaining_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        std::fs::write(&path, b"abcdef").unwrap();
+        let image = image_ref(&path, "image/png");
+        let cancel = CancellationToken::new();
+        let err = read_image(&image, 1, 4, &cancel).unwrap_err();
+        assert!(err.contains("too large in total"));
+        cancel.cancel();
+        assert_eq!(read_image(&image, 6, 10, &cancel).unwrap_err(), "cancelled");
+        assert_eq!(
+            load_images_cancellable(&[image], &cancel).unwrap_err(),
+            "cancelled"
+        );
     }
 
     #[test]

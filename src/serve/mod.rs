@@ -20,20 +20,17 @@ pub mod images;
 pub mod status;
 pub mod wire;
 
-use crate::assemble::SessionNotFound;
 use approver::{Approvals, OrderedApprover, RemoteApprover, StartedCalls};
-use baiji_agent::{AgentEvent, SteeringQueue};
-use baiji_harness::AgentHarness;
+use baiji_agent::AgentEvent;
+use baiji_app::SessionNotFound;
+use baiji_app::{RunLease, RunManager, RunRequest, RunSummary, SessionManager, StartError};
 use futures::FutureExt as _;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use wire::{Incoming, Outbox, RunStart, WireError};
@@ -42,13 +39,19 @@ use wire::{Incoming, Outbox, RunStart, WireError};
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync + 'static {
     fn status(&self) -> status::StatusInfo;
+    /// 只取得会话 ID，不启动运行。供 run/start 已获取消确认的准备阶段使用。
+    async fn cancelled_session(&self, _start: &RunStart) -> anyhow::Result<String> {
+        anyhow::bail!("cancelled before session creation")
+    }
+
     /// 按 cwd / 会话 / 临时放行目录组装一次运行。approver 已绑定这个 runId。
-    /// 会话不存在时返回的错误可以 downcast 成 assemble::SessionNotFound
+    /// 会话不存在时返回的错误可以 downcast 成 SessionNotFound
     async fn prepare(
         &self,
         start: &wire::RunStart,
         approver: Arc<dyn baiji_agent::Approver>,
-    ) -> anyhow::Result<AgentHarness>;
+        cancel: CancellationToken,
+    ) -> anyhow::Result<SessionManager>;
 }
 
 /// 输入结束后等运行收尾的上限，到时还没结束的运行直接放弃
@@ -64,7 +67,7 @@ const CALL_WAIT: Duration = Duration::from_secs(2);
 ///
 /// 标准输出只给协议消息；日志走 tracing（写到 `~/.baiji/logs`），致命错误由调用方写标准错误
 pub async fn run(baiji_dir: std::path::PathBuf) -> anyhow::Result<()> {
-    let global = crate::config::AppConfig::default_path()?;
+    let global = baiji_app::AppConfig::default_path()?;
     serve(
         tokio::io::BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
@@ -83,13 +86,13 @@ where
 {
     let (out, lines) = mpsc::unbounded_channel();
     let finish = CancellationToken::new();
-    let writer = tokio::spawn(write_lines(output, lines, finish.clone()));
+    let mut writer = tokio::spawn(write_lines(output, lines, finish.clone()));
     let server = Arc::new(Server {
         backend,
         out,
         approvals: Approvals::new(),
-        runs: Mutex::new(HashMap::new()),
-        next_serial: AtomicU64::new(1),
+        runs: RunManager::default(),
+        text_slots: Arc::new(tokio::sync::Semaphore::new(128)),
     });
 
     let mut line = Vec::new();
@@ -105,13 +108,20 @@ where
         warn!("stopped reading the protocol input: {e}");
     }
 
-    server.shutdown().await;
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    server.runs.shutdown(SHUTDOWN_GRACE).await;
     // 收不住的运行可能还握着 outbox，所以不靠「发送端全部释放」来结束写任务，
     // 而是让它关掉通道、写完已排队的行就退出
     drop(server);
     finish.cancel();
-    if let Err(e) = writer.await {
-        warn!("the output writer stopped abnormally: {e}");
+    // 对端关闭输入但不再读输出时，写任务也受同一收尾期限约束。
+    match tokio::time::timeout_at(deadline, &mut writer).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("the output writer stopped abnormally: {e}"),
+        Err(_) => {
+            writer.abort();
+            warn!("output still blocked at shutdown deadline");
+        }
     }
     read_result.map_err(|e| anyhow::Error::new(e).context("reading the protocol input failed"))
 }
@@ -122,7 +132,7 @@ where
 /// 写出失败（对端不读了）时直接退出，之后的发送同样失败
 async fn write_lines<W>(
     mut output: W,
-    mut lines: UnboundedReceiver<String>,
+    mut lines: UnboundedReceiver<wire::OutputLine>,
     finish: CancellationToken,
 ) where
     W: AsyncWrite + Unpin,
@@ -140,10 +150,11 @@ async fn write_lines<W>(
             }
         };
         let Some(line) = line else { break };
-        if let Err(e) = write_line(&mut output, &line).await {
+        if let Err(e) = write_line(&mut output, &line.text).await {
             warn!("stopped writing the protocol output: {e}");
             return;
         }
+        drop(line.permit);
     }
     let _ = output.shutdown().await;
 }
@@ -154,35 +165,19 @@ async fn write_line<W: AsyncWrite + Unpin>(output: &mut W, line: &str) -> std::i
     output.flush().await
 }
 
-/// 登记表里的一次运行
-struct RunSlot {
-    /// 进程内唯一的编号：任务注销时确认表里登记的还是自己
-    serial: u64,
-    cancel: CancellationToken,
-    task: JoinHandle<()>,
-}
-
-impl RunSlot {
-    /// 任务还没结束（panic 已在任务里接住；这里再兜一层，任务意外中止也不占着 runId）
-    fn is_live(&self) -> bool {
-        !self.task.is_finished()
-    }
-}
-
 /// 读循环与各运行任务共享的状态
 struct Server {
     backend: Arc<dyn Backend>,
     out: Outbox,
     approvals: Arc<Approvals>,
-    /// runId → 正在跑的运行。登记、查重、取消和注销都在这把锁里完成，锁里从不 await
-    runs: Mutex<HashMap<String, RunSlot>>,
-    next_serial: AtomicU64,
+    runs: RunManager,
+    text_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Server {
     /// 写往输出；写任务已经退出时发送失败，没有别的可做
     fn send(&self, line: String) {
-        let _ = self.out.send(line);
+        let _ = self.out.send(line.into());
     }
 
     /// 处理读到的一行（含换行符）
@@ -252,26 +247,30 @@ impl Server {
                 return;
             }
         };
-        // 查重、spawn、登记在同一把锁里：任务结束时要先拿到这把锁才能注销，
-        // 所以不会出现「任务已经注销完，登记才写进去」而留下死条目
-        let mut runs = self.runs.lock().unwrap();
-        if runs.get(&start.run_id).is_some_and(RunSlot::is_live) {
-            let message = format!("run {} is already running", start.run_id);
-            self.send(wire::error_response(&id, wire::INVALID_PARAMS, &message));
-            return;
-        }
-        let serial = self.next_serial.fetch_add(1, Ordering::Relaxed);
-        let cancel = CancellationToken::new();
+        let server = Arc::clone(self);
         let run_id = start.run_id.clone();
-        let task = tokio::spawn(Arc::clone(self).run(id, start, cancel.clone(), serial));
-        runs.insert(
-            run_id,
-            RunSlot {
-                serial,
-                cancel,
-                task,
+        let request_id = id.clone();
+        let result = self.runs.start(
+            run_id.clone(),
+            start.session_id.clone(),
+            move |lease| async move {
+                let last = server.drive(&request_id, &start, &lease).await;
+                lease.finish(|| server.send(last));
             },
         );
+        match result {
+            Ok(()) => {}
+            Err(StartError::DuplicateRun) => self.send(wire::error_response(
+                &id,
+                wire::INVALID_PARAMS,
+                &format!("run {run_id} is already running"),
+            )),
+            Err(StartError::SessionBusy) => self.send(wire::error_response(
+                &id,
+                wire::RUN_START_FAILED,
+                "session is busy",
+            )),
+        }
     }
 
     fn cancel_run(&self, id: &Value, params: &Value) {
@@ -282,39 +281,53 @@ impl Server {
                 return;
             }
         };
-        let runs = self.runs.lock().unwrap();
-        // 已经取消过的运行正在收尾，不算「这次取消了它」
-        let live = runs
-            .get(&run_id)
-            .filter(|slot| slot.is_live() && !slot.cancel.is_cancelled());
-        // 先回应再取消（都在锁里）：运行的终结事件要等锁，必然排在这条回应之后
-        self.send(wire::response(id, json!({ "cancelled": live.is_some() })));
-        if let Some(slot) = live {
-            slot.cancel.cancel();
+        self.runs.cancel(&run_id, |cancelled| {
+            self.send(wire::response(id, json!({ "cancelled": cancelled })));
+        });
+    }
+
+    async fn drive(&self, id: &Value, start: &RunStart, lease: &RunLease) -> String {
+        let result = AssertUnwindSafe(self.prepare_and_run(id, start, lease))
+            .catch_unwind()
+            .await;
+        result.unwrap_or_else(|_| {
+            warn!("preparing run {} panicked", start.run_id);
+            wire::error_response(id, wire::RUN_START_FAILED, INTERNAL_ERROR)
+        })
+    }
+
+    async fn cancelled_start(&self, id: &Value, start: &RunStart, lease: &RunLease) -> String {
+        let session_id = match self.backend.cancelled_session(start).await {
+            Ok(id) => id,
+            Err(err) => return prepare_error(id, &err),
+        };
+        if lease.bind_session(&session_id).is_err() {
+            return wire::error_response(id, wire::RUN_START_FAILED, "session is busy");
         }
+        self.send(wire::response(id, json!({ "sessionId": session_id })));
+        run_event_line(&start.run_id, json!({ "type": "cancelled" }))
     }
 
-    /// 一次运行的任务：跑完后发出最后一行并注销
-    async fn run(
-        self: Arc<Self>,
-        id: Value,
-        start: RunStart,
-        cancel: CancellationToken,
-        serial: u64,
-    ) {
-        let last_line = self.drive(&id, &start, &cancel).await;
-        self.finish(&start.run_id, serial, last_line);
-    }
-
-    /// 读图片、准备并跑完这次运行，返回它的最后一行：读图片或准备失败时是错误回应，否则是终结事件
-    async fn drive(&self, id: &Value, start: &RunStart, cancel: &CancellationToken) -> String {
+    async fn prepare_and_run(&self, id: &Value, start: &RunStart, lease: &RunLease) -> String {
+        let cancel = &lease.control().cancel;
+        if cancel.is_cancelled() {
+            return self.cancelled_start(id, start, lease).await;
+        }
         // 图片先于准备读好：读不到、太大都当作参数错误，不建会话，也不发任何 run/event。
         // 读文件放到阻塞线程上，不占着异步线程
         let images = if start.images.is_empty() {
             Vec::new()
         } else {
             let refs = start.images.clone();
-            match tokio::task::spawn_blocking(move || images::load_images(&refs)).await {
+            let token = cancel.clone();
+            let load =
+                tokio::task::spawn_blocking(move || images::load_images_cancellable(&refs, &token));
+            let loaded = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return self.cancelled_start(id, start, lease).await,
+                result = load => result,
+            };
+            match loaded {
                 Ok(Ok(parts)) => parts,
                 Ok(Err(message)) => {
                     return wire::error_response(id, wire::INVALID_PARAMS, &message);
@@ -336,133 +349,59 @@ impl Server {
             started.clone(),
             CALL_WAIT,
         ));
-        // 后端或运行里的 panic 不能让任务悄悄消失：桌宠照样要收到结尾，runId 照样要空出来
-        let prepared = AssertUnwindSafe(self.backend.prepare(start, approver))
-            .catch_unwind()
-            .await;
-        let mut harness = match prepared {
-            Ok(Ok(harness)) => harness,
-            // 准备失败不发任何 run/event
-            Ok(Err(e)) => return prepare_error(id, &e),
-            Err(_) => {
-                warn!("preparing run {} panicked", start.run_id);
-                return wire::error_response(id, wire::RUN_START_FAILED, INTERNAL_ERROR);
-            }
+        // 取消直接丢弃发现模型或 MCP 握手的 future，不再等待远端响应。
+        let session = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return self.cancelled_start(id, start, lease).await,
+            prepared = self.backend.prepare(start, approver, cancel.clone()) => match prepared {
+                Ok(session) => session,
+                Err(_) if cancel.is_cancelled() => return self.cancelled_start(id, start, lease).await,
+                Err(err) => return prepare_error(id, &err),
+            },
         };
-        self.send(wire::response(
-            id,
-            json!({ "sessionId": harness.session().meta.id }),
-        ));
-        let terminal = if cancel.is_cancelled() {
-            // 准备期间就被取消了：不再开始
+        let session_id = session.id().await;
+        if lease.bind_session(&session_id).is_err() {
+            return wire::error_response(id, wire::RUN_START_FAILED, "session is busy");
+        }
+        self.send(wire::response(id, json!({ "sessionId": session_id })));
+        let terminal = if lease.control().cancel.is_cancelled() {
             json!({ "type": "cancelled" })
         } else {
-            // panic 时转发也一起丢弃，留着的终结事件不会发出，由这里的 failed 顶替
-            AssertUnwindSafe(self.run_harness(&mut harness, start, images, cancel, &started))
+            let request = RunRequest {
+                input: images::input_with_placeholders(&start.prompt, &start.images),
+                images,
+            };
+            let run = session.run_streaming(request, lease.control(), |event| async {
+                if let Some(wire_event) = events::run_event(&event) {
+                    let permit = if matches!(event, AgentEvent::TextDelta { .. }) {
+                        self.text_slots.clone().acquire_owned().await.ok()
+                    } else {
+                        None
+                    };
+                    let _ = self.out.send(wire::OutputLine {
+                        text: run_event_line(&start.run_id, wire_event),
+                        permit,
+                    });
+                    // 先入队 tool_started 再通知审批人，保证协议顺序。
+                    match event {
+                        AgentEvent::ToolStarted { id, .. } => started.started(&id),
+                        AgentEvent::ToolFinished { id, .. } => started.finished(&id),
+                        _ => {}
+                    }
+                }
+            });
+            AssertUnwindSafe(run)
                 .catch_unwind()
                 .await
+                .map(|result| {
+                    events::run_event(&RunSummary::terminal(result)).expect("terminal event")
+                })
                 .unwrap_or_else(|_| {
                     warn!("run {} panicked", start.run_id);
                     json!({ "type": "failed", "error": INTERNAL_ERROR })
                 })
         };
         run_event_line(&start.run_id, terminal)
-    }
-
-    /// 跑 harness，同时把事件转发出去；返回这次运行唯一的终结事件。
-    ///
-    /// 提问后面接上每张图的占位行，会话里留下的就是这段文字；图片本身只随这一轮发给模型。
-    /// 没有图片时和 `harness.run(prompt, …)` 完全一样
-    async fn run_harness(
-        &self,
-        harness: &mut AgentHarness,
-        start: &RunStart,
-        images: Vec<baiji_ai::ImagePart>,
-        cancel: &CancellationToken,
-        started: &StartedCalls,
-    ) -> Value {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let input = images::input_with_placeholders(&start.prompt, &start.images);
-        let run = async move {
-            let result = harness
-                .run_with_images(input, images, &tx, cancel, &SteeringQueue::new())
-                .await;
-            // 发送端释放后转发才会结束（harness 返回前已把事件全部交给 tx）
-            drop(tx);
-            result
-        };
-        let (result, terminal) = tokio::join!(run, self.forward(rx, &start.run_id, started));
-        // 运行时每次运行恰好发一个终结事件；harness 在运行时开始前就出错时没有，这里补上
-        terminal.unwrap_or_else(|| match &result {
-            _ if cancel.is_cancelled() => json!({ "type": "cancelled" }),
-            Ok(answer) => json!({ "type": "completed", "answer": answer }),
-            Err(e) => json!({ "type": "failed", "error": format!("{e:#}") }),
-        })
-    }
-
-    /// 把运行时事件包成 run/event 发出。
-    ///
-    /// tool_started 那一行交给 outbox 之后才登记调用 id：等它的审批请求只会排在这一行之后。
-    ///
-    /// 终结事件先留着，交给 [`Server::finish`] 和注销一起发：这样它一定是这次运行的最后一行，
-    /// 发出时 harness 也已经把会话写完（桌宠紧接着续这个会话不会读到写了一半的文件）。
-    /// 例外是运行中 panic：这时转发被丢弃、由 failed 顶替，会话文件可能没写完
-    async fn forward(
-        &self,
-        mut agent_events: UnboundedReceiver<AgentEvent>,
-        run_id: &str,
-        started: &StartedCalls,
-    ) -> Option<Value> {
-        let mut terminal = None;
-        while let Some(agent_event) = agent_events.recv().await {
-            let Some(event) = events::run_event(&agent_event) else {
-                continue;
-            };
-            if events::is_terminal(&event) {
-                // 万一多出来，只留第一个
-                terminal.get_or_insert(event);
-                continue;
-            }
-            self.send(run_event_line(run_id, event));
-            match &agent_event {
-                AgentEvent::ToolStarted { id, .. } => started.started(id),
-                AgentEvent::ToolFinished { id, .. } => started.finished(id),
-                _ => {}
-            }
-        }
-        terminal
-    }
-
-    /// 发出这次运行的最后一行并注销，两步在登记表的锁里一起完成。
-    ///
-    /// 对端收到最后一行时同一个 runId 已经空出来；run/cancel 也不会在它之后还回 cancelled: true
-    fn finish(&self, run_id: &str, serial: u64, last_line: String) {
-        let mut runs = self.runs.lock().unwrap();
-        self.send(last_line);
-        // 收尾阶段登记表已经清空；其余情况下表里的就是自己，确认一下再删
-        if runs.get(run_id).is_some_and(|slot| slot.serial == serial) {
-            runs.remove(run_id);
-        }
-    }
-
-    /// 输入结束：取消全部运行，最多等 SHUTDOWN_GRACE，还没结束的直接放弃
-    async fn shutdown(&self) {
-        let slots: Vec<RunSlot> = self.runs.lock().unwrap().drain().map(|(_, s)| s).collect();
-        for slot in &slots {
-            slot.cancel.cancel();
-        }
-        let mut tasks: Vec<JoinHandle<()>> = slots.into_iter().map(|slot| slot.task).collect();
-        let stopped =
-            tokio::time::timeout(SHUTDOWN_GRACE, futures::future::join_all(tasks.iter_mut()))
-                .await
-                .is_ok();
-        if !stopped {
-            let stuck = tasks.iter().filter(|task| !task.is_finished()).count();
-            warn!("{stuck} run(s) did not stop within {SHUTDOWN_GRACE:?}; giving up on them");
-            for task in &tasks {
-                task.abort();
-            }
-        }
     }
 }
 
@@ -485,10 +424,10 @@ fn run_event_line(run_id: &str, event: Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assemble::SessionNotFound;
     use async_trait::async_trait;
     use baiji_agent::{AgentRuntime, AgentTool, ConfirmationGate, ToolOutput, ToolRegistry};
     use baiji_ai::{ChatRequest, ChatResponse, Protocol, Provider, Role, StreamChunk};
+    use baiji_app::SessionNotFound;
     use baiji_harness::{AgentHarness, JsonlStore};
     use futures::StreamExt as _;
     use futures::stream::BoxStream;
@@ -512,6 +451,7 @@ mod tests {
     /// 其余直接回答「你好」
     struct ScriptProvider {
         note: bool,
+        final_gate: Option<Arc<tokio::sync::Notify>>,
         panic: bool,
         calls: AtomicU32,
         /// 每次请求里最后一条用户消息（模型这一轮看到的提问和图片）
@@ -529,6 +469,7 @@ mod tests {
         fn new(prompt: &str, seen: Arc<Mutex<Vec<SeenUser>>>) -> Self {
             Self {
                 note: prompt.contains("note"),
+                final_gate: None,
                 panic: prompt.contains("panic"),
                 calls: AtomicU32::new(0),
                 seen,
@@ -572,6 +513,9 @@ mod tests {
                     StreamChunk::Done,
                 ]
             } else if self.note {
+                if let Some(gate) = &self.final_gate {
+                    gate.notified().await;
+                }
                 vec![StreamChunk::Content("记下了".into()), StreamChunk::Done]
             } else {
                 vec![
@@ -623,6 +567,7 @@ mod tests {
     /// 测试用后端：会话存在临时目录里，模型是 ScriptProvider，工具只有 note
     struct TestBackend {
         sessions: TempDir,
+        final_gate: Option<Arc<tokio::sync::Notify>>,
         notes: Arc<Mutex<Vec<String>>>,
         seen: Arc<Mutex<Vec<SeenUser>>>,
         fail: bool,
@@ -632,6 +577,7 @@ mod tests {
         fn new(fail: bool) -> Arc<Self> {
             Arc::new(Self {
                 sessions: tempfile::tempdir().unwrap(),
+                final_gate: None,
                 notes: Arc::new(Mutex::new(Vec::new())),
                 seen: Arc::new(Mutex::new(Vec::new())),
                 fail,
@@ -665,11 +611,20 @@ mod tests {
             test_status()
         }
 
+        async fn cancelled_session(&self, start: &RunStart) -> anyhow::Result<String> {
+            if let Some(id) = &start.session_id {
+                return Ok(id.clone());
+            }
+            JsonlStore::new(self.sessions.path())
+                .empty_session(baiji_harness::project_key(&start.cwd))
+        }
+
         async fn prepare(
             &self,
             start: &wire::RunStart,
             approver: Arc<dyn baiji_agent::Approver>,
-        ) -> anyhow::Result<AgentHarness> {
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<SessionManager> {
             if self.fail {
                 anyhow::bail!("配置坏了");
             }
@@ -677,16 +632,15 @@ mod tests {
             tools.register(Arc::new(NoteTool {
                 notes: self.notes.clone(),
             }));
+            let mut provider = ScriptProvider::new(&start.prompt, self.seen.clone());
+            provider.final_gate = self.final_gate.clone();
             let runtime = Arc::new(
-                AgentRuntime::new(Arc::new(ScriptProvider::new(
-                    &start.prompt,
-                    self.seen.clone(),
-                )))
-                .with_tools(tools)
-                .with_confirmation(ConfirmationGate::new(vec!["note".into()], approver)),
+                AgentRuntime::new(Arc::new(provider))
+                    .with_tools(tools)
+                    .with_confirmation(ConfirmationGate::new(vec!["note".into()], approver)),
             );
             let sessions = self.sessions.path();
-            match &start.session_id {
+            let harness = match &start.session_id {
                 Some(id) => {
                     if !JsonlStore::new(sessions).exists(id) {
                         return Err(SessionNotFound(id.clone()).into());
@@ -694,7 +648,8 @@ mod tests {
                     AgentHarness::load(runtime, sessions, id)
                 }
                 None => AgentHarness::new(runtime, sessions),
-            }
+            }?;
+            Ok(harness.into())
         }
     }
 
@@ -707,11 +662,17 @@ mod tests {
             test_status()
         }
 
+        async fn cancelled_session(&self, _start: &RunStart) -> anyhow::Result<String> {
+            // 模拟连取消收尾也无法返回的故障后端，验证 EOF 截止时间。
+            std::future::pending().await
+        }
+
         async fn prepare(
             &self,
             _: &wire::RunStart,
             _: Arc<dyn baiji_agent::Approver>,
-        ) -> anyhow::Result<AgentHarness> {
+            _: CancellationToken,
+        ) -> anyhow::Result<SessionManager> {
             std::future::pending().await
         }
     }
@@ -729,7 +690,8 @@ mod tests {
             &self,
             _: &wire::RunStart,
             _: Arc<dyn baiji_agent::Approver>,
-        ) -> anyhow::Result<AgentHarness> {
+            _: CancellationToken,
+        ) -> anyhow::Result<SessionManager> {
             panic!("scripted prepare panic");
         }
     }
@@ -747,13 +709,14 @@ mod tests {
             &self,
             start: &wire::RunStart,
             approver: Arc<dyn baiji_agent::Approver>,
-        ) -> anyhow::Result<AgentHarness> {
-            let harness = self.0.prepare(start, approver).await?;
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<SessionManager> {
+            let harness = self.0.prepare(start, approver, _cancel).await?;
             let file = self
                 .0
                 .sessions
                 .path()
-                .join(format!("{}.jsonl", harness.session().meta.id));
+                .join(format!("{}.jsonl", harness.id().await));
             std::fs::remove_file(&file).unwrap();
             std::fs::create_dir(&file).unwrap();
             Ok(harness)
@@ -763,7 +726,7 @@ mod tests {
     /// 等测试放行才开始准备：用来在准备期间取消
     struct GatedBackend {
         inner: Arc<TestBackend>,
-        gate: Arc<tokio::sync::Notify>,
+        entered: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait]
@@ -772,13 +735,19 @@ mod tests {
             self.inner.status()
         }
 
+        async fn cancelled_session(&self, start: &RunStart) -> anyhow::Result<String> {
+            self.inner.cancelled_session(start).await
+        }
+
         async fn prepare(
             &self,
             start: &wire::RunStart,
             approver: Arc<dyn baiji_agent::Approver>,
-        ) -> anyhow::Result<AgentHarness> {
-            self.gate.notified().await;
-            self.inner.prepare(start, approver).await
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<SessionManager> {
+            let _ = (start, approver);
+            self.entered.notify_one();
+            std::future::pending().await
         }
     }
 
@@ -1005,6 +974,87 @@ mod tests {
             .load(&session)
             .unwrap();
         assert_eq!(stored.messages.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_same_session_has_one_writer_until_terminal() {
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut peer = Peer::start(backend.clone());
+        peer.send(&run_start(1, "r1", cwd.path(), "note")).await;
+        let (approval, seen) = peer.recv_approval("r1").await;
+        let session = seen[0]["result"]["sessionId"].as_str().unwrap();
+        peer.send(&run_start_in_session(2, "r2", cwd.path(), "busy", session))
+            .await;
+        let busy = peer.recv().await;
+        assert_eq!(busy["error"]["code"], wire::RUN_START_FAILED, "{busy}");
+        assert!(busy["error"]["message"].as_str().unwrap().contains("busy"));
+        peer.send(&json!({"id": approval["id"], "result":{"decision":"allow"}}))
+            .await;
+        peer.recv_until(|m| is_terminal_of(m, "r1")).await;
+        peer.send(&run_start_in_session(3, "r2", cwd.path(), "again", session))
+            .await;
+        let second = peer.recv_until(|m| is_terminal_of(m, "r2")).await;
+        assert_eq!(second[0]["result"]["sessionId"], session);
+        assert_eq!(backend.seen().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn failed_tool_checkpoint_stops_before_next_model_call() {
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut peer = Peer::start(backend.clone());
+        peer.send(&run_start(1, "r1", cwd.path(), "note")).await;
+        let (approval, seen) = peer.recv_approval("r1").await;
+        let id = seen[0]["result"]["sessionId"].as_str().unwrap();
+        // 模型已经开始运行，模拟此时会话文件变为不可写。
+        let file = backend.sessions.path().join(format!("{id}.jsonl"));
+        std::fs::rename(&file, file.with_extension("saved")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        peer.send(&json!({"id": approval["id"], "result": {"decision": "allow"}}))
+            .await;
+        let tail = peer.recv_until(|m| is_terminal_of(m, "r1")).await;
+        let events = events_of(&tail, "r1");
+        assert_eq!(backend.seen().len(), 1);
+        assert!(!events.iter().any(|e| e["type"] == "text_delta"));
+        assert_eq!(events.last().unwrap()["type"], "failed");
+        assert!(
+            events.last().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("open session file")
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_serve_reports_failed_when_final_writes_fail() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut backend = TestBackend::new(false);
+        Arc::get_mut(&mut backend).unwrap().final_gate = Some(gate.clone());
+        let cwd = tempfile::tempdir().unwrap();
+        let mut peer = Peer::start(backend.clone());
+        peer.send(&run_start(1, "r1", cwd.path(), "note")).await;
+        let (approval, seen) = peer.recv_approval("r1").await;
+        let id = seen[0]["result"]["sessionId"].as_str().unwrap();
+        peer.send(&json!({"id": approval["id"], "result": {"decision": "allow"}}))
+            .await;
+        // 等工具检查点成功，第二轮已开始，故障只发生在最终答案落盘时。
+        peer.recv_until(|m| event_of(m, "r1").is_some_and(|e| e["type"] == "turn_started"))
+            .await;
+        let file = backend.sessions.path().join(format!("{id}.jsonl"));
+        std::fs::rename(&file, file.with_extension("saved")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        gate.notify_one();
+        let tail = peer.recv_until(|m| is_terminal_of(m, "r1")).await;
+        let events = events_of(&tail, "r1");
+        assert!(events.iter().any(|e| e["type"] == "text_delta"));
+        assert_eq!(events.last().unwrap()["type"], "failed");
+        assert!(
+            events.last().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("open session file")
+        );
     }
 
     #[tokio::test]
@@ -1324,24 +1374,36 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_while_preparing_ends_with_cancelled() {
         let cwd = tempfile::tempdir().unwrap();
-        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let inner = TestBackend::new(false);
         let mut peer = Peer::start(Arc::new(GatedBackend {
-            inner: TestBackend::new(false),
-            gate: gate.clone(),
+            inner: inner.clone(),
+            entered: entered.clone(),
         }));
 
         peer.send(&run_start(1, "r1", cwd.path(), "hello")).await;
+        tokio::time::timeout(RECV_TIMEOUT, entered.notified())
+            .await
+            .unwrap();
         peer.send(&json!({"id": 2, "method": "run/cancel", "params": {"runId": "r1"}}))
             .await;
         assert_eq!(
             peer.recv().await,
             json!({"id": 2, "result": {"cancelled": true}})
         );
-        gate.notify_one();
+        // 不放行 prepare，取消本身必须使其返回。
         // 照常回 sessionId，然后只有一个 cancelled，不再开始运行
         let seen = peer.recv_until(|m| is_terminal_of(m, "r1")).await;
         assert_eq!(seen[0]["id"], 1);
-        assert!(seen[0]["result"]["sessionId"].is_string());
+        let session_id = seen[0]["result"]["sessionId"].as_str().unwrap();
+        assert!(
+            JsonlStore::new(inner.sessions.path())
+                .load(session_id)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        assert!(inner.seen().is_empty());
         assert_eq!(events_of(&seen, "r1"), vec![json!({"type": "cancelled"})]);
     }
 
@@ -1361,6 +1423,46 @@ mod tests {
             .filter_map(|m| event_of(m, "r1"))
             .next_back();
         assert_eq!(last, Some(&json!({"type": "cancelled"})));
+    }
+
+    #[tokio::test]
+    async fn blocked_writer_holds_credit_until_the_line_is_written() {
+        let (mut reader, writer) = tokio::io::duplex(1);
+        let (out, lines) = mpsc::unbounded_channel();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let job = tokio::spawn(write_lines(writer, lines, CancellationToken::new()));
+        out.send(wire::OutputLine {
+            text: "stream".into(),
+            permit: Some(permit),
+        })
+        .unwrap();
+        let mut byte = [0; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut byte)
+            .await
+            .unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        let mut rest = [0; 6];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut rest)
+            .await
+            .unwrap();
+        assert_eq!(&rest, b"tream\n");
+        drop(out);
+        job.await.unwrap();
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_forever_for_a_stalled_output_reader() {
+        let (_reader, writer) = tokio::io::duplex(1);
+        let input = &b"{\"id\":1,\"method\":\"status\"}\n"[..];
+        tokio::time::timeout(
+            SHUTDOWN_GRACE + Duration::from_secs(2),
+            serve(input, writer, TestBackend::new(false)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 
     #[tokio::test]

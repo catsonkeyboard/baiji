@@ -3,7 +3,7 @@
 //! 只读本机文件和环境变量，不访问网络，也不调用会生成模板文件的
 //! `AppConfig::load()`。读不到、读坏、缺密钥时给出中文原因，桌宠的设置窗口直接显示。
 
-use crate::config::AppConfig;
+use baiji_app::{AppConfig, config::SetupIssue};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -70,7 +70,7 @@ impl Failure {
     }
 }
 
-/// 按顺序做六项检查，成功时返回（必要时补上了环境变量里密钥的）配置
+/// 只读配置预检，必要时补上环境变量里的密钥。
 fn check(
     global: &Path,
     project: Option<&Path>,
@@ -87,44 +87,20 @@ fn check(
     let mut cfg = AppConfig::load_with_project(global, project.unwrap_or(Path::new("")))
         .map_err(|e| Failure::without_config(format!("baiji 的配置读取失败：{e:#}")))?;
 
-    // 3. 密钥写成了没展开的环境变量：从访达打开的桌宠读不到终端里的环境变量
-    if let Some(key) = cfg.api_key.as_deref().filter(|k| k.trim().starts_with('$')) {
-        // 只显示变量引用本身，不把整段原文（可能带着紧跟其后的明文）露到界面上
-        let var = env_ref_token(key);
-        let reason =
-            format!("baiji 的密钥写的是环境变量 {var}，从访达打开的桌宠读不到它{ENV_HINT}");
-        return Err(Failure::with_config(reason, cfg));
-    }
-
-    // 4. 配置里没有密钥：看厂商推荐的环境变量，读到了就写进配置，
-    //    这样后面的 resolve() 用的就是这里检查过的值，而不是它自己再读一遍进程环境
-    let has_key = cfg.api_key.as_deref().is_some_and(|k| !k.is_empty());
-    if !has_key && let Some(vendor) = baiji_ai::find_vendor(&cfg.vendor) {
-        match env(vendor.api_key_env).filter(|k| !k.is_empty()) {
-            Some(key) => cfg.api_key = Some(key),
-            None => {
-                let reason = format!(
-                    "baiji 没有密钥：配置里没有 api_key，也读不到环境变量 {}{ENV_HINT}",
-                    vendor.api_key_env
-                );
-                return Err(Failure::with_config(reason, cfg));
+    if let Err(issue) = cfg.check_provider(env) {
+        let reason = match issue {
+            SetupIssue::UnresolvedKey => {
+                let var = env_ref_token(cfg.api_key.as_deref().unwrap_or("$"));
+                format!("baiji 的密钥写的是环境变量 {var}，从访达打开的桌宠读不到它{ENV_HINT}")
             }
-        }
-    }
-
-    // 5. 其余问题（未知厂商、协议、端点等）交给 resolve() 校验
-    if let Err(e) = cfg.resolve() {
-        return Err(Failure::with_config(
-            format!("baiji 的配置有误：{e:#}"),
-            cfg,
-        ));
-    }
-
-    // 6. 厂商不能自动选模型，配置和所选端点又都没给模型：运行时一定选不出来
-    if let Some(vendor) = baiji_ai::find_vendor(&cfg.vendor)
-        && cannot_pick_model(vendor, &cfg)
-    {
-        return Err(Failure::with_config(NO_MODEL_REASON.to_string(), cfg));
+            SetupIssue::MissingKey(name) => {
+                format!("baiji 没有密钥：配置里没有 api_key，也读不到环境变量 {name}{ENV_HINT}")
+            }
+            SetupIssue::InvalidProvider(e) => format!("baiji 的配置有误：{e:#}"),
+            SetupIssue::ModelRequired => NO_MODEL_REASON.to_string(),
+            SetupIssue::InvalidBaseUrl => "baiji 的模型服务地址无效，请检查 base_url".to_owned(),
+        };
+        return Err(Failure::with_config(reason, cfg));
     }
     Ok(cfg)
 }
@@ -150,8 +126,9 @@ fn env_ref_token(key: &str) -> &str {
 }
 
 /// 这个厂商不能自动发现模型，而配置（含所选端点的默认模型）里也没有模型
+#[cfg(test)]
 fn cannot_pick_model(vendor: &baiji_ai::VendorPreset, cfg: &AppConfig) -> bool {
-    !vendor.model_discovery && model_of(cfg).is_none()
+    cfg.requires_explicit_model(vendor)
 }
 
 /// 读全局配置（+ 可选的项目配置），判断能否运行；Err 是给人看的原因（中文）。
@@ -173,12 +150,7 @@ fn vendor_of(cfg: &AppConfig) -> String {
 
 /// 配置里的模型：写了就用它，否则取所选端点的默认模型，都没有就是 None（运行时再自动选）
 fn model_of(cfg: &AppConfig) -> Option<String> {
-    if let Some(model) = cfg.model.as_ref().filter(|m| !m.trim().is_empty()) {
-        return Some(model.clone());
-    }
-    let vendor = baiji_ai::find_vendor(&cfg.vendor)?;
-    let endpoint = vendor.find_endpoint(cfg.endpoint.as_deref()?)?;
-    endpoint.default_model.map(str::to_string)
+    cfg.configured_model().map(str::to_owned)
 }
 
 /// `status` 方法：不联网，只看本机配置

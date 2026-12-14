@@ -21,7 +21,19 @@ pub const RUN_START_FAILED: i64 = -32000;
 pub const SESSION_NOT_FOUND: i64 = -32004;
 
 /// 写往标准输出的整行（不含换行），由写线程逐行输出
-pub type Outbox = tokio::sync::mpsc::UnboundedSender<String>;
+pub type Outbox = tokio::sync::mpsc::UnboundedSender<OutputLine>;
+
+/// 所有消息共用一个 FIFO。文本增量的配额在输出完成或写端退出时自动释放。
+pub struct OutputLine {
+    pub text: String,
+    pub permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl From<String> for OutputLine {
+    fn from(text: String) -> Self {
+        Self { text, permit: None }
+    }
+}
 
 /// 对端回应里的错误对象
 #[derive(Debug, Clone, PartialEq)]
