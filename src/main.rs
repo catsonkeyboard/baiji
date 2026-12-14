@@ -14,7 +14,7 @@
 
 mod assemble;
 mod cli;
-mod config;
+use baiji_app::config;
 mod headless;
 mod serve;
 

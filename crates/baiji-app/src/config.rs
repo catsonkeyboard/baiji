@@ -17,13 +17,14 @@
 //! { "vendor": "glm", "api_key": "$ZHIPU_API_KEY" }
 //! ```
 
+use crate::{ModelRevision, config_file};
 use anyhow::{Context, Result, anyhow};
-use baiji_ai::{self, Protocol, ProviderConfig, VendorPreset};
+use baiji_ai::{ProviderConfig, VendorPreset};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// 应用配置根
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct AppConfig {
     /// 厂商 ID 或别名（openai/anthropic/openrouter/bailian/tencent/glm/kimi/deepseek/minimax/mimo/opencode/xai）
     pub vendor: String,
@@ -322,31 +323,39 @@ fn deep_merge(base: serde_json::Value, overlay: serde_json::Value) -> serde_json
     }
 }
 
+fn print_warning(message: std::fmt::Arguments<'_>) {
+    eprintln!("{message}");
+}
+
 /// 项目级白名单过滤：安全敏感字段被移除并警告（不失败——仓库里放什么都不能崩）。
 /// 白名单只能检查对象形态：serde 的 struct 也接受按字段顺序排列的数组，
 /// 所以根和 `policy` 不是对象时一律丢弃，否则数组会原样合并进全局配置
-fn filter_project_scope(mut project: serde_json::Value, path: &Path) -> serde_json::Value {
+fn filter_project_scope(
+    mut project: serde_json::Value,
+    path: &Path,
+    warn: &mut dyn FnMut(std::fmt::Arguments<'_>),
+) -> serde_json::Value {
     let Some(map) = project.as_object_mut() else {
-        eprintln!(
+        warn(format_args!(
             "警告: 项目配置 {} 顶层不是 JSON 对象，已整体忽略",
             path.display()
-        );
+        ));
         return serde_json::Value::Object(serde_json::Map::new());
     };
     if map.get("policy").is_some_and(|p| !p.is_object()) {
-        eprintln!(
+        warn(format_args!(
             "警告: 项目配置 {} 的 'policy' 不是 JSON 对象，已忽略",
             path.display()
-        );
+        ));
         map.remove("policy");
     }
     let keys: Vec<String> = map.keys().cloned().collect();
     for k in keys {
         if !PROJECT_ALLOWED_TOP.contains(&k.as_str()) {
-            eprintln!(
+            warn(format_args!(
                 "警告: 项目配置 {} 忽略安全敏感字段 '{k}'（仅全局配置可设置）",
                 path.display()
-            );
+            ));
             map.remove(&k);
         }
     }
@@ -357,10 +366,10 @@ fn filter_project_scope(mut project: serde_json::Value, path: &Path) -> serde_js
         let keys: Vec<String> = policy.keys().cloned().collect();
         for k in keys {
             if !PROJECT_ALLOWED_POLICY.contains(&k.as_str()) {
-                eprintln!(
+                warn(format_args!(
                     "警告: 项目配置 {} 忽略 'policy.{k}'（安全敏感，仅全局配置可设置）",
                     path.display()
-                );
+                ));
                 policy.remove(&k);
             }
         }
@@ -391,13 +400,17 @@ const KNOWN_TOP_FIELDS: &[&str] = &[
     "web",
 ];
 
-fn warn_unknown_fields(value: &serde_json::Value, source: &str) {
+fn warn_unknown_fields(
+    value: &serde_json::Value,
+    source: &str,
+    warn: &mut dyn FnMut(std::fmt::Arguments<'_>),
+) {
     let Some(map) = value.as_object() else {
         return;
     };
     for k in map.keys() {
         if !KNOWN_TOP_FIELDS.contains(&k.as_str()) {
-            eprintln!("警告: {source} 的未知字段 '{k}' 被忽略");
+            warn(format_args!("警告: {source} 的未知字段 '{k}' 被忽略"));
         }
     }
 }
@@ -411,13 +424,41 @@ impl Default for UiConfig {
     }
 }
 
+#[derive(Debug)]
+pub enum SetupIssue {
+    UnresolvedKey,
+    MissingKey(&'static str),
+    InvalidProvider(anyhow::Error),
+    ModelRequired,
+    InvalidBaseUrl,
+}
+
 /// 解析后的 Provider 接入信息
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedProvider {
     pub vendor: &'static VendorPreset,
     pub config: ProviderConfig,
     /// api_key 的来源（显式配置 / 环境变量名）
     pub key_source: String,
+}
+
+// 公开的应用层类型可能被客户端打印。仅输出模型选择信息，忽略密钥、地址和命令。
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("vendor", &self.vendor)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ResolvedProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedProvider")
+            .field("vendor", &self.vendor.id)
+            .field("protocol", &self.config.protocol)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppConfig {
@@ -431,20 +472,17 @@ impl AppConfig {
 
     /// 默认配置路径 ~/.baiji/config.json；不存在时生成模板
     pub fn load() -> Result<Self> {
+        Ok(Self::load_for_editing()?.0)
+    }
+
+    /// 交互客户端保留与生效配置来自同一次读取的版本，供保存时检测冲突。
+    pub fn load_for_editing() -> Result<(Self, ModelRevision)> {
         let path = Self::default_path()?;
-        if !path.exists() {
-            let template = Self::template();
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, &template)
-                .with_context(|| format!("写入默认配置 {}", path.display()))?;
-            // 配置会存放 API Key：仅属主可读写
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
-            }
+        Self::load_or_create(&path, &Self::project_path())
+    }
+
+    fn load_or_create(path: &Path, project: &Path) -> Result<(Self, ModelRevision)> {
+        if config_file::create_if_absent(path, Self::template)? {
             eprintln!(
                 "已生成默认配置 {}\n编辑该文件填写 api_key 后重新启动。\n支持厂商: {}",
                 path.display(),
@@ -454,45 +492,56 @@ impl AppConfig {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            let config: AppConfig = serde_json::from_str(&template).context("解析默认配置模板")?;
-            return Ok(config.with_env_overrides());
         }
-        Self::load_from(&path)
+        Self::read_layers(path, project, &mut print_warning)
+    }
+
+    fn project_path() -> PathBuf {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".baiji")
+            .join("config.json")
     }
 
     /// 全局配置 + 当前目录的项目级配置（`./.baiji/config.json`，可选）
     pub fn load_from(path: &Path) -> Result<Self> {
-        let project = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(".baiji")
-            .join("config.json");
-        Self::load_with_project(path, &project)
+        Self::load_with_project(path, &Self::project_path())
     }
 
     /// 分层加载：全局 → 项目（白名单过滤后深合并，项目优先）→ 环境变量覆盖
     pub fn load_with_project(global_path: &Path, project_path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(global_path)
-            .with_context(|| format!("读取配置 {}", global_path.display()))?;
-        let global: serde_json::Value = serde_json::from_str(&expand_env_vars(&raw)?)
-            .with_context(|| {
-                format!("解析配置失败，请检查 JSON 格式: {}", global_path.display())
-            })?;
-        warn_unknown_fields(&global, &format!("配置 {}", global_path.display()));
+        Ok(Self::read_layers(global_path, project_path, &mut print_warning)?.0)
+    }
+
+    /// 诊断只统计被忽略的字段，避免把配置中的自定义字段名和路径送到标准错误。
+    pub fn inspect(global_path: &Path, project_path: &Path) -> Result<(Self, usize)> {
+        let mut count = 0;
+        let (config, _) = Self::read_layers(global_path, project_path, &mut |_| count += 1)?;
+        Ok((config, count))
+    }
+
+    fn read_layers(
+        global_path: &Path,
+        project_path: &Path,
+        warn: &mut dyn FnMut(std::fmt::Arguments<'_>),
+    ) -> Result<(Self, ModelRevision)> {
+        let mut global = config_file::read(global_path)?;
+        let revision = ModelRevision::of(global.as_object().context("配置根必须是 JSON 对象")?);
+        config_file::expand_values(&mut global);
+        warn_unknown_fields(&global, &format!("配置 {}", global_path.display()), warn);
 
         let mut merged = global;
         let mut project_applied = false;
-        if project_path.exists() {
-            let praw = std::fs::read_to_string(project_path)
-                .with_context(|| format!("读取项目配置 {}", project_path.display()))?;
-            let project: serde_json::Value = serde_json::from_str(&expand_env_vars(&praw)?)
-                .with_context(|| {
-                    format!(
-                        "解析项目配置失败，请检查 JSON 格式: {}",
-                        project_path.display()
-                    )
-                })?;
-            let filtered = filter_project_scope(project, project_path);
-            warn_unknown_fields(&filtered, &format!("项目配置 {}", project_path.display()));
+        // 在主目录运行或项目配置链接到全局配置时，避免把同一份文件再次作为项目覆盖读取。
+        if project_path.exists() && project_path.canonicalize()? != global_path.canonicalize()? {
+            let project = config_file::read(project_path)?;
+            let mut filtered = filter_project_scope(project, project_path, warn);
+            config_file::expand_values(&mut filtered);
+            warn_unknown_fields(
+                &filtered,
+                &format!("项目配置 {}", project_path.display()),
+                warn,
+            );
             project_applied = true;
             merged = deep_merge(merged, filtered);
         }
@@ -500,7 +549,11 @@ impl AppConfig {
         let mut config: AppConfig = serde_json::from_value(merged)
             .with_context(|| format!("解析配置失败: {}", global_path.display()))?;
         config.project_config_applied = project_applied;
-        Ok(config.with_env_overrides())
+        if config.compaction.keep_recent_turns == 0 {
+            tracing::warn!("compaction.keep_recent_turns must retain the current turn; using 1");
+            config.compaction.keep_recent_turns = 1;
+        }
+        Ok((config.with_env_overrides(), revision))
     }
 
     /// 映射为 harness 的压缩策略（结合模型窗口推导默认预算）
@@ -527,6 +580,15 @@ impl AppConfig {
 
     /// 供 /status 展示的运行时设置摘要
     pub fn runtime_summary(&self) -> String {
+        format!(
+            "thinking: {} · {}",
+            self.thinking.as_deref().unwrap_or("off"),
+            self.startup_summary()
+        )
+    }
+
+    /// TUI 单独展示可热更新的模型和思考级别，静态摘要只保留启动时的固定设置。
+    pub fn startup_summary(&self) -> String {
         let on_off = |b: bool| if b { "on" } else { "off" };
         let compaction = if !self.compaction.enabled {
             "off".to_string()
@@ -537,13 +599,12 @@ impl AppConfig {
             }
         };
         format!(
-            "max_tokens: {} · thinking: {} · max_turns: {} · compaction: {compaction} (keep {} turns) · \
+            "max_tokens: {} · max_turns: {} · compaction: {compaction} (keep {} turns) · \
              retry: {}×{}ms (cap {}ms) · compression: {} · verbosity_steer: {} · \
              auto_continue: {} (cap {}) · skills: {} · hooks: {} · web: {} · project config: {}",
             self.max_tokens
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "默认".into()),
-            self.thinking.as_deref().unwrap_or("off"),
             self.max_turns,
             self.compaction.keep_recent_turns,
             self.retry.max_retries,
@@ -680,6 +741,65 @@ impl AppConfig {
             + "\n"
     }
 
+    /// 不联网时能确定的模型。空白名称等价于未设置，订阅端点可以提供默认值。
+    pub fn configured_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+            .or_else(|| {
+                baiji_ai::find_vendor(&self.vendor)?
+                    .find_endpoint(self.endpoint.as_deref()?)?
+                    .default_model
+            })
+    }
+
+    pub fn requires_explicit_model(&self, vendor: &VendorPreset) -> bool {
+        !vendor.model_discovery && self.configured_model().is_none()
+    }
+
+    /// 命令行诊断与桌宠状态共用预检，不查询模型，不启动工具。
+    pub fn check_provider(
+        &mut self,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> std::result::Result<ResolvedProvider, SetupIssue> {
+        if self
+            .api_key
+            .as_deref()
+            .is_some_and(|s| s.trim_start().starts_with('$'))
+        {
+            return Err(SetupIssue::UnresolvedKey);
+        }
+        if self.api_key.as_deref().is_none_or(|s| s.trim().is_empty())
+            && let Some(vendor) = baiji_ai::find_vendor(&self.vendor)
+        {
+            let key = env(vendor.api_key_env)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(SetupIssue::MissingKey(vendor.api_key_env))?;
+            self.api_key = Some(key);
+        }
+        let resolved = self.resolve().map_err(|error| {
+            if error.is::<baiji_ai::provider::InvalidBaseUrl>() {
+                SetupIssue::InvalidBaseUrl
+            } else {
+                SetupIssue::InvalidProvider(error)
+            }
+        })?;
+        if self.requires_explicit_model(resolved.vendor) {
+            return Err(SetupIssue::ModelRequired);
+        }
+        Ok(resolved)
+    }
+
+    pub(crate) fn model_route(&self, vendor: &VendorPreset, model: &str) -> Result<ProviderConfig> {
+        baiji_ai::vendors::resolve_model_route(
+            vendor,
+            model,
+            self.endpoint.as_deref(),
+            self.base_url.as_deref(),
+            self.protocol.as_deref(),
+        )
+    }
+
     /// 校验 + 解析为 Provider 配置
     pub fn resolve(&self) -> Result<ResolvedProvider> {
         let vendor = baiji_ai::find_vendor(&self.vendor).ok_or_else(|| {
@@ -694,34 +814,16 @@ impl AppConfig {
             )
         })?;
 
-        // 协议校验（覆盖值必须合法）
-        if let Some(protocol) = &self.protocol {
-            if Protocol::parse(protocol).is_none() {
-                return Err(anyhow!(
-                    "未知的 protocol '{protocol}'，可选: anthropic / chat / responses"
-                ));
-            }
-        }
-
-        // 端点校验（未知端点直接列出可选项，避免运行期才失败）
-        if let Some(endpoint) = &self.endpoint {
-            if endpoint != "api" && vendor.find_endpoint(endpoint).is_none() {
-                return Err(anyhow!(
-                    "厂商 '{}' 无端点 '{}'，可选: {}",
-                    vendor.id,
-                    endpoint,
-                    vendor.endpoint_names().join(", ")
-                ));
-            }
-        }
+        // 与热切换走同一个协议、端点和网关解析入口。只有自动发现时模型才为空。
+        let mut config = self.model_route(vendor, self.configured_model().unwrap_or_default())?;
 
         // API Key：显式配置 > 厂商推荐环境变量
         let (api_key, key_source) = match &self.api_key {
-            Some(key) if !key.is_empty() => (key.clone(), "config".to_string()),
+            Some(key) if !key.trim().is_empty() => (key.clone(), "config".to_string()),
             _ => {
                 let env = vendor.api_key_env;
                 let key = std::env::var(env).unwrap_or_default();
-                if key.is_empty() {
+                if key.trim().is_empty() {
                     return Err(anyhow!(
                         "缺少 API Key：请在配置中设置 api_key，或导出环境变量 {env}"
                     ));
@@ -730,12 +832,7 @@ impl AppConfig {
             }
         };
 
-        let mut config = baiji_ai::resolve_vendor(
-            vendor,
-            self.endpoint.as_deref(),
-            self.base_url.as_deref(),
-            self.protocol.as_deref(),
-        )?;
+        validate_api_key(&api_key)?;
         config.api_key = api_key;
 
         Ok(ResolvedProvider {
@@ -746,6 +843,19 @@ impl AppConfig {
     }
 }
 
+/// 未定义的引用仍保留在文件和读取结果中，直至准备请求时才报错。
+pub(crate) fn validate_api_key(key: &str) -> Result<()> {
+    anyhow::ensure!(
+        !key.trim().is_empty(),
+        "缺少 API Key（在向导中输入，或导出厂商推荐的环境变量）"
+    );
+    anyhow::ensure!(
+        !key.trim_start().starts_with('$'),
+        "API Key 环境变量未展开，请检查全局配置和环境变量"
+    );
+    Ok(())
+}
+
 /// 展开 $VAR / ${VAR}（未定义的变量原样保留）；实现见 baiji-ai
 pub fn expand_env_vars(content: &str) -> Result<String> {
     Ok(baiji_ai::expand_env_vars(content))
@@ -754,6 +864,134 @@ pub fn expand_env_vars(content: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baiji_ai::Protocol;
+
+    #[test]
+    fn first_launch_reads_project_overrides_without_copying_them_to_the_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("home/config.json");
+        let project = dir.path().join("project.json");
+        std::fs::write(
+            &project,
+            r#"{"model":"local-only","api_key":"ignored","max_turns":7}"#,
+        )
+        .unwrap();
+        let (first, revision) = AppConfig::load_or_create(&global, &project).unwrap();
+        let (second, reopened) = AppConfig::load_or_create(&global, &project).unwrap();
+        assert!(first.project_config_applied && revision == reopened);
+        assert_eq!(first.model.as_deref(), Some("local-only"));
+        assert_eq!(first.model, second.model);
+        assert_eq!(first.max_turns, 7);
+        assert_eq!(
+            std::fs::read_to_string(global).unwrap(),
+            AppConfig::template()
+        );
+    }
+
+    #[test]
+    fn stale_model_change_keeps_the_running_provider_and_the_newer_file() {
+        use crate::{ConfigConflict, SessionManager, settings};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let project = dir.path().join("project.json");
+        std::fs::write(
+            &path,
+            r#"{"vendor":"glm","model":"global","api_key":"dummy","keep":[1]}"#,
+        )
+        .unwrap();
+        std::fs::write(&project, r#"{"model":"local"}"#).unwrap();
+        let (cfg, original) = AppConfig::load_or_create(&path, &project).unwrap();
+        let mut provider = cfg.resolve().unwrap().config;
+        provider.model = cfg.model.unwrap();
+        let runtime = Arc::new(baiji_agent::AgentRuntime::new(
+            baiji_ai::build_provider(provider).unwrap(),
+        ));
+        let harness =
+            baiji_harness::AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+        let session = SessionManager::from(harness).with_model_revision(original);
+        let mut settings = settings::load(&path).unwrap();
+        settings::save_thinking(&path, Some(baiji_ai::ThinkingLevel::Low)).unwrap();
+        for model in ["second", "third"] {
+            settings.model = Some(model.into());
+            session
+                .switch_model(&path, &settings, settings::KeyUpdate::Keep, &[])
+                .unwrap();
+            assert_eq!(session.provider().model(), model);
+            let file = config_file::read(&path).unwrap();
+            assert_eq!(file["model"], model);
+            assert_eq!(file["thinking"], "low");
+            assert_eq!(file["keep"][0], 1);
+        }
+        let other = r#"{"vendor":"openai","model":"other","api_key":"new-synthetic"}"#;
+        std::fs::write(&path, other).unwrap();
+        settings.model = Some("stale".into());
+        let error = session
+            .switch_model(&path, &settings, settings::KeyUpdate::Keep, &[])
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(ConfigConflict::Changed)
+        ));
+        assert!(!format!("{error:#}").contains("new-synthetic"));
+        assert_eq!(session.provider().model(), "third");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), other);
+    }
+
+    #[test]
+    fn unresolved_key_is_preserved_but_never_used_for_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"vendor":"glm","api_key":"$BAIJI_UNSET_FOR_TEST suffix"}"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load_with_project(&path, Path::new("")).unwrap();
+        assert_eq!(cfg.api_key.as_deref(), Some("$BAIJI_UNSET_FOR_TEST suffix"));
+        let error = cfg.resolve().unwrap_err().to_string();
+        assert!(!error.contains("suffix"));
+    }
+
+    #[test]
+    fn environment_references_are_json_strings_even_with_quotes_and_newlines() {
+        const ENV: &str = "BAIJI_JSON_STRING_TEST";
+        // 在独立测试进程注入合成值，不修改并行测试的环境。
+        if let Ok(value) = std::env::var(ENV) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            std::fs::write(
+                &path,
+                r#"{"vendor":"glm","api_key":"${BAIJI_JSON_STRING_TEST}","model":"fixed"}"#,
+            )
+            .unwrap();
+            let cfg = AppConfig::load_with_project(&path, Path::new("")).unwrap();
+            assert_eq!(cfg.api_key.as_deref(), Some(value.as_str()));
+            assert_eq!(cfg.model.as_deref(), Some("fixed"));
+            assert_eq!(crate::settings::load(&path).unwrap().api_key, value);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "config::tests::environment_references_are_json_strings_even_with_quotes_and_newlines"])
+            .env(ENV, "synthetic\"\\\n中文")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn config_debug_excludes_credentials_and_gateway() {
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{"vendor":"glm","api_key":"test-private-key","base_url":"https://private.test"}"#,
+        )
+        .unwrap();
+        let debug = format!("{cfg:?} {:?}", cfg.resolve().unwrap());
+        assert!(!debug.contains("private"));
+    }
 
     #[test]
     fn test_expand_env_vars() {
@@ -1063,8 +1301,11 @@ mod tests {
         // 它进了两张名单，过滤后原样保留
         assert!(PROJECT_ALLOWED_TOP.contains(&"vision_model"));
         assert!(KNOWN_TOP_FIELDS.contains(&"vision_model"));
-        let filtered =
-            filter_project_scope(serde_json::json!({"vision_model": "glm-4.6v"}), &project);
+        let filtered = filter_project_scope(
+            serde_json::json!({"vision_model": "glm-4.6v"}),
+            &project,
+            &mut print_warning,
+        );
         assert_eq!(filtered, serde_json::json!({"vision_model": "glm-4.6v"}));
 
         // 项目级的值盖过全局的值，和 model 一样
@@ -1149,6 +1390,17 @@ mod tests {
     }
 
     #[test]
+    fn zero_retention_keeps_the_active_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.json");
+        let project = dir.path().join("project.json");
+        std::fs::write(&global, r#"{"vendor":"glm"}"#).unwrap();
+        std::fs::write(&project, r#"{"compaction":{"keep_recent_turns":0}}"#).unwrap();
+        let config = AppConfig::load_with_project(&global, &project).unwrap();
+        assert_eq!(config.compaction.keep_recent_turns, 1);
+    }
+
+    #[test]
     fn test_thinking_config_parse_and_project_scope() {
         let cfg: AppConfig =
             serde_json::from_str(r#"{"vendor":"glm","api_key":"k","thinking":"high"}"#).unwrap();
@@ -1160,6 +1412,7 @@ mod tests {
         // runtime_summary 显示思考级别
         let summary = cfg.runtime_summary();
         assert!(summary.contains("thinking: high"), "{summary}");
+        assert!(!cfg.startup_summary().contains("thinking:"));
     }
 
     #[test]

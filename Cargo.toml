@@ -9,6 +9,7 @@ members = [
     "crates/baiji-tools",
     "crates/baiji-harness",
     "crates/baiji-extensions",
+    "crates/baiji-app",
     "crates/baiji-tui",
 ]
 
@@ -28,6 +29,7 @@ baiji-agent = { path = "crates/baiji-agent" }
 baiji-tools = { path = "crates/baiji-tools" }
 baiji-harness = { path = "crates/baiji-harness" }
 baiji-extensions = { path = "crates/baiji-extensions" }
+baiji-app = { path = "crates/baiji-app" }
 baiji-tui = { path = "crates/baiji-tui" }
 
 tokio = { version = "1", features = ["full"] }
@@ -76,6 +78,7 @@ path = "src/main.rs"
 [dependencies]
 baiji-agent = { workspace = true }
 baiji-ai = { workspace = true }
+baiji-app = { workspace = true }
 baiji-extensions = { workspace = true }
 baiji-harness = { workspace = true }
 baiji-telemetry = { workspace = true }

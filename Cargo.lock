@@ -94,6 +94,7 @@ dependencies = [
  "async-trait",
  "baiji-agent",
  "baiji-ai",
+ "baiji-app",
  "baiji-extensions",
  "baiji-harness",
  "baiji-telemetry",
@@ -142,6 +143,30 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "baiji-app"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "baiji-agent",
+ "baiji-ai",
+ "baiji-context",
+ "baiji-extensions",
+ "baiji-harness",
+ "baiji-telemetry",
+ "baiji-tools",
+ "dirs",
+ "futures",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

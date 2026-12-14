@@ -1,0 +1,29 @@
+[package]
+name = "baiji-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared application services for baiji clients"
+
+[dependencies]
+async-trait = { workspace = true }
+baiji-agent = { workspace = true }
+baiji-ai = { workspace = true }
+baiji-context = { workspace = true }
+baiji-extensions = { workspace = true }
+baiji-harness = { workspace = true }
+baiji-telemetry = { workspace = true }
+baiji-tools = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+anyhow = { workspace = true }
+dirs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
