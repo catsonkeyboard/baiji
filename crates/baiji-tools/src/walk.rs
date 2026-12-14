@@ -42,7 +42,11 @@ pub fn walk(
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|entry| {
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            !(is_dir && entry.file_name().to_str().is_some_and(|n| SKIP_DIRS.contains(&n)))
+            !(is_dir
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| SKIP_DIRS.contains(&n)))
         });
 
     if let Some(glob) = glob.filter(|g| !g.trim().is_empty()) {

@@ -182,12 +182,11 @@ fn symbol_of(node: tree_sitter::Node, lang: Lang, content: &str) -> Option<(&'st
                 let mut found = None;
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
-                    if child.kind() == "type_spec" {
-                        if let Some(name_node) = child.child_by_field_name("name") {
-                            if let Ok(text) = name_node.utf8_text(content.as_bytes()) {
-                                found = Some(text.to_string());
-                            }
-                        }
+                    if child.kind() == "type_spec"
+                        && let Some(name_node) = child.child_by_field_name("name")
+                        && let Ok(text) = name_node.utf8_text(content.as_bytes())
+                    {
+                        found = Some(text.to_string());
                     }
                 }
                 found.map(|name| ("type", name))
@@ -236,9 +235,18 @@ mod tests {
     #[test]
     fn test_lang_detect() {
         assert_eq!(Lang::detect(std::path::Path::new("a.rs")), Some(Lang::Rust));
-        assert_eq!(Lang::detect(std::path::Path::new("a.ts")), Some(Lang::TypeScript));
-        assert_eq!(Lang::detect(std::path::Path::new("a.tsx")), Some(Lang::TypeScriptTsx));
-        assert_eq!(Lang::detect(std::path::Path::new("a.py")), Some(Lang::Python));
+        assert_eq!(
+            Lang::detect(std::path::Path::new("a.ts")),
+            Some(Lang::TypeScript)
+        );
+        assert_eq!(
+            Lang::detect(std::path::Path::new("a.tsx")),
+            Some(Lang::TypeScriptTsx)
+        );
+        assert_eq!(
+            Lang::detect(std::path::Path::new("a.py")),
+            Some(Lang::Python)
+        );
         assert_eq!(Lang::detect(std::path::Path::new("a.go")), Some(Lang::Go));
         assert_eq!(Lang::detect(std::path::Path::new("a.rb")), None);
         assert_eq!(Lang::detect(std::path::Path::new("noext")), None);
@@ -273,9 +281,15 @@ async fn main() {
         assert_eq!(view[0], ("fn", "helper", 2, 2));
         assert_eq!(view[1], ("struct", "Config", 4, 6));
         // impl 块带完整区间，内部方法也被提取
-        let impl_sym = view.iter().find(|(k, n, _, _)| *k == "impl" && *n == "Config").unwrap();
+        let impl_sym = view
+            .iter()
+            .find(|(k, n, _, _)| *k == "impl" && *n == "Config")
+            .unwrap();
         assert_eq!(impl_sym.2, 8);
-        let method = view.iter().find(|(k, n, _, _)| *k == "fn" && *n == "new").unwrap();
+        let method = view
+            .iter()
+            .find(|(k, n, _, _)| *k == "fn" && *n == "new")
+            .unwrap();
         assert_eq!((method.2, method.3), (9, 11), "method spans its whole body");
         // async fn 也是 function_item
         assert!(view.iter().any(|(k, n, _, _)| *k == "fn" && *n == "main"));
@@ -293,15 +307,27 @@ async fn main() {
         let go = "package main\n\nfunc main() {\n\tfmt.Println(1)\n}\n\ntype Server struct {\n\tPort int\n}\n";
         let symbols = ast_outline(go, Lang::Go);
         assert!(symbols.iter().any(|s| s.name == "main" && s.kind == "fn"));
-        assert!(symbols.iter().any(|s| s.name == "Server" && s.kind == "type"));
+        assert!(
+            symbols
+                .iter()
+                .any(|s| s.name == "Server" && s.kind == "type")
+        );
     }
 
     #[test]
     fn test_ast_outline_typescript() {
         let ts = "interface User {\n  id: number;\n}\n\nexport function handler(u: User) {\n  return u.id;\n}\n\nclassSvc {}\n";
         let symbols = ast_outline(ts, Lang::TypeScript);
-        assert!(symbols.iter().any(|s| s.name == "User" && s.kind == "interface"));
-        assert!(symbols.iter().any(|s| s.name == "handler" && s.kind == "fn"));
+        assert!(
+            symbols
+                .iter()
+                .any(|s| s.name == "User" && s.kind == "interface")
+        );
+        assert!(
+            symbols
+                .iter()
+                .any(|s| s.name == "handler" && s.kind == "fn")
+        );
     }
 
     #[test]

@@ -55,21 +55,23 @@ impl AgentTool for ImportsTool {
 
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
         let Some(target) = args["target"].as_str() else {
-            return Ok(ToolOutput::err("[Error] missing required argument 'target'"));
+            return Ok(ToolOutput::err(
+                "[Error] missing required argument 'target'",
+            ));
         };
         let direction = args["direction"].as_str().unwrap_or("incoming");
         let root_path = args["path"].as_str().unwrap_or(".");
 
         let root = match self.env.resolve_path(root_path) {
             Ok(p) => p,
-            Err(e) => return Ok(ToolOutput::err(format!("[Policy denied] {e}"))),
+            Err(e) => return Ok(ToolOutput::policy_denied(format!("[Policy denied] {e}"))),
         };
 
         let env = self.env.clone();
         let target = target.to_string();
         let direction = direction.to_string();
         let lines = tokio::task::spawn_blocking(move || -> Vec<String> {
-            let index = CodeIndex::build(&root, &env);
+            let index = CodeIndex::snapshot(&root, &env);
             match direction.as_str() {
                 "outgoing" => {
                     // 解析目标为已索引文件（路径后缀匹配）
@@ -100,11 +102,9 @@ impl AgentTool for ImportsTool {
                         importers.len(),
                         target
                     )];
-                    lines.extend(
-                        importers
-                            .iter()
-                            .map(|e| format!("  ← {} ({} symbols)", e.path.display(), e.symbols.len())),
-                    );
+                    lines.extend(importers.iter().map(|e| {
+                        format!("  ← {} ({} symbols)", e.path.display(), e.symbols.len())
+                    }));
                     lines
                 }
             }
@@ -185,9 +185,21 @@ mod tests {
 
     #[test]
     fn test_path_matches() {
-        assert!(path_matches(std::path::Path::new("/a/b/src/util.rs"), "src/util.rs"));
-        assert!(path_matches(std::path::Path::new("/a/b/src/util.rs"), "util.rs"));
-        assert!(path_matches(std::path::Path::new("/a/b/src/util.rs"), "./util.rs"));
-        assert!(!path_matches(std::path::Path::new("/a/b/util.rs"), "src/util.rs"));
+        assert!(path_matches(
+            std::path::Path::new("/a/b/src/util.rs"),
+            "src/util.rs"
+        ));
+        assert!(path_matches(
+            std::path::Path::new("/a/b/src/util.rs"),
+            "util.rs"
+        ));
+        assert!(path_matches(
+            std::path::Path::new("/a/b/src/util.rs"),
+            "./util.rs"
+        ));
+        assert!(!path_matches(
+            std::path::Path::new("/a/b/util.rs"),
+            "src/util.rs"
+        ));
     }
 }

@@ -9,10 +9,12 @@ use anyhow::Result;
 use async_trait::async_trait;
 use baiji_agent::{AgentTool, ToolOutput};
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::env::ExecutionEnv;
-use crate::index::CodeIndex;
+use crate::index::{CodeIndex, FileEntry};
 use crate::signatures::Symbol;
 
 /// 返回结果数上限
@@ -20,21 +22,105 @@ const MAX_RESULTS: usize = 20;
 
 pub struct SearchTool {
     env: Arc<ExecutionEnv>,
+    cache: Arc<SearchCache>,
 }
 
 impl SearchTool {
     pub fn new(env: Arc<ExecutionEnv>) -> Self {
-        Self { env }
+        Self::with_cache(env, Arc::default())
+    }
+
+    pub fn with_cache(env: Arc<ExecutionEnv>, cache: Arc<SearchCache>) -> Self {
+        Self { env, cache }
     }
 }
 
-/// BM25 文档
+/// 只保留最近一次可见目录的快照。复用前逐文件检查本次访问资格和版本。
+#[derive(Default)]
+pub struct SearchCache {
+    files: Mutex<HashMap<PathBuf, Arc<IndexedFile>>>,
+}
+
+struct IndexedFile {
+    entry: Arc<FileEntry>,
+    docs: OnceLock<FileDocs>,
+}
+
+impl SearchCache {
+    fn refresh(&self, entries: Vec<Arc<FileEntry>>) -> Vec<Arc<IndexedFile>> {
+        let mut previous = self.files.lock().unwrap();
+        let mut next = HashMap::with_capacity(entries.len());
+        let mut ordered = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let file = previous
+                .remove(&entry.path)
+                .filter(|file| Arc::ptr_eq(&file.entry, &entry))
+                .unwrap_or_else(|| {
+                    Arc::new(IndexedFile {
+                        entry,
+                        docs: OnceLock::new(),
+                    })
+                });
+            next.insert(file.entry.path.clone(), file.clone());
+            ordered.push(file);
+        }
+        // 旧快照可能包含很多分词结果，在释放互斥锁之后析构。
+        let stale = std::mem::replace(&mut *previous, next);
+        drop(previous);
+        drop(stale);
+        ordered
+    }
+}
+
 struct Doc {
-    /// 展示锚点：`path:L 起-止`
     anchor: String,
-    /// 展示行（声明或文件名）
     text: String,
-    tokens: Vec<String>,
+    len: usize,
+}
+
+#[derive(Default)]
+struct FileDocs {
+    docs: Vec<Doc>,
+    tokens: usize,
+    // 词 → 包含该词的文档下标与词频，同一文档只有一项。
+    postings: HashMap<String, Vec<(usize, usize)>>,
+}
+
+impl FileDocs {
+    fn push(&mut self, anchor: String, text: String, tokens: Vec<String>) {
+        let id = self.docs.len();
+        self.tokens += tokens.len();
+        self.docs.push(Doc {
+            anchor,
+            text,
+            len: tokens.len(),
+        });
+        for token in tokens {
+            let hits = self.postings.entry(token).or_default();
+            match hits.last_mut() {
+                Some((last, count)) if *last == id => *count += 1,
+                _ => hits.push((id, 1)),
+            }
+        }
+    }
+
+    fn build(entry: &FileEntry) -> Self {
+        let mut file = Self::default();
+        let path = entry.path.display().to_string();
+        for symbol in &entry.symbols {
+            let mut tokens = tokenize(&symbol.name);
+            tokens.extend(tokenize(&symbol.kind));
+            tokens.extend(tokenize(&symbol.signature));
+            file.push(
+                format!("{path}:L{}-{}", symbol.line_start, symbol.line_end),
+                symbol_display(symbol),
+                tokens,
+            );
+        }
+        let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+        file.push(path.clone(), format!("(file) {path}"), tokenize(&name));
+        file
+    }
 }
 
 /// 标识符切词：camelCase / PascalCase / snake_case / kebab-case 拆分 + 小写化，
@@ -52,7 +138,10 @@ pub(crate) fn tokenize(text: &str) -> Vec<String> {
                 current = String::new();
             } else if ch.is_ascii_lowercase()
                 && current.len() >= 2
-                && current.chars().last().is_some_and(|c| c.is_ascii_uppercase())
+                && current
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_uppercase())
                 && current[..current.chars().count() - 1]
                     .chars()
                     .all(|c| c.is_ascii_uppercase())
@@ -79,87 +168,51 @@ pub(crate) fn tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
-/// BM25 打分排序（k1=1.2, b=0.75），返回按相关度降序的前 K 个文档
-fn bm25_rank<'a>(query_tokens: &[String], docs: &'a [Doc], top_k: usize) -> Vec<(f64, &'a Doc)> {
-    let n = docs.len() as f64;
-    let avgdl = if docs.is_empty() {
-        1.0
-    } else {
-        docs.iter().map(|d| d.tokens.len()).sum::<usize>() as f64 / n
-    };
-    // 文档频率
-    let mut df: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for doc in docs {
-        let mut seen = std::collections::HashSet::new();
-        for t in &doc.tokens {
-            seen.insert(t.as_str());
-        }
-        for t in seen {
-            *df.entry(t).or_insert(0) += 1;
-        }
+/// 只为查询词合并各文件的文档频率。仍按整个可见目录计算 IDF 和平均长度。
+fn bm25_rank<'a>(query: &[String], files: &[&'a FileDocs], top_k: usize) -> Vec<(f64, &'a Doc)> {
+    let n = files.iter().map(|f| f.docs.len()).sum::<usize>() as f64;
+    let total = files.iter().map(|f| f.tokens).sum::<usize>();
+    if total == 0 || top_k == 0 {
+        return Vec::new();
     }
-
-    let k1 = 1.2;
-    let b = 0.75;
-    let mut scored: Vec<(f64, &Doc)> = docs
+    let avgdl = total as f64 / n;
+    let terms: Vec<_> = query
         .iter()
-        .map(|doc| {
-            let dl = doc.tokens.len() as f64;
-            let mut score = 0.0;
-            for q in query_tokens {
-                let df_q = *df.get(q.as_str()).unwrap_or(&0) as f64;
-                if df_q == 0.0 {
-                    continue;
-                }
-                let tf = doc
-                    .tokens
-                    .iter()
-                    .filter(|t| t.as_str() == q.as_str())
-                    .count() as f64;
-                if tf == 0.0 {
-                    continue;
-                }
-                let idf = ((n - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
-                score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl));
-            }
-            (score, doc)
+        .filter_map(|q| {
+            let df = files
+                .iter()
+                .filter_map(|f| f.postings.get(q))
+                .map(Vec::len)
+                .sum::<usize>() as f64;
+            (df > 0.0).then(|| (q, ((n - df + 0.5) / (df + 0.5) + 1.0).ln()))
         })
-        .filter(|(s, _)| *s > 0.0)
         .collect();
-    scored.sort_by(|a, b_| b_.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut scored = Vec::new();
+    let mut scores = Vec::new();
+    for file in files {
+        scores.clear();
+        scores.resize(file.docs.len(), 0.0);
+        for &(q, idf) in &terms {
+            if let Some(hits) = file.postings.get(q) {
+                for &(id, frequency) in hits {
+                    let tf = frequency as f64;
+                    let dl = file.docs[id].len as f64;
+                    scores[id] += idf * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * dl / avgdl));
+                }
+            }
+        }
+        scored.extend(
+            scores
+                .iter()
+                .copied()
+                .zip(&file.docs)
+                .filter(|(score, _)| *score > 0.0),
+        );
+    }
+    // 稳定排序保留同分时的目录遍历顺序。
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     scored.truncate(top_k);
     scored
-}
-
-/// 构建检索文档集：符号文档 + 文件名文档
-fn build_docs(index: &CodeIndex) -> Vec<Doc> {
-    let mut docs = Vec::new();
-    for entry in &index.entries {
-        let rel = entry.path.display().to_string();
-        for symbol in &entry.symbols {
-            let text = symbol_display(symbol);
-            let mut tokens = tokenize(&symbol.name);
-            tokens.extend(tokenize(&symbol.kind));
-            tokens.extend(tokenize(&symbol.signature));
-            docs.push(Doc {
-                anchor: format!("{}:L{}-{}", rel, symbol.line_start, symbol.line_end),
-                text,
-                tokens,
-            });
-        }
-        // 文件名文档（让“按名字找文件”也可召回）
-        let name = entry
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        docs.push(Doc {
-            anchor: rel.clone(),
-            text: format!("(file) {rel}"),
-            tokens: tokenize(&name),
-        });
-    }
-    docs
 }
 
 fn symbol_display(symbol: &Symbol) -> String {
@@ -176,7 +229,7 @@ impl AgentTool for SearchTool {
         "search"
     }
 
-    /// 只读；共享的只有 index.rs 的解析缓存（Mutex 保护、不跨 await 持锁）：可同轮并发
+    /// 目录快照只读，文件分词结果通过 OnceLock 共享，可同轮并发。
     fn parallel(&self) -> bool {
         true
     }
@@ -209,15 +262,20 @@ impl AgentTool for SearchTool {
 
         let root = match self.env.resolve_path(path) {
             Ok(p) => p,
-            Err(e) => return Ok(ToolOutput::err(format!("[Policy denied] {e}"))),
+            Err(e) => return Ok(ToolOutput::policy_denied(format!("[Policy denied] {e}"))),
         };
 
         let env = self.env.clone();
+        let cache = self.cache.clone();
         let query_text = query.to_string();
         let (lines, matched, total_symbols, truncated) = tokio::task::spawn_blocking(move || {
-            let index = CodeIndex::build(&root, &env);
+            let index = CodeIndex::snapshot(&root, &env);
             let total_symbols = index.entries.iter().map(|e| e.symbols.len()).sum::<usize>();
-            let docs = build_docs(&index);
+            let files = cache.refresh(index.entries);
+            let docs: Vec<_> = files
+                .iter()
+                .map(|file| file.docs.get_or_init(|| FileDocs::build(&file.entry)))
+                .collect();
             let query_tokens = tokenize(&query_text);
             let ranked = bm25_rank(&query_tokens, &docs, limit.min(MAX_RESULTS));
             let lines: Vec<String> = ranked
@@ -242,9 +300,14 @@ impl AgentTool for SearchTool {
         let header = format!(
             "== {matched} matches for '{query}' ({total_symbols} symbols indexed{partial}) =="
         );
-        Ok(ToolOutput::ok(self.env.truncate_output(
-            &std::iter::once(header).chain(lines).collect::<Vec<_>>().join("\n"),
-        )))
+        Ok(ToolOutput::ok(
+            self.env.truncate_output(
+                &std::iter::once(header)
+                    .chain(lines)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        ))
     }
 }
 
@@ -254,40 +317,31 @@ mod tests {
 
     #[test]
     fn test_tokenize_identifier_splitting() {
-        assert_eq!(
-            tokenize("AgentRuntime"),
-            vec!["agent", "runtime"]
-        );
-        assert_eq!(
-            tokenize("chat_stream"),
-            vec!["chat", "stream"]
-        );
-        assert_eq!(
-            tokenize("HTTPServer2"),
-            vec!["http", "server2"]
-        );
+        assert_eq!(tokenize("AgentRuntime"), vec!["agent", "runtime"]);
+        assert_eq!(tokenize("chat_stream"), vec!["chat", "stream"]);
+        assert_eq!(tokenize("HTTPServer2"), vec!["http", "server2"]);
         assert_eq!(tokenize("a-b c.d"), vec!["a", "b", "c", "d"]);
     }
 
     #[test]
     fn test_bm25_ranks_relevant_doc_first() {
-        let docs = vec![
-            Doc {
-                anchor: "a.rs:L1-10".into(),
-                text: "fn parse_config".into(),
-                tokens: tokenize("fn parse_config Config parse json parser"),
-            },
-            Doc {
-                anchor: "b.rs:L1-5".into(),
-                text: "fn unrelated".into(),
-                tokens: tokenize("fn unrelated totally different topic widgets"),
-            },
-            Doc {
-                anchor: "c.rs:L1-8".into(),
-                text: "struct Config".into(),
-                tokens: tokenize("struct Config settings app"),
-            },
-        ];
+        let mut file = FileDocs::default();
+        file.push(
+            "a.rs:L1-10".into(),
+            "fn parse_config".into(),
+            tokenize("fn parse_config Config parse json parser"),
+        );
+        file.push(
+            "b.rs:L1-5".into(),
+            "fn unrelated".into(),
+            tokenize("fn unrelated totally different topic widgets"),
+        );
+        file.push(
+            "c.rs:L1-8".into(),
+            "struct Config".into(),
+            tokenize("struct Config settings app"),
+        );
+        let docs = [&file];
         let query = tokenize("parse config");
         let ranked = bm25_rank(&query, &docs, 10);
         assert!(!ranked.is_empty());
@@ -297,6 +351,88 @@ mod tests {
         assert!(ranked.iter().all(|(_, d)| d.anchor != "b.rs:L1-5"));
         // 分数降序
         assert!(ranked[0].0 >= ranked[1].0);
+    }
+
+    #[tokio::test]
+    async fn cached_docs_track_edits_new_files_ignores_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        std::fs::write(&a, "pub fn original() {}").unwrap();
+        std::fs::write(&b, "pub fn stable() {}").unwrap();
+        let tool = SearchTool::new(Arc::new(ExecutionEnv::new(dir.path())));
+        let query =
+            || tool.execute(serde_json::json!({"query":"original stable replacement added"}));
+        let first = query().await.unwrap().content;
+        let cached = |path: &PathBuf| tool.cache.files.lock().unwrap()[path].clone();
+        let first_a = cached(&a);
+        let first_b = cached(&b);
+        let fresh_tool =
+            SearchTool::with_cache(Arc::new(ExecutionEnv::new(dir.path())), tool.cache.clone());
+        let again = fresh_tool
+            .execute(serde_json::json!({"query":"original stable replacement added"}))
+            .await
+            .unwrap();
+        assert_eq!(first, again.content);
+        assert_eq!(first, query().await.unwrap().content);
+        assert!(Arc::ptr_eq(&first_a, &cached(&a)));
+        assert!(Arc::ptr_eq(&first_b, &cached(&b)));
+        std::fs::write(&a, "pub fn replacement() {}").unwrap();
+        std::fs::write(dir.path().join("c.rs"), "pub fn added() {}").unwrap();
+        let edited = query().await.unwrap().content;
+        assert!(edited.contains("fn replacement") && edited.contains("fn added"));
+        assert!(!edited.contains("fn original"));
+        assert!(!Arc::ptr_eq(&first_a, &cached(&a)));
+        assert!(Arc::ptr_eq(&first_b, &cached(&b)));
+        std::fs::write(dir.path().join(".ignore"), "b.rs\n").unwrap();
+        std::fs::rename(&a, dir.path().join("a.disabled")).unwrap();
+        let updated = query().await.unwrap().content;
+        assert!(!updated.contains("fn replacement") && !updated.contains("fn stable"));
+        assert!(updated.contains("fn added"));
+        assert_eq!(tool.cache.files.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_cache_rechecks_each_run_file_size_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("module.rs");
+        std::fs::write(&path, "pub fn visible() {}").unwrap();
+        let shared = Arc::new(SearchCache::default());
+        let normal =
+            SearchTool::with_cache(Arc::new(ExecutionEnv::new(dir.path())), shared.clone());
+        let mut limited = ExecutionEnv::new(dir.path());
+        limited.max_file_size = 5;
+        let limited = SearchTool::with_cache(Arc::new(limited), shared);
+        let query = serde_json::json!({"query": "visible"});
+        assert!(
+            normal
+                .execute(query.clone())
+                .await
+                .unwrap()
+                .content
+                .contains("fn visible")
+        );
+        assert!(
+            limited
+                .execute(query)
+                .await
+                .unwrap()
+                .content
+                .contains("No symbols matched")
+        );
+    }
+
+    #[test]
+    fn bm25_repeated_terms_and_ties_follow_file_order() {
+        let mut a = FileDocs::default();
+        let mut b = FileDocs::default();
+        a.push("a".into(), "alpha".into(), tokenize("alpha alpha"));
+        b.push("b".into(), "alpha".into(), tokenize("alpha alpha"));
+        let results = bm25_rank(&tokenize("alpha alpha"), &[&a, &b], 2);
+        assert_eq!(results[0].1.anchor, "a");
+        assert_eq!(results[1].1.anchor, "b");
+        let expected = 2.0 * 1.2_f64.ln() * 4.4 / 3.2;
+        assert!((results[0].0 - expected).abs() < 1e-12);
     }
 
     #[tokio::test]

@@ -7,7 +7,9 @@
 
 use crate::env::ExecutionEnv;
 use crate::signatures::{self, Symbol};
+use std::borrow::Borrow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 单文件索引条目
 #[derive(Debug, Clone)]
@@ -19,11 +21,20 @@ pub struct FileEntry {
 }
 
 /// 代码索引
-#[derive(Debug, Default)]
-pub struct CodeIndex {
-    pub entries: Vec<FileEntry>,
+#[derive(Debug)]
+pub struct CodeIndex<T = FileEntry> {
+    pub entries: Vec<T>,
     /// 达到 MAX_FILES 上限，索引不完整（查询结果需向模型说明）
     pub truncated: bool,
+}
+
+impl Default for CodeIndex {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            truncated: false,
+        }
+    }
 }
 
 /// 最多索引的文件数
@@ -32,11 +43,29 @@ const MAX_FILES: usize = 2000;
 impl CodeIndex {
     /// 扫描构建索引（同步 IO，调用方放 spawn_blocking）
     pub fn build(root: &Path, env: &ExecutionEnv) -> Self {
-        let mut index = Self::default();
+        let snapshot = Self::snapshot(root, env);
+        Self {
+            entries: snapshot
+                .entries
+                .into_iter()
+                .map(Arc::unwrap_or_clone)
+                .collect(),
+            truncated: snapshot.truncated,
+        }
+    }
+
+    /// 保持遍历、忽略规则和访问策略实时生效，只共享已通过本次检查的文件内容。
+    pub(crate) fn snapshot(root: &Path, env: &ExecutionEnv) -> CodeIndex<Arc<FileEntry>> {
+        let mut index = CodeIndex {
+            entries: Vec::new(),
+            truncated: false,
+        };
         walk_files(root, env, &mut index);
         index
     }
+}
 
+impl<T: Borrow<FileEntry>> CodeIndex<T> {
     /// 反向引用：哪些文件的 import 提到了 `target`。
     ///
     /// `target` 可以是模块名（`runtime`）、模块路径（`agent::runtime`、`pkg.mod`）
@@ -52,11 +81,11 @@ impl CodeIndex {
         let module_name = &needle[needle.len() - 1..];
         self.entries
             .iter()
+            .map(Borrow::borrow)
             .filter(|entry| {
                 entry.imports.iter().any(|imp| {
                     let imp = segments(imp);
-                    contains_run(&imp, &needle)
-                        || (is_file_path && contains_run(&imp, module_name))
+                    contains_run(&imp, &needle) || (is_file_path && contains_run(&imp, module_name))
                 })
             })
             .collect()
@@ -66,6 +95,7 @@ impl CodeIndex {
     pub fn imports_of(&self, file: &Path) -> &[String] {
         self.entries
             .iter()
+            .map(Borrow::borrow)
             .find(|e| e.path == file)
             .map(|e| e.imports.as_slice())
             .unwrap_or(&[])
@@ -105,7 +135,7 @@ fn contains_run(haystack: &[String], needle: &[String]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn walk_files(root: &Path, env: &ExecutionEnv, index: &mut CodeIndex) {
+fn walk_files(root: &Path, env: &ExecutionEnv, index: &mut CodeIndex<Arc<FileEntry>>) {
     let Ok(entries) = crate::walk::walk(root, env, None) else {
         return;
     };
@@ -114,52 +144,68 @@ fn walk_files(root: &Path, env: &ExecutionEnv, index: &mut CodeIndex) {
             index.truncated = true;
             return;
         }
-        if entry.path().is_file()
-            && let Some(file_entry) = index_file(entry.path(), env)
-        {
+        if let Some(file_entry) = index_file(entry.path(), env) {
             index.entries.push(file_entry);
         }
     }
 }
 
-/// 索引单个文件（受支持语言 + 大小限制；读取失败静默跳过）
-/// 单文件解析缓存：path → (mtime, len, 解析结果)。
-/// 每次 search / imports 调用都会重建索引；没有缓存时那是最多 2000 次 tree-sitter 解析。
-/// 以 mtime+len 判断失效，文件被 edit/bash 修改后下次自动重解析。
-type ParseCache = std::collections::HashMap<PathBuf, (std::time::SystemTime, u64, Option<FileEntry>)>;
+/// Unix 同时检查 inode 和变更时间，覆盖原子替换以及等长、保留 mtime 的修改。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn read(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+type ParseCache = std::collections::HashMap<PathBuf, (Stamp, Arc<FileEntry>)>;
 static PARSE_CACHE: std::sync::OnceLock<std::sync::Mutex<ParseCache>> = std::sync::OnceLock::new();
 const PARSE_CACHE_MAX: usize = 20_000;
 
-fn index_file(path: &Path, env: &ExecutionEnv) -> Option<FileEntry> {
+fn index_file(path: &Path, env: &ExecutionEnv) -> Option<Arc<FileEntry>> {
+    let lang = signatures::Lang::detect(path)?;
     let meta = path.metadata().ok()?;
-    if meta.len() > env.max_file_size {
+    if !meta.is_file() || meta.len() > env.max_file_size {
         return None;
     }
-    let lang = signatures::Lang::detect(path)?;
-
-    let stamp = meta.modified().ok().map(|mtime| (mtime, meta.len()));
+    let stamp = Stamp::read(&meta);
     let cache = PARSE_CACHE.get_or_init(Default::default);
-    if let Some((mtime, len)) = stamp
-        && let Some((m, l, cached)) = cache.lock().unwrap().get(path)
-        && *m == mtime
-        && *l == len
+    if let Some(stamp) = stamp
+        && let Some((previous, cached)) = cache.lock().unwrap().get(path)
+        && *previous == stamp
     {
-        return cached.clone();
+        return Some(cached.clone());
     }
 
-    let parsed = std::fs::read_to_string(path).ok().map(|content| FileEntry {
+    // 临时读失败不写入负缓存，下次查询重新尝试。
+    let content = std::fs::read_to_string(path).ok()?;
+    let parsed = Arc::new(FileEntry {
         path: path.to_path_buf(),
         symbols: signatures::outline(&content, Some(lang)),
         imports: extract_imports(&content, Some(lang)),
     });
-    if let Some((mtime, len)) = stamp {
+    if let Some(stamp) = stamp {
         let mut cache = cache.lock().unwrap();
         if cache.len() >= PARSE_CACHE_MAX {
             cache.clear();
         }
-        cache.insert(path.to_path_buf(), (mtime, len, parsed.clone()));
+        cache.insert(path.to_path_buf(), (stamp, parsed.clone()));
     }
-    parsed
+    Some(parsed)
 }
 
 /// 从文件内容提取 import 目标（按语言正则匹配）
@@ -187,7 +233,11 @@ pub fn extract_imports(content: &str, lang: Option<signatures::Lang>) -> Vec<Str
             }
             Some(signatures::Lang::Python) => {
                 if let Some(rest) = t.strip_prefix("from ") {
-                    rest.split(" import").next().unwrap_or("").trim().to_string()
+                    rest.split(" import")
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
                 } else if let Some(rest) = t.strip_prefix("import ") {
                     rest.split(',').next().unwrap_or("").trim().to_string()
                 } else {

@@ -154,7 +154,7 @@ impl AgentTool for GrepTool {
 
         let root: PathBuf = match self.env.resolve_path(path) {
             Ok(p) => p,
-            Err(e) => return Ok(ToolOutput::err(format!("[Policy denied] {e}"))),
+            Err(e) => return Ok(ToolOutput::policy_denied(format!("[Policy denied] {e}"))),
         };
 
         let env = self.env.clone();
@@ -448,19 +448,19 @@ fn render_structured(
 
     let mut out = vec![format!("File: {display}")];
     if hits.len() >= SUMMARY_MIN_MATCHES {
-    let mut summary = format!(
-        "symbols: {} total, {} matched",
-        symbols.len(),
-        matched.len()
-    );
-    if !busy {
-        let has_top_level = groups.first().is_some_and(|(owner, _)| owner.is_none());
-        if let Some(others) = sibling_names(symbols, parents, &matched, has_top_level) {
-            summary.push_str("; other: ");
-            summary.push_str(&others);
+        let mut summary = format!(
+            "symbols: {} total, {} matched",
+            symbols.len(),
+            matched.len()
+        );
+        if !busy {
+            let has_top_level = groups.first().is_some_and(|(owner, _)| owner.is_none());
+            if let Some(others) = sibling_names(symbols, parents, &matched, has_top_level) {
+                summary.push_str("; other: ");
+                summary.push_str(&others);
+            }
         }
-    }
-    out.push(summary);
+        out.push(summary);
     }
 
     let row = |i: usize, lossy: &mut bool| {
@@ -645,7 +645,8 @@ mod tests {
         assert!(!out.is_error);
         // 代码文件：按所属符号归组；只命中 1 处时不输出 symbols 概览行
         assert!(
-            out.content.contains("src/a.rs\nfn alpha @ L1-1\n1: fn alpha() {}"),
+            out.content
+                .contains("src/a.rs\nfn alpha @ L1-1\n1: fn alpha() {}"),
             "{}",
             out.content
         );
@@ -875,7 +876,10 @@ fn uses_needle @ L16-18
         let py = "import needle\n\nclass Svc:\n    def run(self):\n        return 1\n";
         let (_dir, tool) = tool_with(&[("svc.py", py)]);
         let out = grep(&tool, serde_json::json!({"pattern": "needle"})).await;
-        assert!(out.contains("svc.py\n(top level)\n1: import needle"), "{out}");
+        assert!(
+            out.contains("svc.py\n(top level)\n1: import needle"),
+            "{out}"
+        );
         assert!(!out.contains("symbols:"), "{out}");
     }
 

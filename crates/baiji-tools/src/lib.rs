@@ -15,6 +15,7 @@ pub mod walk;
 
 pub use env::{ExecutionEnv, spill_to_store};
 pub use tools::external_agent::{ExternalAgentSpec, register_external_agents};
+pub use tools::search::SearchCache;
 pub use tools::web::WebConfig;
 
 use baiji_agent::AgentTool;
@@ -50,6 +51,14 @@ pub fn builtin_tools(env: ExecutionEnv) -> Vec<Arc<dyn AgentTool>> {
 pub fn builtin_tools_with_jobs(
     env: ExecutionEnv,
 ) -> (Vec<Arc<dyn AgentTool>>, Arc<tools::jobs::JobRegistry>) {
+    builtin_tools_with_search_cache(env, Arc::default())
+}
+
+/// 常驻客户端可以跨运行共享检索缓存，后台任务和执行策略仍然按运行创建。
+pub fn builtin_tools_with_search_cache(
+    env: ExecutionEnv,
+    search: Arc<SearchCache>,
+) -> (Vec<Arc<dyn AgentTool>>, Arc<tools::jobs::JobRegistry>) {
     let env = Arc::new(env);
     // 后台任务注册表：bash(生产) 与 jobs(消费) 共享；
     // Drop 时击杀全部仍在运行的任务（进程退出不留孤儿）
@@ -74,7 +83,7 @@ pub fn builtin_tools_with_jobs(
         Arc::new(tools::GrepTool::new(env.clone())),
         Arc::new(tools::FindTool::new(env.clone())),
         Arc::new(tools::LsTool::new(env.clone())),
-        Arc::new(tools::SearchTool::new(env.clone())),
+        Arc::new(tools::SearchTool::with_cache(env.clone(), search)),
         Arc::new(tools::ImportsTool::new(env.clone())),
         Arc::new(tools::ExpandTool::new(env)),
     ];
