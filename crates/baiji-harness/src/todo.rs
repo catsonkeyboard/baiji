@@ -53,7 +53,7 @@ pub struct TodoItem {
 }
 
 /// 会话级任务清单存储：harness（注入/落盘）与 `TodoTool` 共享同一 Arc。
-/// `dirty` 标记变更，harness 在 run 结束时据此落盘并清除。
+/// `dirty` 标记变更，harness 在工具批次完成或 run 收尾时据此落盘。
 #[derive(Default)]
 pub struct TodoStore {
     items: Mutex<Vec<TodoItem>>,
@@ -73,7 +73,13 @@ impl TodoStore {
     /// 整体替换（resume/切换会话时由 harness 调用）。
     /// 状态同步不是用户变更：不置 dirty（否则首次 run 会落一条多余快照）
     pub fn replace(&self, items: Vec<TodoItem>) {
-        *self.items.lock().unwrap() = items;
+        let mut current = self.items.lock().unwrap();
+        *current = items;
+        self.dirty.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// 是否有未完成任务（自动接力的判定条件之一）
@@ -100,8 +106,7 @@ impl TodoStore {
             note: None,
         };
         items.push(item.clone());
-        drop(items);
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty();
         item
     }
 
@@ -125,8 +130,7 @@ impl TodoStore {
             item.note = note;
         }
         let updated = item.clone();
-        drop(items);
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty();
         Some(updated)
     }
 
@@ -134,8 +138,7 @@ impl TodoStore {
         let mut items = self.items.lock().unwrap();
         let count = items.len();
         items.clear();
-        drop(items);
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty();
         count
     }
 }

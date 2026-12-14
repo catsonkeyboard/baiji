@@ -12,11 +12,16 @@ pub mod instructions;
 pub mod memory;
 pub mod persist;
 pub mod recall;
+mod run;
+mod run_events;
 pub mod session;
 pub mod skills;
 pub mod stub;
 pub mod templates;
 pub mod todo;
+mod workflow;
+use workflow::Workflow;
+pub use workflow::{ActiveSpec, SpecApproval, SpecPhase};
 
 pub use compaction::{CompactionPolicy, compact, compact_with_llm, estimate_tokens};
 pub use instructions::load_project_instructions;
@@ -89,13 +94,10 @@ pub fn should_auto_continue(
 }
 
 use anyhow::Result;
-use baiji_agent::{AgentEvent, AgentRuntime, SteeringQueue};
-use baiji_ai::Message;
+use baiji_agent::AgentRuntime;
 use baiji_telemetry::NoopTelemetry;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedSender;
-use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 /// 默认 coding-agent 系统提示
@@ -134,6 +136,9 @@ pub struct AgentHarness {
     runtime: Arc<AgentRuntime>,
     store: JsonlStore,
     session: Session,
+    workspace_project: Option<String>,
+    log_revision: u64,
+    requires_resume: bool,
     base_prompt: String,
     /// AGENTS.md / CLAUDE.md 项目说明段（不做模板渲染，原样注入）
     project_instructions: Option<String>,
@@ -141,6 +146,8 @@ pub struct AgentHarness {
     /// 用户 prompt 模板（`/name 参数` 调用）
     templates: Vec<templates::PromptTemplate>,
     compaction: CompactionPolicy,
+    /// 显式预算（包括关闭压缩）不随模型窗口重算。
+    fixed_compaction_budget: bool,
     /// 上一次 LLM 调用厂商上报的真实上下文占用（input + output token）
     last_context_tokens: Option<usize>,
     /// 用 LLM 生成压缩摘要（失败回退确定性摘要）
@@ -168,32 +175,11 @@ pub struct AgentHarness {
     /// estimateContextTokens——不可见的系统提示/工具定义/tokenizer 差异
     /// 全部体现在真实值里）。
     usage_anchor: Option<UsageAnchor>,
+    history_estimate: baiji_context::TokenEstimate,
     /// 历史版本号：压缩/stub/切换/分叉等重写历史的操作递增，锚点据此失效
     /// （防陈旧锚点：消息数恰好回到锚点值但内容已不同）
     history_version: u64,
     telemetry: Arc<dyn baiji_telemetry::Telemetry>,
-}
-
-/// 工作流模式状态（spec / goal / experts；会话内存态）
-#[derive(Default)]
-struct Workflow {
-    spec: Option<ActiveSpec>,
-    goal: Option<String>,
-    experts: bool,
-}
-
-/// 活跃 spec
-pub struct ActiveSpec {
-    pub slug: String,
-    pub phase: SpecPhase,
-    pub path: PathBuf,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpecPhase {
-    Draft,
-    Implement,
 }
 
 /// usage 锚点（会话内存态，不持久化——重放后首个 run 重建）
@@ -201,6 +187,8 @@ pub enum SpecPhase {
 struct UsageAnchor {
     /// 厂商上报的 input + output token
     tokens: usize,
+    /// 锚点之前的启发式估算，避免每次重新扫描整个历史。
+    estimated: usize,
     /// 上报时的会话消息数
     message_count: usize,
     /// 上报时的历史版本
@@ -222,35 +210,8 @@ impl AgentHarness {
         let store = JsonlStore::new(store_dir);
         let mut session = Session::new(None);
         session.meta.project = project;
-        store.append(
-            &session.meta.id,
-            &Record::Started {
-                meta: session.meta.clone(),
-            },
-        )?;
-        Ok(Self {
-            runtime,
-            store,
-            session,
-            base_prompt: DEFAULT_PROMPT.to_string(),
-            project_instructions: None,
-            skills_prompt: None,
-            templates: Vec::new(),
-            compaction: CompactionPolicy::default(),
-            last_context_tokens: None,
-            llm_compaction: false,
-            memory: None,
-            ctx_store: None,
-            todos: None,
-            session_cursor: None,
-            subagents: None,
-            workflow: Workflow::default(),
-            spec_dir: None,
-            workdir: None,
-            usage_anchor: None,
-            history_version: 0,
-            telemetry: Arc::new(NoopTelemetry),
-        })
+        let revision = store.create_session(&session)?;
+        Ok(Self::from_session(runtime, store, session, revision))
     }
 
     /// 恢复已有会话
@@ -260,16 +221,29 @@ impl AgentHarness {
         session_id: &str,
     ) -> Result<Self> {
         let store = JsonlStore::new(store_dir);
-        let session = store.load(session_id)?;
-        Ok(Self {
+        let (session, revision) = store.resume(session_id)?;
+        Ok(Self::from_session(runtime, store, session, revision))
+    }
+
+    fn from_session(
+        runtime: Arc<AgentRuntime>,
+        store: JsonlStore,
+        session: Session,
+        log_revision: u64,
+    ) -> Self {
+        Self {
             runtime,
             store,
+            workspace_project: session.meta.project.clone(),
             session,
+            log_revision,
+            requires_resume: false,
             base_prompt: DEFAULT_PROMPT.to_string(),
             project_instructions: None,
             skills_prompt: None,
             templates: Vec::new(),
             compaction: CompactionPolicy::default(),
+            fixed_compaction_budget: false,
             last_context_tokens: None,
             llm_compaction: false,
             memory: None,
@@ -281,9 +255,10 @@ impl AgentHarness {
             spec_dir: None,
             workdir: None,
             usage_anchor: None,
+            history_estimate: Default::default(),
             history_version: 0,
             telemetry: Arc::new(NoopTelemetry),
-        })
+        }
     }
 
     /// 从当前会话分叉：新会话继承全部历史，parent 指向原会话
@@ -296,6 +271,7 @@ impl AgentHarness {
     /// 原会话不受影响——可随时切回去，这就是"回到那次提问之前重来"。
     /// 返回被丢弃的那条 user 消息（便于 UI 回填输入框供修改后重发）。
     pub fn branch_rewind(&mut self, turns_back: usize) -> Result<Option<String>> {
+        self.ensure_writable()?;
         let messages = &self.session.messages;
         let mut keep = messages.len();
         let mut dropped_input = None;
@@ -319,34 +295,28 @@ impl AgentHarness {
 
         let mut child = Session::new(Some(self.session.meta.id.clone()));
         child.messages = messages[..keep].to_vec();
-        child.meta.project = self.session.meta.project.clone(); // 分叉继承项目
+        child.meta.project = self.workspace_project.clone();
         // 任务清单随分叉继承（父会话不受影响）
-        child.todos = self.session.todos.clone();
+        child.todos = self
+            .todos
+            .as_ref()
+            .map(|todos| todos.items())
+            .unwrap_or_else(|| self.session.todos.clone());
         // 标题随 Started 一起写入（分叉时历史已知）
         child.meta.title = self.session.meta.title.clone();
         child.derive_title();
-        self.store.append(
-            &child.meta.id,
-            &Record::Started {
-                meta: child.meta.clone(),
-            },
-        )?;
-        for message in &child.messages {
-            self.store.append(
-                &child.meta.id,
-                &Record::Message {
-                    message: message.clone(),
-                },
-            )?;
-        }
-        self.session = child;
-        self.last_context_tokens = None; // 历史变短了，旧读数作废
-        self.invalidate_usage_anchor();
+        let revision = self.store.create_session(&child)?;
+        self.activate_session(child, revision);
         info!(
             "branched session -> {} (rewound {turns_back} turn(s))",
             self.session.meta.id
         );
         Ok(dropped_input)
+    }
+
+    /// 运行中的计划模式和思考级别可直接通过 Runtime 更新，无需借用可变会话。
+    pub fn runtime_handle(&self) -> Arc<AgentRuntime> {
+        self.runtime.clone()
     }
 
     pub fn session(&self) -> &Session {
@@ -378,19 +348,46 @@ impl AgentHarness {
 
     /// 按模型上下文窗口重设压缩阈值（启动与热切换模型时调用）
     pub fn set_context_window(&mut self, context_length: u64) {
-        self.compaction = CompactionPolicy {
-            keep_recent_turns: self.compaction.keep_recent_turns,
-            ..CompactionPolicy::for_context(context_length, self.runtime.max_tokens())
-        };
-        // 运行中的预算比轮次间压缩阈值（70%）宽：85% 窗口再扣输出预留
-        let in_run = ((context_length as f64 * 0.85) as u64)
-            .saturating_sub(self.runtime.max_tokens() as u64)
-            .max(16_000);
-        self.runtime.set_context_budget(in_run as usize);
+        if !self.fixed_compaction_budget {
+            self.compaction = CompactionPolicy {
+                keep_recent_turns: self.compaction.keep_recent_turns,
+                ..CompactionPolicy::for_context(context_length, self.runtime.max_tokens())
+            };
+        }
+        self.runtime
+            .set_context_budget(baiji_context::in_run_budget(
+                context_length,
+                self.runtime.max_tokens(),
+            ));
+    }
+
+    /// 当前运行中上下文预算（token；0 = 未知）。TUI 输入框边框的 ctx 百分比据此计算。
+    pub fn context_budget(&self) -> usize {
+        self.runtime.context_budget()
     }
 
     pub fn set_compaction_policy(&mut self, policy: CompactionPolicy) {
+        self.fixed_compaction_budget = true;
         self.compaction = policy;
+    }
+
+    pub fn set_auto_compaction(&mut self, context_length: u64, keep_recent_turns: usize) {
+        self.fixed_compaction_budget = false;
+        self.compaction.keep_recent_turns = keep_recent_turns.max(1);
+        self.set_context_window(context_length);
+    }
+
+    /// 模型、子代理、窗口和计量锚点在同一个 Harness 临界区内切换。
+    pub fn apply_model(
+        &mut self,
+        provider: Arc<dyn baiji_ai::Provider>,
+        config: baiji_ai::ProviderConfig,
+        limits: baiji_ai::ModelLimits,
+    ) {
+        self.runtime.set_model(provider, config, limits);
+        self.set_context_window(limits.context_length);
+        self.last_context_tokens = None;
+        self.invalidate_usage_anchor();
     }
 
     /// 启用/禁用 LLM 压缩摘要（默认关闭 = 确定性摘要）
@@ -446,6 +443,7 @@ impl AgentHarness {
     /// 历史被重写（压缩/stub/切换/分叉）后调用：锚点作废，版本递增
     fn invalidate_usage_anchor(&mut self) {
         self.usage_anchor = None;
+        self.history_estimate.reset();
         self.history_version += 1;
     }
 
@@ -454,14 +452,43 @@ impl AgentHarness {
         self.store.list()
     }
 
-    /// 切换到已有会话（历史从 JSONL 重放）
-    pub fn switch_session(&mut self, session_id: &str) -> Result<()> {
-        self.session = self.store.load(session_id)?;
-        self.invalidate_usage_anchor(); // 历史整体替换
-        // 任务清单跟随切换（TodoTool 共享同一存储，随即看到新状态）
+    /// 会话边界只在新历史就绪后切换，工具和 UI 持有的共享句柄保持有效。
+    fn activate_session(&mut self, session: Session, revision: u64) {
+        self.log_revision = revision;
+        self.requires_resume = false;
+        self.session = session;
+        self.workflow = Workflow::default();
+        self.last_context_tokens = None;
+        self.invalidate_usage_anchor();
         if let Some(todos) = &self.todos {
             todos.replace(self.session.todos.clone());
         }
+        if let Some(cursor) = &self.session_cursor
+            && let Ok(mut current) = cursor.write()
+        {
+            *current = Some(self.session.meta.id.clone());
+        }
+    }
+
+    /// 读取其他工作区的历史供查看，不替换当前项目、会话、待办或工具。
+    pub fn foreign_history(&self, id: &str) -> Result<Option<Session>> {
+        let Some(workspace) = &self.workspace_project else {
+            return Ok(None);
+        };
+        let meta = self.store.metadata(id)?;
+        if meta.check_project(Some(workspace)).is_err() {
+            return self.store.load(id).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// 切换到已有会话（历史从 JSONL 重放）
+    pub fn switch_session(&mut self, session_id: &str) -> Result<()> {
+        let (session, revision) = self.store.resume(session_id)?;
+        session
+            .meta
+            .check_project(self.workspace_project.as_deref())?;
+        self.activate_session(session, revision);
         info!("switched to session {session_id}");
         Ok(())
     }
@@ -470,20 +497,10 @@ impl AgentHarness {
     /// 返回新会话 id
     pub fn start_new_session(&mut self) -> Result<String> {
         let mut session = Session::new(None);
-        session.meta.project = self.session.meta.project.clone();
+        session.meta.project = self.workspace_project.clone();
         let id = session.meta.id.clone();
-        self.store.append(
-            &id,
-            &Record::Started {
-                meta: session.meta.clone(),
-            },
-        )?;
-        self.session = session;
-        self.last_context_tokens = None;
-        self.invalidate_usage_anchor();
-        if let Some(todos) = &self.todos {
-            todos.replace(Vec::new());
-        }
+        let revision = self.store.create_session(&session)?;
+        self.activate_session(session, revision);
         info!("started new session {id}");
         Ok(id)
     }
@@ -491,6 +508,29 @@ impl AgentHarness {
     /// 手动压缩当前会话上下文（/compact）：强制执行两级收缩（可逆 stub 化 +
     /// 摘要压缩）并落盘 Summary 记录。返回 (stub 条数, 摘要)——历史不足时摘要为 None
     pub async fn compact_now(&mut self) -> (usize, Option<String>) {
+        self.try_compact_now().await.unwrap_or_else(|error| {
+            warn!("manual compaction failed: {error}");
+            (0, None)
+        })
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        self.session
+            .meta
+            .check_project(self.workspace_project.as_deref())?;
+        anyhow::ensure!(
+            !self.requires_resume,
+            "session write failed; resume it before continuing"
+        );
+        Ok(())
+    }
+
+    /// 交互入口使用可报告写入冲突的版本。
+    pub async fn try_compact_now(&mut self) -> Result<(usize, Option<String>)> {
+        self.ensure_writable()?;
+        let _lock = self
+            .store
+            .lock(&self.session.meta.id, Some(self.log_revision))?;
         let policy = CompactionPolicy {
             max_estimated_tokens: 0, // 强制：等同 run() 中超预算的强制压缩
             ..self.compaction.clone()
@@ -503,31 +543,11 @@ impl AgentHarness {
         if stubbed > 0 {
             self.invalidate_usage_anchor();
         }
-        let compacted = if self.llm_compaction {
-            compact_with_llm(
-                self.runtime.provider().as_ref(),
-                &mut self.session.messages,
-                &policy,
-            )
-            .await
-        } else {
-            compact(&mut self.session.messages, &policy)
-        };
-        if let Some(summary) = &compacted {
-            self.last_context_tokens = None;
-            self.invalidate_usage_anchor();
-            let kept_messages = Some(self.session.messages.len().saturating_sub(1));
-            if let Err(e) = self.store.append(
-                &self.session.meta.id,
-                &Record::Summary {
-                    content: summary.clone(),
-                    kept_messages,
-                },
-            ) {
-                warn!("persist compaction summary failed: {e}");
-            }
+        let compacted = self.compact_older_turns().await?;
+        if compacted.is_some() {
+            self.log_revision = self.store.revision(&self.session.meta.id)?;
         }
-        (stubbed, compacted)
+        Ok((stubbed, compacted))
     }
 
     pub fn set_telemetry(&mut self, telemetry: Arc<dyn baiji_telemetry::Telemetry>) {
@@ -550,139 +570,17 @@ impl AgentHarness {
         self.runtime.plan_mode()
     }
 
-    // ---- 工作流模式（spec / goal / experts）----
-
-    /// spec 目录（默认项目 .baiji/specs）
-    pub fn set_spec_dir(&mut self, dir: impl Into<PathBuf>) {
-        self.spec_dir = Some(dir.into());
+    /// 已装配的项目目录。未绑定目录的兼容调用方可以自行选择回退目录。
+    pub fn workdir(&self) -> Option<&std::path::Path> {
+        self.workdir.as_deref()
     }
 
     /// 本次运行的工作目录：系统提示与模板里的 `{{cwd}}` 取它，
     /// 不再读进程当前目录（serve 常驻进程里两者不同）
     pub fn set_workdir(&mut self, dir: impl Into<PathBuf>) {
-        self.workdir = Some(dir.into());
-    }
-
-    /// 开始 spec 草稿阶段：<slug>.md 由模型起草（软约束：只写这个文件）
-    pub fn spec_start(&mut self, slug: &str, description: &str) -> Result<PathBuf> {
-        let dir = self.spec_dir.clone().unwrap_or_else(|| {
-            std::env::current_dir()
-                .unwrap_or_default()
-                .join(".baiji/specs")
-        });
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{slug}.md"));
-        self.workflow.spec = Some(ActiveSpec {
-            slug: slug.to_string(),
-            phase: SpecPhase::Draft,
-            path: path.clone(),
-            description: description.to_string(),
-        });
-        Ok(path)
-    }
-
-    pub fn spec_active(&self) -> Option<&ActiveSpec> {
-        self.workflow.spec.as_ref()
-    }
-
-    /// 批准 spec：进入实施阶段；Tasks 复选框种子进 todo 清单
-    pub fn spec_approve(&mut self) -> Result<bool> {
-        let Some(spec) = self.workflow.spec.as_mut() else {
-            return Ok(false);
-        };
-        let content = std::fs::read_to_string(&spec.path).unwrap_or_default();
-        let tasks: Vec<String> = content
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("- [ ] ").map(str::to_string))
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tasks.is_empty() {
-            return Ok(false); // 无任务清单：视为 spec 未起草完成
-        }
-        let items = tasks
-            .into_iter()
-            .enumerate()
-            .map(|(i, content)| TodoItem {
-                id: i + 1,
-                content,
-                status: TodoStatus::Pending,
-                note: None,
-            })
-            .collect();
-        if let Some(todos) = &self.todos {
-            todos.replace(items);
-        }
-        spec.phase = SpecPhase::Implement;
-        Ok(true)
-    }
-
-    /// 结束 spec（done/off 均清除活跃状态；文件保留）
-    pub fn spec_end(&mut self) {
-        self.workflow.spec = None;
-    }
-
-    /// 列出 spec 目录的文件名
-    pub fn spec_list(&self) -> Vec<String> {
-        let Some(dir) = &self.spec_dir else {
-            return Vec::new();
-        };
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
-                    .map(|e| e.file_name().to_string_lossy().to_string())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// goal 模式：目标注入系统提示 + 自动接力持续到目标完成
-    pub fn goal_set(&mut self, objective: &str) {
-        self.workflow.goal = Some(objective.to_string());
-    }
-
-    pub fn goal_active(&self) -> bool {
-        self.workflow.goal.is_some()
-    }
-
-    pub fn goal_end(&mut self) {
-        self.workflow.goal = None;
-    }
-
-    pub fn goal_objective(&self) -> Option<&str> {
-        self.workflow.goal.as_deref()
-    }
-
-    /// experts 编排模式：主代理作为 orchestrator 委派专家子代理
-    pub fn experts_set(&mut self, on: bool) {
-        self.workflow.experts = on;
-    }
-
-    pub fn experts_active(&self) -> bool {
-        self.workflow.experts
-    }
-
-    /// 工作流概览（/status 用）
-    pub fn workflow_summary(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(spec) = &self.workflow.spec {
-            parts.push(format!(
-                "spec:{}:{}",
-                spec.slug,
-                match spec.phase {
-                    SpecPhase::Draft => "draft",
-                    SpecPhase::Implement => "implement",
-                }
-            ));
-        }
-        if self.workflow.goal.is_some() {
-            parts.push("goal".to_string());
-        }
-        if self.workflow.experts {
-            parts.push("experts".to_string());
-        }
-        parts.join(" · ")
+        let dir = dir.into();
+        self.workspace_project = Some(project_key(&dir));
+        self.workdir = Some(dir);
     }
 
     /// 启用可定义子代理角色（task 工具分发与系统提示 Subagents 段共享同一注册表）
@@ -757,11 +655,11 @@ impl AgentHarness {
             prompt.push_str("\n\n");
             prompt.push_str(skills);
         }
-        if let Some((store, project)) = &self.memory {
-            if let Some(section) = memory_section(&store.active(project)) {
-                prompt.push_str("\n\n");
-                prompt.push_str(&section);
-            }
+        if let Some((store, project)) = &self.memory
+            && let Some(section) = memory_section(&store.active(project))
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&section);
         }
         // 任务清单：系统提示永不参与压缩——这是状态外置的关键性质
         if let Some(todos) = &self.todos
@@ -786,360 +684,8 @@ impl AgentHarness {
             prompt.push_str("\n\n");
             prompt.push_str(PLAN_MODE_SECTION);
         }
-        // 工作流模式段：spec 草稿 / spec 实施 / goal / experts
-        if let Some(spec) = &self.workflow.spec {
-            match spec.phase {
-                SpecPhase::Draft => {
-                    prompt.push_str(&format!(
-                        "\n\n## Spec drafting: {}\nWrite the specification for: {}. The ONLY \
-                         file you may create or modify is {}. Structure it as:\n# Spec: <title>\n## \
-                         Requirements\n- ...\n## Design\n...\n## Tasks\n- [ ] concrete, verifiable \
-                         task per line (these become the todo list on approval)\nEnd your turn by \
-                         summarizing the spec and asking the user to review it (/spec approve).",
-                        spec.slug, spec.description, spec.path.display()
-                    ));
-                }
-                SpecPhase::Implement => {
-                    let content = std::fs::read_to_string(&spec.path).unwrap_or_default();
-                    prompt.push_str(&format!(
-                        "\n\n## Active spec: {}\nImplement this specification exactly. Track \
-                         progress with the todo tool (tasks were seeded from the spec). The spec:\n{}",
-                        spec.slug, content
-                    ));
-                }
-            }
-        }
-        if let Some(goal) = &self.workflow.goal {
-            prompt.push_str(&format!(
-                "\n\n## Goal\nDrive autonomously toward this objective: {}. First break it \
-                 into a todo list (definition of done as the last item), then execute items one \
-                 by one, marking them done as you go. The run chain continues automatically \
-                 until every todo is done — do not stop to ask unless truly blocked. Stay \
-                 faithful to the objective: do not swap in a narrower or easier-to-test solution. \
-                 Before declaring it done, audit the result: the evidence must prove completion, \
-                 not merely fail to find remaining work, and a narrow check cannot support a \
-                 broad claim. Never stop as blocked merely because the work is hard. End with \
-                 the status, the evidence, any remaining gaps, and your confidence.",
-                goal
-            ));
-        }
-        if self.workflow.experts {
-            prompt.push_str(
-                "\n\n## Experts mode (orchestrator)\nYou orchestrate expert \
-             subagents instead of doing everything yourself: decompose the work, dispatch \
-             self-contained subtasks with the task tool (use matching `agent` roles when \
-             available — e.g. architect for design, developer for implementation, reviewer \
-             for verification; issue multiple task calls in one turn to run them in \
-             parallel), then synthesize their results. Do direct work only for trivial steps; \
-             always have a reviewer pass over non-trivial changes.",
-            );
-        }
+        self.append_workflow_prompt(&mut prompt);
         prompt
-    }
-
-    /// 执行一轮对话：持久化 → 压缩 → runtime 循环 → 持久化新增消息
-    pub async fn run(
-        &mut self,
-        user_input: impl Into<String>,
-        events: &UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-        steering: &SteeringQueue,
-    ) -> Result<String> {
-        self.run_with_images(user_input, Vec::new(), events, cancel, steering)
-            .await
-    }
-
-    /// 同 `run`，并把 `images` 放进这一轮的用户消息；运行结束（成功、失败、取消）后
-    /// 从内存历史里去掉这些图片。落盘的消息本来就不带图片（`Message.images` 是 serde skip），
-    /// 所以会话文件里只有 `user_input` 这段文字（调用方在其中写好占位行）
-    pub async fn run_with_images(
-        &mut self,
-        user_input: impl Into<String>,
-        images: Vec<baiji_ai::ImagePart>,
-        events: &UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-        steering: &SteeringQueue,
-    ) -> Result<String> {
-        let result = self
-            .run_turn(user_input.into(), images, events, cancel, steering)
-            .await;
-        // 无论成败（含 run_turn 里 `?` 的提前返回）都在这里统一清掉：
-        // 同一个进程里后面的运行不会重发图片，几 MB 的 base64 也不会留在内存里。
-        // 压缩可能重排过消息，所以不按下标找，整张历史扫一遍
-        for message in &mut self.session.messages {
-            message.images.clear();
-        }
-        result
-    }
-
-    /// `run_with_images` 的主体；图片的清理由外层负责，这里的任何返回路径都不必操心
-    async fn run_turn(
-        &mut self,
-        user_input: String,
-        images: Vec<baiji_ai::ImagePart>,
-        events: &UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-        steering: &SteeringQueue,
-    ) -> Result<String> {
-        if let Some(cursor) = &self.session_cursor
-            && let Ok(mut current) = cursor.write()
-        {
-            *current = Some(self.session.meta.id.clone());
-        }
-        // `/name 参数` 形式且 name 是已加载的 prompt 模板 → 展开为模板正文
-        let user_input =
-            templates::expand_invocation(&user_input, &self.templates, &self.template_vars())
-                .unwrap_or(user_input);
-
-        // 1. 记录用户输入：内存里的这条带图片，落盘的永远只有文字
-        self.session
-            .messages
-            .push(Message::user_with_images(&user_input, images));
-        self.store.append(
-            &self.session.meta.id,
-            &Record::Message {
-                message: Message::user(&user_input),
-            },
-        )?;
-
-        // 标题：首条用户消息确定后落盘一次（会话列表据此显示，而不是"(无标题)"）
-        if self.session.meta.title.is_none() {
-            self.session.derive_title();
-            if let Some(title) = self.session.meta.title.clone() {
-                self.store
-                    .append(&self.session.meta.id, &Record::Title { title })?;
-            }
-        }
-
-        // 2. 上下文压缩（超限时旧轮次折叠为摘要；会缩短消息列表，须其后取 checkpoint）
-        let run_span = self.telemetry.span("harness.run", vec![]);
-        // usage 锚定：锚点可用时，触发判定按「字符估算 + 偏移」进行，
-        // 其中偏移 = 真实占用 − 锚点前字符估算（系统提示/工具定义/tokenizer
-        // 差异）。预算按偏移收紧后，stub/compact 内部的循环判据自动等价于
-        // 真实占用 + 尾部估算 ≤ 预算。锚点在历史被重写后失效（版本不符）。
-        let anchored = self.valid_usage_anchor();
-        let offset = anchored
-            .and_then(|a| {
-                compaction::anchored_estimate(&self.session.messages, a.tokens, a.message_count)
-            })
-            .map(|(_, offset)| offset)
-            .unwrap_or(0);
-        let anchored_policy = CompactionPolicy {
-            max_estimated_tokens: self.compaction.max_estimated_tokens.saturating_sub(offset),
-            ..self.compaction.clone()
-        };
-        // 2a. 先尝试 stub 化：保留窗口外的大体积 tool result 换成 ctx 句柄引用
-        //     （可逆、零 LLM 成本）；预算已含锚定偏移
-        let (stubbed, stub_saved) = stub::stub_tool_results(
-            &mut self.session.messages,
-            self.ctx_store.as_deref(),
-            &anchored_policy,
-        );
-        if stubbed > 0 {
-            info!(
-                "stubbed {stubbed} old tool result(s), ~{stub_saved} tokens saved (reversible via expand)"
-            );
-            self.invalidate_usage_anchor(); // stub 改写了历史内容
-        }
-        // 强制判定只信真实值：锚定总量（锚点可用时），或厂商观察值（无锚点时，
-        // 如首次 run/失效后）。纯启发式估算不触发强制（与旧行为一致）。
-        let estimated_total = compaction::estimate_tokens(&self.session.messages) + offset;
-        let force = if anchored.is_some() {
-            estimated_total > self.compaction.max_estimated_tokens
-        } else {
-            self.last_context_tokens
-                .is_some_and(|observed| observed > self.compaction.max_estimated_tokens)
-        };
-        let policy = if force {
-            info!(
-                "anchored/observed context ~{estimated_total} tokens exceeds budget {}, forcing compaction",
-                self.compaction.max_estimated_tokens
-            );
-            CompactionPolicy {
-                max_estimated_tokens: 0,
-                ..self.compaction.clone()
-            }
-        } else {
-            anchored_policy.clone()
-        };
-        let compacted = if self.llm_compaction {
-            compact_with_llm(
-                self.runtime.provider().as_ref(),
-                &mut self.session.messages,
-                &policy,
-            )
-            .await
-        } else {
-            compact(&mut self.session.messages, &policy)
-        };
-        if let Some(summary) = compacted {
-            self.last_context_tokens = None; // 压缩后旧读数作废
-            self.invalidate_usage_anchor();
-            info!("context compacted (summary {} chars)", summary.len());
-            // 压缩后 = [摘要] + 保留的最近消息（含刚写入的 user 输入，均已在文件中）
-            let kept_messages = Some(self.session.messages.len().saturating_sub(1));
-            self.store.append(
-                &self.session.meta.id,
-                &Record::Summary {
-                    content: summary,
-                    kept_messages,
-                },
-            )?;
-        }
-        let checkpoint = self.session.messages.len();
-
-        // 3. runtime 循环（新增消息直接追加进 session.messages）。
-        //    事件经 tap 转发：统计工具输出的压缩台账（Context IR 摘要）
-        let (tap_tx, mut tap_rx) =
-            tokio::sync::mpsc::unbounded_channel::<baiji_agent::AgentEvent>();
-        let events_out = events.clone();
-        let store = self.store.clone();
-        let session_id = self.session.meta.id.clone();
-        let forward = tokio::spawn(async move {
-            let (mut calls, mut original, mut delivered) = (0u32, 0u64, 0u64);
-            let (mut original_tokens, mut delivered_tokens) = (0u64, 0u64);
-            // 已增量落盘的消息数；一旦写失败就停止，剩余的留给运行结束后补写（保持顺序）
-            let mut persisted = 0usize;
-            let mut persist_ok = true;
-            let mut context_tokens: Option<usize> = None;
-            while let Some(event) = tap_rx.recv().await {
-                if let baiji_agent::AgentEvent::MessageCommitted { message } = event {
-                    if persist_ok {
-                        match store.append(&session_id, &Record::Message { message }) {
-                            Ok(()) => persisted += 1,
-                            Err(e) => {
-                                tracing::warn!("incremental persist failed: {e}");
-                                persist_ok = false;
-                            }
-                        }
-                    }
-                    continue; // 内部事件，不转发给 UI
-                }
-                if let baiji_agent::AgentEvent::UsageReported {
-                    input_tokens,
-                    output_tokens,
-                } = &event
-                {
-                    context_tokens = Some((*input_tokens as usize) + (*output_tokens as usize));
-                }
-                if let baiji_agent::AgentEvent::ToolFinished {
-                    output,
-                    original_bytes,
-                    original_tokens: orig_tokens,
-                    ..
-                } = &event
-                {
-                    calls += 1;
-                    let delivered_bytes = output.len() as u64;
-                    let d_tokens = baiji_agent::estimate_text_tokens(output) as u64;
-                    delivered += delivered_bytes;
-                    original += original_bytes.unwrap_or(delivered_bytes);
-                    delivered_tokens += d_tokens;
-                    original_tokens += orig_tokens.unwrap_or(d_tokens);
-                }
-                if events_out.send(event).is_err() {
-                    break;
-                }
-            }
-            (
-                calls,
-                original,
-                delivered,
-                persisted,
-                context_tokens,
-                original_tokens,
-                delivered_tokens,
-            )
-        });
-
-        let answer = self
-            .runtime
-            .run(
-                &self.system_prompt(),
-                &mut self.session.messages,
-                &tap_tx,
-                cancel,
-                steering,
-            )
-            .await;
-        drop(tap_tx);
-        let (
-            tool_calls,
-            original_bytes,
-            delivered_bytes,
-            persisted,
-            context_tokens,
-            original_tokens,
-            delivered_tokens,
-        ) = forward.await.unwrap_or((0, 0, 0, 0, None, 0, 0));
-        if let Some(observed) = context_tokens {
-            self.last_context_tokens = context_tokens;
-            // usage 锚点：消息此刻已同步完（含本次 run 的新增），真实占用代表
-            // 锚点前历史；最终答案属 output token，亦已计入
-            self.usage_anchor = Some(UsageAnchor {
-                tokens: observed,
-                message_count: self.session.messages.len(),
-                version: self.history_version,
-            });
-        }
-
-        // 4. 补写尚未增量落盘的新增消息（无论成败都保留进度）
-        let unpersisted = (checkpoint + persisted).min(self.session.messages.len());
-        for message in &self.session.messages[unpersisted..] {
-            self.store.append(
-                &self.session.meta.id,
-                &Record::Message {
-                    message: message.clone(),
-                },
-            )?;
-        }
-        // 任务清单有变更则落盘快照（run 结束时机：会话 id 稳定，无并发问题）
-        if let Some(todos) = &self.todos
-            && todos.take_dirty()
-        {
-            self.store.append(
-                &self.session.meta.id,
-                &Record::Todo {
-                    items: todos.items(),
-                },
-            )?;
-        }
-        // 台账（有工具调用才记录）
-        if tool_calls > 0 {
-            self.store.append(
-                &self.session.meta.id,
-                &Record::Ledger {
-                    tool_calls,
-                    original_bytes,
-                    delivered_bytes,
-                    original_tokens,
-                    delivered_tokens,
-                },
-            )?;
-            info!(
-                "context ledger: {tool_calls} tool calls, {} -> {} bytes ({:.1}% saved), \
-                 ~{} -> ~{} tokens ({:.1}% saved)",
-                original_bytes,
-                delivered_bytes,
-                if original_bytes > 0 {
-                    original_bytes.saturating_sub(delivered_bytes) as f64 / original_bytes as f64
-                        * 100.0
-                } else {
-                    0.0
-                },
-                original_tokens,
-                delivered_tokens,
-                if original_tokens > 0 {
-                    original_tokens.saturating_sub(delivered_tokens) as f64 / original_tokens as f64
-                        * 100.0
-                } else {
-                    0.0
-                },
-            );
-        }
-        run_span.end();
-
-        answer
     }
 }
 
@@ -1148,10 +694,13 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use async_trait::async_trait;
-    use baiji_agent::ToolRegistry;
-    use baiji_ai::{ChatRequest, ChatResponse, Protocol, Provider, StreamChunk, TokenUsage};
+    use baiji_agent::{AgentEvent, SteeringQueue, ToolRegistry};
+    use baiji_ai::{
+        ChatRequest, ChatResponse, Message, Protocol, Provider, StreamChunk, TokenUsage,
+    };
     use futures::StreamExt as _;
     use futures::stream::BoxStream;
+    use tokio_util::sync::CancellationToken;
 
     /// 固定回答的 Mock Provider
     struct EchoProvider;
@@ -1250,6 +799,72 @@ mod tests {
         fn provider_name(&self) -> &str {
             "mock"
         }
+    }
+
+    #[test]
+    fn test_context_budget_passthrough() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut harness = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+        assert_eq!(harness.context_budget(), 0, "未设置窗口前 0 = 未知");
+        harness.set_context_window(100_000);
+        // in-run 预算 = 85% 窗口 − max_tokens 预留，下限 16k（与 set_context_window 同式）
+        let expected = (((100_000.0 * 0.85) as u64)
+            .saturating_sub(harness.runtime.max_tokens() as u64))
+        .max(16_000) as usize;
+        assert_eq!(harness.context_budget(), expected);
+    }
+
+    #[tokio::test]
+    async fn independent_harnesses_must_resume_after_a_concurrent_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut first = AgentHarness::new(runtime.clone(), dir.path()).unwrap();
+        let id = first.session().meta.id.clone();
+        let mut second = AgentHarness::load(runtime, dir.path(), &id).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let steering = SteeringQueue::new();
+        first.run("first", &tx, &cancel, &steering).await.unwrap();
+        let error = second
+            .run("stale", &tx, &cancel, &steering)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert!(second.session().messages.is_empty());
+        second.switch_session(&id).unwrap();
+        second.run("second", &tx, &cancel, &steering).await.unwrap();
+        let loaded = JsonlStore::new(dir.path()).load(&id).unwrap();
+        let content: Vec<_> = loaded.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(content, ["first", "收到：", "second", "收到："]);
+    }
+
+    #[tokio::test]
+    async fn independent_writers_reject_a_live_run_and_release_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut first = AgentHarness::new(runtime.clone(), dir.path()).unwrap();
+        let id = first.session().meta.id.clone();
+        let mut second = AgentHarness::load(runtime.clone(), dir.path(), &id).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (other, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let steering = SteeringQueue::new();
+        {
+            let run = first.run("first", &tx, &cancel, &steering);
+            tokio::pin!(run);
+            tokio::select! {
+                _ = &mut run => panic!("expected blocked output"),
+                event = rx.recv() => assert!(matches!(event, Some(AgentEvent::TurnStarted { .. }))),
+            }
+            let error = second
+                .run("conflict", &other, &cancel, &steering)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("busy"), "{error}");
+            assert!(AgentHarness::load(runtime.clone(), dir.path(), &id).is_err());
+        }
+        assert!(AgentHarness::load(runtime, dir.path(), &id).is_ok());
     }
 
     #[tokio::test]
@@ -1612,6 +1227,28 @@ mod tests {
         assert!(!harness.session().messages.is_empty());
     }
 
+    #[test]
+    fn cross_project_resume_preserves_active_workspace_and_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut h =
+            AgentHarness::new_with_project(runtime.clone(), &sessions, Some("workspace_a".into()))
+                .unwrap();
+        let other =
+            AgentHarness::new_with_project(runtime.clone(), &sessions, Some("workspace_b".into()))
+                .unwrap();
+        let original = h.session.meta.id.clone();
+        h.goal_set("keep me");
+        assert!(h.switch_session(&other.session.meta.id).is_err());
+        assert_eq!(h.session.meta.id, original);
+        assert_eq!(h.goal_objective(), Some("keep me"));
+        let legacy = AgentHarness::new(runtime, &sessions).unwrap();
+        h.switch_session(&legacy.session.meta.id).unwrap();
+        h.start_new_session().unwrap();
+        assert_eq!(h.current_project().as_deref(), Some("workspace_a"));
+    }
+
     #[tokio::test]
     async fn test_list_and_switch_sessions() {
         let dir = tempfile::tempdir().unwrap();
@@ -1665,6 +1302,65 @@ mod tests {
 
         // 切换到不存在的会话报错
         assert!(harness_b.switch_session("sess_nope").is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_summarizing_keeps_the_question_and_releases_the_writer() {
+        struct WaitForSummary;
+        #[async_trait]
+        impl Provider for WaitForSummary {
+            async fn chat(&self, _: ChatRequest) -> Result<ChatResponse> {
+                std::future::pending().await
+            }
+            async fn chat_stream(
+                &self,
+                _: ChatRequest,
+            ) -> Result<BoxStream<'static, Result<StreamChunk>>> {
+                panic!("a cancelled summary must not start the main run");
+            }
+            fn protocol(&self) -> Protocol {
+                Protocol::OpenAIChat
+            }
+            fn model(&self) -> &str {
+                "mock"
+            }
+            fn provider_name(&self) -> &str {
+                "mock"
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut h = AgentHarness::new(runtime.clone(), dir.path()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let steering = SteeringQueue::new();
+        let cancel = CancellationToken::new();
+        h.run("previous", &tx, &cancel, &steering).await.unwrap();
+        while rx.try_recv().is_ok() {}
+        h.swap_provider(Arc::new(WaitForSummary));
+        h.set_llm_compaction(true);
+        h.set_compaction_policy(CompactionPolicy {
+            max_estimated_tokens: 1,
+            keep_recent_turns: 1,
+        });
+        {
+            let run = h.run("current", &tx, &cancel, &steering);
+            tokio::pin!(run);
+            assert!(futures::poll!(&mut run).is_pending());
+            cancel.cancel();
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(2), run)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(answer.is_empty());
+        }
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Interrupted)));
+        assert!(rx.try_recv().is_err());
+        let resumed = AgentHarness::load(runtime, dir.path(), &h.session().meta.id).unwrap();
+        assert_eq!(
+            resumed.session().messages.last().unwrap().content,
+            "current"
+        );
     }
 
     #[tokio::test]
@@ -1926,6 +1622,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lifecycle_session_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(UsageProvider {
+            input_tokens: 321,
+        })));
+        let mut h = AgentHarness::new(runtime, dir.path()).unwrap();
+        let todos = Arc::new(TodoStore::new());
+        h.set_todos(todos.clone());
+        let first = h.session.meta.id.clone();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        h.set_spec_dir(dir.path().join("specs"));
+        for switch in [false, true] {
+            h.spec_start("private", "session-only spec").unwrap();
+            h.goal_set("private to session");
+            h.experts_set(true);
+            h.run("hi", &tx, &CancellationToken::new(), &SteeringQueue::new())
+                .await
+                .unwrap();
+            assert_eq!(h.last_context_tokens, Some(331));
+            if switch {
+                h.switch_session(&first).unwrap();
+            } else {
+                h.start_new_session().unwrap();
+            }
+            assert!(!h.goal_active() && !h.experts_active());
+            assert!(h.spec_active().is_none());
+            assert!(h.last_context_tokens.is_none());
+            assert!(h.valid_usage_anchor().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_branch_replays_live_todos() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut h = AgentHarness::new(runtime, dir.path()).unwrap();
+        let todos = Arc::new(TodoStore::new());
+        h.set_todos(todos.clone());
+        todos.add("follow-up".into());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        h.run("hi", &tx, &CancellationToken::new(), &SteeringQueue::new())
+            .await
+            .unwrap();
+        let parent = h.session.meta.id.clone();
+        h.branch().unwrap();
+        let child = h.session.meta.id.clone();
+        h.switch_session(&parent).unwrap();
+        h.switch_session(&child).unwrap();
+        assert_eq!(todos.items().len(), 1);
+        assert_eq!(todos.items()[0].content, "follow-up");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_late_failure_replaces_runtime_success() {
+        struct BlockFinalWrite(PathBuf);
+        #[async_trait]
+        impl baiji_agent::Hook for BlockFinalWrite {
+            fn name(&self) -> &str {
+                "block-final-write"
+            }
+            async fn on_run_end(&self, _: &str) -> Result<()> {
+                std::fs::rename(&self.0, self.0.with_extension("saved"))?;
+                std::fs::write(&self.0, b"blocked")?;
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("sessions");
+        let mut hooks = baiji_agent::HookRegistry::new();
+        hooks.register(Arc::new(BlockFinalWrite(store_dir.clone())));
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)).with_hooks(hooks));
+        let mut h = AgentHarness::new(runtime, &store_dir).unwrap();
+        let todos = Arc::new(TodoStore::new());
+        h.set_todos(todos.clone());
+        todos.add("persist after answer".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = h
+            .run("hi", &tx, &CancellationToken::new(), &SteeringQueue::new())
+            .await;
+        assert!(result.is_err());
+        drop(tx);
+        let mut events = vec![];
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::TextDelta { .. }))
+        );
+        assert!(matches!(events.last(), Some(AgentEvent::RunFailed { .. })));
+        assert_eq!(events.iter().filter(|e| e.is_terminal()).count(), 1);
+        assert!(todos.take_dirty());
+
+        // 回答已提交，收尾时的待办未落盘。磁盘恢复可用后仍不能直接从内存分支。
+        std::fs::rename(&store_dir, dir.path().join("blocked")).unwrap();
+        std::fs::rename(store_dir.with_extension("saved"), &store_dir).unwrap();
+        let id = h.session.meta.id.clone();
+        assert!(h.branch().unwrap_err().to_string().contains("resume"));
+        h.switch_session(&id).unwrap();
+        assert_eq!(h.session.messages.len(), 2);
+        assert_eq!(h.session.messages[1].content, "收到：");
+        assert!(h.todos_snapshot().is_empty());
+        h.branch().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_write_failure_ends_run_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut h = AgentHarness::new(runtime, dir.path()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // A directory where the session file would go. No user input can be committed.
+        let id = "unwritable";
+        std::fs::create_dir(dir.path().join(format!("{id}.jsonl"))).unwrap();
+        h.session.meta.id = id.into();
+        assert!(
+            h.run("hi", &tx, &CancellationToken::new(), &SteeringQueue::new())
+                .await
+                .is_err()
+        );
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::RunFailed { .. })));
+        assert!(rx.try_recv().is_err());
+        assert!(h.session.messages.is_empty());
+    }
+
+    #[test]
+    fn model_swap_preserves_configured_limits_and_refreshes_automatic_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)).with_max_tokens(7000));
+        let mut h = AgentHarness::new(runtime.clone(), dir.path()).unwrap();
+        let config = baiji_ai::ProviderConfig::new(
+            Protocol::OpenAIChat,
+            "https://example.test",
+            "test",
+            "mock",
+        );
+        let mut limits = baiji_ai::model_limits("mock", None);
+        limits.context_length = 100_000;
+        limits.max_output_tokens = Some(3000);
+        h.last_context_tokens = Some(77_000);
+        h.apply_model(Arc::new(EchoProvider), config.clone(), limits);
+        assert!(h.last_context_tokens.is_none());
+        assert_eq!(runtime.max_tokens(), 3000);
+        assert_eq!(h.compaction.max_estimated_tokens, 67_000);
+        assert_eq!(h.context_budget(), 82_000);
+        limits.max_output_tokens = None;
+        h.apply_model(Arc::new(EchoProvider), config.clone(), limits);
+        assert_eq!(runtime.max_tokens(), 7000);
+        assert_eq!(h.compaction.max_estimated_tokens, 63_000);
+        for budget in [42_000, usize::MAX] {
+            h.set_compaction_policy(CompactionPolicy {
+                max_estimated_tokens: budget,
+                keep_recent_turns: 2,
+            });
+            limits.context_length += 2000;
+            h.apply_model(Arc::new(EchoProvider), config.clone(), limits);
+            assert_eq!(h.compaction.max_estimated_tokens, budget);
+            assert_eq!(h.compaction.keep_recent_turns, 2);
+        }
+    }
+
+    #[tokio::test]
     async fn test_todo_mutations_persisted_and_restored() {
         let dir = tempfile::tempdir().unwrap();
         let store_dir = dir.path().join("sessions");
@@ -2041,12 +1900,13 @@ mod tests {
         }
         async fn chat_stream(
             &self,
-            _: ChatRequest,
+            request: ChatRequest,
         ) -> Result<BoxStream<'static, Result<StreamChunk>>> {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static CALLS: AtomicU32 = AtomicU32::new(0);
-            let n = CALLS.fetch_add(1, Ordering::SeqCst);
-            let chunks: Vec<Result<StreamChunk>> = if n == 0 {
+            let chunks: Vec<Result<StreamChunk>> = if !request
+                .messages
+                .iter()
+                .any(|m| m.role == baiji_ai::Role::Tool)
+            {
                 vec![
                     Ok(StreamChunk::ToolCallStart {
                         id: "t1".into(),
@@ -2056,6 +1916,7 @@ mod tests {
                         id: "t1".into(),
                         arguments: "{}".into(),
                     }),
+                    Ok(StreamChunk::Usage(TokenUsage::from_openai(1200, 30, 0))),
                     Ok(StreamChunk::Done),
                 ]
             } else {
@@ -2096,6 +1957,118 @@ mod tests {
                 .with_original_bytes(10_000)
                 .with_original_tokens(2_600))
         }
+    }
+
+    #[tokio::test]
+    async fn usage_from_tool_turn_excludes_later_results_and_unmetered_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(BigOutputTool));
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(ToolCallProvider)).with_tools(tools));
+        let mut h = AgentHarness::new(runtime, dir.path()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        h.run(
+            "test",
+            &tx,
+            &CancellationToken::new(),
+            &SteeringQueue::new(),
+        )
+        .await
+        .unwrap();
+        let anchor = h.valid_usage_anchor().unwrap();
+        assert_eq!(h.session.messages.len(), 4);
+        assert_eq!(anchor.tokens, 1230);
+        assert_eq!(anchor.message_count, 2);
+        assert_eq!(anchor.estimated, estimate_tokens(&h.session.messages[..2]));
+        let (total, _) = baiji_context::anchored_estimate(
+            &h.session.messages,
+            anchor.tokens,
+            anchor.message_count,
+        )
+        .unwrap();
+        assert_eq!(total, 1230 + estimate_tokens(&h.session.messages[2..]));
+    }
+
+    #[tokio::test]
+    async fn second_manual_compaction_leaves_the_log_unchanged_and_replayable() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut h = AgentHarness::new(runtime.clone(), dir.path()).unwrap();
+        h.compaction.keep_recent_turns = 1;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        for input in ["goal", "recent"] {
+            h.run(input, &tx, &CancellationToken::new(), &SteeringQueue::new())
+                .await
+                .unwrap();
+        }
+        let id = h.session.meta.id.clone();
+        assert!(h.try_compact_now().await.unwrap().1.is_some());
+        let revision = h.store.revision(&id).unwrap();
+        assert_eq!(h.try_compact_now().await.unwrap(), (0, None));
+        assert_eq!(h.store.revision(&id).unwrap(), revision);
+        let loaded = AgentHarness::load(runtime, dir.path(), &id).unwrap();
+        assert_eq!(loaded.session.messages.len(), h.session.messages.len());
+        assert!(loaded.session.messages[0].content.contains("goal"));
+        assert_eq!(loaded.session.messages[1].content, "recent");
+    }
+
+    #[tokio::test]
+    async fn file_telemetry_links_runs_turns_requests_and_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, path) = baiji_telemetry::JsonlTelemetry::create_in(dir.path()).unwrap();
+        let tel = Arc::new(backend);
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(BigOutputTool));
+        let runtime = Arc::new(
+            AgentRuntime::new(Arc::new(ToolCallProvider))
+                .with_tools(tools)
+                .with_telemetry(tel.clone()),
+        );
+        let mut harness = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+        harness.set_telemetry(tel.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..2 {
+            harness
+                .run(
+                    "hidden question",
+                    &tx,
+                    &CancellationToken::new(),
+                    &SteeringQueue::new(),
+                )
+                .await
+                .unwrap();
+        }
+        tel.try_flush().unwrap();
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(!contents.contains("hidden question") && !contents.contains(&"x".repeat(100)));
+        let rows: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let starts: Vec<_> = rows.iter().filter(|r| r["kind"] == "span_start").collect();
+        let roots: Vec<_> = starts
+            .iter()
+            .filter(|r| r["name"] == "harness.run")
+            .collect();
+        assert_eq!(roots.len(), 2);
+        assert_ne!(roots[0]["trace_id"], roots[1]["trace_id"]);
+        assert!(starts.iter().any(|r| r["name"] == "agent.tool"));
+        for row in starts.iter() {
+            let parent = match row["name"].as_str().unwrap() {
+                "agent.run" => "harness.run",
+                "agent.turn" => "agent.run",
+                "model.request" | "agent.tool" => "agent.turn",
+                "harness.run" => continue,
+                other => panic!("unexpected span: {other}"),
+            };
+            assert!(starts.iter().any(|p| p["name"] == parent
+                && p["span_id"] == row["parent_span_id"]
+                && p["trace_id"] == row["trace_id"]));
+        }
+        assert!(
+            rows.iter()
+                .any(|r| r["name"] == "model.request" && r["attrs"]["input_tokens"] == 1200)
+        );
     }
 
     #[tokio::test]
@@ -2158,6 +2131,25 @@ mod tests {
             .map(|m| m.content.as_str())
             .collect();
         assert!(!roles.iter().any(|c| c.contains("ledger")));
+    }
+
+    #[tokio::test]
+    async fn failed_summary_write_preserves_the_uncompacted_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut h = AgentHarness::new(runtime, dir.path()).unwrap();
+        h.compaction.keep_recent_turns = 1;
+        h.session.messages = vec![
+            Message::user("old"),
+            Message::assistant("answer"),
+            Message::user("new"),
+        ];
+        // 模拟拿到写锁后会话目录突然不可写。
+        h.store = JsonlStore::new(dir.path().join("another"));
+        assert!(h.compact_older_turns().await.is_err());
+        assert_eq!(h.session.messages.len(), 3);
+        assert_eq!(h.session.messages[0].content, "old");
+        assert_eq!(h.session.messages[2].content, "new");
     }
 
     #[tokio::test]
@@ -2234,6 +2226,43 @@ mod tests {
     }
 
     #[test]
+    fn repeated_spec_approval_cannot_reset_progress_or_append_another_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut harness = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+        harness.set_spec_dir(dir.path().join("specs"));
+        let todos = Arc::new(TodoStore::new());
+        harness.set_todos(todos.clone());
+        let path = harness.spec_start("steps", "do steps").unwrap();
+        std::fs::write(&path, "- [ ] one\n- [ ] two\n").unwrap();
+        assert!(harness.spec_approve().unwrap());
+        todos.update(1, Some(TodoStatus::Done), None, None).unwrap();
+        let before = harness.store.revision(&harness.session.meta.id).unwrap();
+        assert!(!harness.spec_approve().unwrap());
+        assert_eq!(todos.items()[0].status, TodoStatus::Done);
+        assert_eq!(
+            before,
+            harness.store.revision(&harness.session.meta.id).unwrap()
+        );
+    }
+
+    #[test]
+    fn spec_start_rejects_invalid_names_without_changing_the_active_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = AgentHarness::new(
+            Arc::new(AgentRuntime::new(Arc::new(EchoProvider))),
+            dir.path(),
+        )
+        .unwrap();
+        h.set_spec_dir(dir.path().join("specs"));
+        h.spec_start("original", "initial").unwrap();
+        for invalid in ["", "  ", "..", "../outside", "/root", "a/b"] {
+            assert!(h.spec_start(invalid, "replacement").is_err());
+        }
+        assert_eq!(h.spec_active().unwrap().slug, "original");
+    }
+
+    #[test]
     fn test_workflow_spec_goal_experts_sections() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
@@ -2263,6 +2292,12 @@ mod tests {
         assert!(harness.spec_approve().unwrap());
         let items = todos.items();
         assert_eq!(items.len(), 2, "tasks seeded from the spec");
+        let replayed = harness.store.load(&harness.session.meta.id).unwrap();
+        assert_eq!(
+            replayed.todos.len(),
+            2,
+            "spec approval persists before the next run"
+        );
         assert_eq!(items[0].content, "add provider config");
         let prompt = harness.system_prompt();
         assert!(prompt.contains("## Active spec: login-oauth"), "{prompt}");

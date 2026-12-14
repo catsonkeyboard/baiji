@@ -7,199 +7,216 @@
 
 use baiji_ai::{ChatRequest, Message, Role};
 
-/// 压缩策略
-#[derive(Debug, Clone)]
-pub struct CompactionPolicy {
-    /// 估算 token 上限（超出触发压缩）
-    pub max_estimated_tokens: usize,
-    /// 保留的最近完整轮次数
-    pub keep_recent_turns: usize,
+pub use baiji_context::{CompactionPolicy, anchored_estimate, estimate_tokens};
+use baiji_context::{old_region_cutoff, same_turn};
+
+/// 自动、手动和独立压缩共用切分与预算。保留区不会为了给摘要腾空间而缩短。
+struct SummaryPlan {
+    cutoff: usize,
+    output: usize,
+    transcript: usize,
 }
 
-impl Default for CompactionPolicy {
-    fn default() -> Self {
-        Self {
-            max_estimated_tokens: 48_000,
-            keep_recent_turns: 6,
+impl SummaryPlan {
+    fn new(messages: &[Message], policy: &CompactionPolicy) -> Option<Self> {
+        let cutoff = old_region_cutoff(messages, policy.keep_recent_turns)?;
+        if messages[..cutoff]
+            .iter()
+            .all(|m| previous_summary(m).is_some())
+        {
+            return None;
         }
-    }
-}
-
-impl CompactionPolicy {
-    /// 按模型上下文窗口推导压缩阈值：窗口的 70%（token 估算本身有误差，且系统提示与
-    /// 工具定义不在估算内）再扣除为输出预留的 `max_output` token。下限 16k。
-    pub fn for_context(context_length: u64, max_output: u32) -> Self {
-        let budget = (context_length as f64 * 0.7) as u64;
-        let budget = budget.saturating_sub(max_output as u64).max(16_000);
-        Self {
-            max_estimated_tokens: budget as usize,
-            ..Self::default()
-        }
-    }
-}
-
-/// 估算消息列表的 token 数
-pub fn estimate_tokens(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .map(|m| {
-            let content = estimate_string_tokens(&m.content);
-            let tools = m
-                .tool_calls
-                .as_ref()
-                .map(|calls| {
-                    calls
-                        .iter()
-                        .map(|c| {
-                            estimate_string_tokens(&c.name)
-                                + estimate_string_tokens(&c.arguments.to_string())
-                        })
-                        .sum::<usize>()
-                })
-                .unwrap_or(0);
-            let results = m
-                .tool_results
-                .as_ref()
-                .map(|rs| {
-                    rs.iter()
-                        .map(|r| estimate_string_tokens(&r.content))
-                        .sum::<usize>()
-                })
-                .unwrap_or(0);
-            content + tools + results + 4
+        let budget = policy.max_estimated_tokens;
+        let available = budget
+            .saturating_sub(estimate_tokens(&messages[cutoff..]))
+            .saturating_sub(baiji_context::estimate_text_tokens(SUMMARY_PREFIX) + 5);
+        // 极小预算也要留下可读的目标和文件清单。预算是压缩触发线，保留轮次优先。
+        let output = (budget / 4).min(available).clamp(256, 4096);
+        let transcript = budget.saturating_sub(1536).clamp(1024, 8192);
+        Some(Self {
+            cutoff,
+            output,
+            transcript,
         })
-        .sum()
-}
-
-/// usage 锚定估算（参考 pi 的 estimateContextTokens）：锚点前的历史以厂商
-/// 上报的真实占用为准，其后新增消息用字符估算补足——系统提示、工具定义、
-/// tokenizer 差异全部体现在真实值里。返回 `(总量, 偏移)`；偏移 =
-/// usage − 锚点前字符估算，可把各决策函数的预算收紧为
-/// `预算 − 偏移`（估算+偏移 ≤ 预算 ⇔ 真实+尾部估算 ≤ 预算）。
-/// 锚点越过消息尾部（历史被压缩缩短）返回 None = 陈旧，须回退全量估算。
-pub fn anchored_estimate(
-    messages: &[Message],
-    usage_tokens: usize,
-    anchor_len: usize,
-) -> Option<(usize, usize)> {
-    if anchor_len > messages.len() {
-        return None;
     }
-    let offset = usage_tokens.saturating_sub(estimate_tokens(&messages[..anchor_len]));
-    Some((estimate_tokens(messages) + offset, offset))
+
+    fn over_budget(messages: &[Message], policy: &CompactionPolicy) -> Option<Self> {
+        if estimate_tokens(messages) <= policy.max_estimated_tokens {
+            return None;
+        }
+        Self::new(messages, policy)
+    }
+
+    async fn summarize(
+        &self,
+        messages: &[Message],
+        provider: Option<&dyn baiji_ai::Provider>,
+    ) -> String {
+        let older = &messages[..self.cutoff];
+        let generated = match provider {
+            Some(provider) => {
+                let request = ChatRequest::new(vec![
+                    Message::system(SUMMARIZE_PROMPT),
+                    Message::user(transcript(older, self.transcript)),
+                ])
+                .with_max_tokens(self.output.min(1024) as u32);
+                match provider.chat(request).await {
+                    Ok(response) if !response.content.trim().is_empty() => Some(response.content),
+                    Ok(_) => {
+                        tracing::warn!("LLM compaction returned empty summary, falling back");
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "LLM compaction failed ({e}), falling back to deterministic summary"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        summarize_turns(older.chunk_by(same_turn), self.output, generated.as_deref())
+    }
 }
 
-/// 压缩消息列表。超限时把旧轮次折叠为摘要并替换原列表，
-/// 返回 Some(摘要文本)；未触发返回 None。
 pub fn compact(messages: &mut Vec<Message>, policy: &CompactionPolicy) -> Option<String> {
-    let old_turns = split_for_compaction(messages, policy)?;
-    let summary = summarize_turns(&old_turns);
-    rebuild(messages, old_turns, summary)
+    let plan = SummaryPlan::over_budget(messages, policy)?;
+    let summary = summarize_turns(
+        messages[..plan.cutoff].chunk_by(same_turn),
+        plan.output,
+        None,
+    );
+    Some(rebuild(messages, plan.cutoff, summary))
 }
 
-/// LLM 压缩变体：用 provider 对旧轮次生成摘要，失败时回退确定性摘要。
 pub async fn compact_with_llm(
     provider: &dyn baiji_ai::Provider,
     messages: &mut Vec<Message>,
     policy: &CompactionPolicy,
 ) -> Option<String> {
-    let old_turns = split_for_compaction(messages, policy)?;
+    let plan = SummaryPlan::over_budget(messages, policy)?;
+    let summary = plan.summarize(messages, Some(provider)).await;
+    Some(rebuild(messages, plan.cutoff, summary))
+}
 
-    // 旧轮次转录为纯 user/assistant 对话（截断防超长）
-    let transcript = old_turns
-        .iter()
-        .flat_map(|turn| turn.iter())
-        .filter_map(|m| match m.role {
-            Role::User => Some(format!("User: {}", truncate_chars(&m.content, 400))),
-            Role::Assistant => Some(format!("Assistant: {}", truncate_chars(&m.content, 400))),
-            // 上一次压缩的摘要必须带入，否则更早的历史会被彻底遗忘
-            Role::System => previous_summary(m)
-                .map(|prev| format!("Summary of even earlier conversation:\n{prev}")),
-            Role::Tool => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let request = ChatRequest::new(vec![
-        Message::system(SUMMARIZE_PROMPT),
-        Message::user(transcript),
-    ])
-    .with_max_tokens(1024);
-
-    let summary = match provider.chat(request).await {
-        Ok(response) if !response.content.trim().is_empty() => response.content,
-        Ok(_) => {
-            tracing::warn!("LLM compaction returned empty summary, falling back");
-            summarize_turns(&old_turns)
-        }
-        Err(e) => {
-            tracing::warn!("LLM compaction failed ({e}), falling back to deterministic summary");
-            summarize_turns(&old_turns)
-        }
-    };
-
-    rebuild(messages, old_turns, summary)
+impl crate::AgentHarness {
+    /// 先持久化摘要，再缩短内存历史，防止写失败后丢掉原文。
+    pub(super) async fn compact_older_turns(&mut self) -> anyhow::Result<Option<String>> {
+        let messages = &self.session.messages;
+        let Some(plan) = SummaryPlan::new(messages, &self.compaction) else {
+            return Ok(None);
+        };
+        let provider = self.llm_compaction.then(|| self.runtime.provider());
+        let content = plan.summarize(messages, provider.as_deref()).await;
+        let record = crate::Record::Summary {
+            content: content.clone(),
+            kept_messages: Some(messages.len() - plan.cutoff),
+        };
+        self.store.append_locked(&self.session.meta.id, &record)?;
+        self.last_context_tokens = None;
+        self.invalidate_usage_anchor();
+        Ok(Some(rebuild(
+            &mut self.session.messages,
+            plan.cutoff,
+            content,
+        )))
+    }
 }
 
 const SUMMARIZE_PROMPT: &str = "\
 Summarize the following conversation turns for an AI coding agent's memory. \
-Preserve: user goals, decisions made, files/paths touched, tool actions taken, and unresolved questions. \
-Carry over the 'Files read:' / 'Files modified:' lines from the earlier summary, extended with this round's files. Be concise (under 300 words), use bullet points, write in the conversation's language.";
+Preserve user goals, decisions, actions taken and unresolved questions. \
+The application appends the file lists. Be concise (under 300 words), use bullet points, \
+and write in the conversation's language.";
 
-/// 触发判定 + 切分：返回需要压缩的旧轮次（None = 不触发）
-fn split_for_compaction(
-    messages: &[Message],
-    policy: &CompactionPolicy,
-) -> Option<Vec<Vec<Message>>> {
-    if estimate_tokens(messages) <= policy.max_estimated_tokens {
-        return None;
+const OMISSION: &str = "\n[… details omitted, use recall for earlier messages …]\n";
+
+/// 与共享估算器一致，以 1/4 token 为单位。在字符边界截断，优先保留最初目标和最近进展。
+fn bounded(text: String, budget: usize) -> String {
+    if baiji_context::estimate_text_tokens(&text) <= budget {
+        return text;
     }
-    let turns = group_into_turns(messages);
-    if turns.len() <= policy.keep_recent_turns {
-        return None;
-    }
-    let split = turns.len() - policy.keep_recent_turns;
-    Some(turns[..split].to_vec())
-}
-
-/// 用 [摘要 System 消息 + 保留轮次] 替换原列表，返回摘要
-fn rebuild(
-    messages: &mut Vec<Message>,
-    old_turns: Vec<Vec<Message>>,
-    summary: String,
-) -> Option<String> {
-    let keep = old_turns.len();
-    let all_turns = group_into_turns(messages);
-    let mut rebuilt = vec![Message {
-        role: Role::System,
-        content: format!("{SUMMARY_PREFIX}{summary}"),
-        tool_calls: None,
-        tool_results: None,
-        reasoning: None,
-        images: Vec::new(),
-    }];
-    for turn in all_turns.iter().skip(keep) {
-        rebuilt.extend(turn.iter().cloned());
-    }
-    *messages = rebuilt;
-    Some(summary)
-}
-
-/// 按对话轮次分组：一条 User 消息开启新轮次
-pub fn group_into_turns(messages: &[Message]) -> Vec<Vec<Message>> {
-    let mut turns: Vec<Vec<Message>> = Vec::new();
-    let mut current: Vec<Message> = Vec::new();
-
-    for msg in messages {
-        if msg.role == Role::User && !current.is_empty() {
-            turns.push(std::mem::take(&mut current));
+    let units = budget.saturating_sub(baiji_context::estimate_text_tokens(OMISSION) + 1) * 4;
+    fn bytes_that_fit(chars: impl Iterator<Item = char>, mut units: usize) -> usize {
+        let mut bytes = 0;
+        for ch in chars {
+            let cost = if ch.is_ascii() { 1 } else { 2 };
+            if cost > units {
+                break;
+            }
+            bytes += ch.len_utf8();
+            units -= cost;
         }
-        current.push(msg.clone());
+        bytes
     }
-    if !current.is_empty() {
-        turns.push(current);
+    let head = bytes_that_fit(text.chars(), units / 3);
+    let tail = text.len() - bytes_that_fit(text.chars().rev(), units - units / 3);
+    format!("{}{}{}", &text[..head], OMISSION, &text[tail..])
+}
+
+/// 限制中间转录本大小，避免为整个长会话构造一份同样长的字符串。
+fn push_line(body: &mut String, line: &str, budget: usize) {
+    if !body.is_empty() {
+        body.push('\n');
     }
-    turns
+    body.push_str(line);
+    if body.len() > budget * 12 {
+        *body = bounded(std::mem::take(body), budget);
+    }
+}
+
+fn transcript(messages: &[Message], budget: usize) -> String {
+    let mut body = String::new();
+    for message in messages {
+        match message.role {
+            Role::System => {
+                if let Some(previous) = previous_summary(message) {
+                    push_line(&mut body, "Summary of even earlier conversation:", budget);
+                    push_line(&mut body, previous, budget);
+                }
+            }
+            Role::User | Role::Assistant => {
+                let role = if message.role == Role::User {
+                    "User"
+                } else {
+                    "Assistant"
+                };
+                push_line(
+                    &mut body,
+                    &format!("{role}: {}", truncate_chars(&message.content, 400)),
+                    budget,
+                );
+                for call in message.tool_calls.iter().flatten() {
+                    let path = call.arguments["path"].as_str().unwrap_or_default();
+                    push_line(
+                        &mut body,
+                        &format!(
+                            "Tool {} {}",
+                            truncate_chars(&call.name, 80),
+                            truncate_chars(path, 256)
+                        ),
+                        budget,
+                    );
+                }
+            }
+            Role::Tool => {}
+        }
+    }
+    bounded(body, budget)
+}
+
+fn rebuild(messages: &mut Vec<Message>, cutoff: usize, summary: String) -> String {
+    messages.splice(
+        ..cutoff,
+        [Message::system(format!("{SUMMARY_PREFIX}{summary}"))],
+    );
+    summary
+}
+
+/// 保留原有的拥有所有权的分组接口。压缩内部只借用切片。
+pub fn group_into_turns(messages: &[Message]) -> Vec<Vec<Message>> {
+    messages.chunk_by(same_turn).map(<[_]>::to_vec).collect()
 }
 
 const SUMMARY_PREFIX: &str = "[Conversation Summary]\n";
@@ -217,42 +234,55 @@ const FILES_MODIFIED_PREFIX: &str = "Files modified: ";
 /// 单类文件清单上限（超出折叠计数）
 const MAX_FILES_PER_KIND: usize = 30;
 
-/// 确定性摘要：每轮的 user 问题 + assistant 首句与工具概要 +
-/// 文件操作清单尾节（resume 后模型能立刻知道动过哪些文件）。
-/// 上一次压缩的摘要正文原样带入，其文件清单拆出与本次合并（否则二次压缩会丢掉更早的历史）。
-fn summarize_turns(turns: &[Vec<Message>]) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    let mut files_read: Vec<String> = Vec::new();
-    let mut files_modified: Vec<String> = Vec::new();
+/// 两种摘要都从原始工具调用合并文件清单，不依赖模型恰好返回某种格式。
+fn summarize_turns<'a>(
+    turns: impl Iterator<Item = &'a [Message]>,
+    budget: usize,
+    generated: Option<&str>,
+) -> String {
+    let generated = generated.filter(|text| {
+        text.lines().any(|line| {
+            !line.trim().is_empty()
+                && !line.starts_with(FILES_READ_PREFIX)
+                && !line.starts_with(FILES_MODIFIED_PREFIX)
+        })
+    });
+    let mut body = String::new();
+    let mut read = FileList::default();
+    let mut modified = FileList::default();
 
-    for (i, turn) in turns.iter().enumerate() {
-        if let Some(prev) = turn.first().and_then(previous_summary) {
-            let (body, prev_read, prev_modified) = split_file_tail(prev);
-            merge_unique(&mut files_read, prev_read);
-            merge_unique(&mut files_modified, prev_modified);
-            lines.push(body);
-            continue;
-        }
-        // 收集本轮工具调用涉及的文件（bash 不解析：路径噪声大）
+    for (i, turn) in turns.enumerate() {
         for message in turn {
+            if let Some(prev) = previous_summary(message) {
+                for line in prev.lines() {
+                    if let Some(paths) = line.strip_prefix(FILES_READ_PREFIX) {
+                        read.inherit(paths);
+                    } else if let Some(paths) = line.strip_prefix(FILES_MODIFIED_PREFIX) {
+                        modified.inherit(paths);
+                    } else if generated.is_none() {
+                        push_line(&mut body, line, budget);
+                    }
+                }
+            }
             for call in message.tool_calls.iter().flatten() {
                 let Some(path) = call.arguments["path"].as_str() else {
                     continue;
                 };
-                let bucket = match call.name.as_str() {
-                    "write" | "edit" => &mut files_modified,
-                    "read" | "grep" | "find" | "ls" | "search" | "imports" => &mut files_read,
-                    _ => continue,
-                };
-                merge_unique(bucket, [path.to_string()]);
+                match call.name.as_str() {
+                    "write" | "edit" => modified.add(path),
+                    "read" | "grep" | "find" | "ls" | "search" | "imports" => read.add(path),
+                    _ => {}
+                }
             }
+        }
+        if generated.is_some() || turn.first().and_then(previous_summary).is_some() {
+            continue;
         }
         let user = turn
             .iter()
             .find(|m| m.role == Role::User)
             .map(|m| truncate_chars(&m.content, 80))
             .unwrap_or_default();
-
         let assistant = turn
             .iter()
             .find(|m| m.role == Role::Assistant)
@@ -260,95 +290,99 @@ fn summarize_turns(turns: &[Vec<Message>]) -> String {
                 let first_line = truncate_chars(m.content.lines().next().unwrap_or(""), 100);
                 match &m.tool_calls {
                     Some(calls) if !calls.is_empty() => {
-                        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+                        let names: Vec<_> = calls
+                            .iter()
+                            .take(12)
+                            .map(|c| truncate_chars(&c.name, 60))
+                            .collect();
                         format!("{first_line} [used tools: {}]", names.join(", "))
                     }
                     _ => first_line,
                 }
             })
             .unwrap_or_else(|| "(no response)".to_string());
-
-        lines.push(format!(
-            "Turn {}: user asked \"{user}\" -> {assistant}",
-            i + 1
-        ));
+        push_line(
+            &mut body,
+            &format!("Turn {}: user asked \"{user}\" -> {assistant}", i + 1),
+            budget,
+        );
     }
 
-    if !files_read.is_empty() {
-        lines.push(format!("{FILES_READ_PREFIX}{}", render_files(&files_read)));
+    if let Some(text) = generated {
+        for line in text.lines() {
+            if !line.starts_with(FILES_READ_PREFIX) && !line.starts_with(FILES_MODIFIED_PREFIX) {
+                push_line(&mut body, line, budget);
+            }
+        }
     }
-    if !files_modified.is_empty() {
-        lines.push(format!(
-            "{FILES_MODIFIED_PREFIX}{}",
-            render_files(&files_modified)
-        ));
-    }
-    lines.join("\n")
+    let files = format!(
+        "{}{}",
+        read.render(FILES_READ_PREFIX, budget / 4),
+        modified.render(FILES_MODIFIED_PREFIX, budget / 4)
+    );
+    let limit = budget.saturating_sub(baiji_context::estimate_text_tokens(&files) + 1);
+    bounded(body, limit) + &files
 }
 
-/// 把上一次摘要拆成（正文, 读文件清单, 改文件清单）。
-/// 清单行在任何位置都识别（我们的固定格式，幂等）。
-fn split_file_tail(summary: &str) -> (String, Vec<String>, Vec<String>) {
-    let mut read = Vec::new();
-    let mut modified = Vec::new();
-    let mut body: Vec<&str> = Vec::new();
-    for line in summary.lines() {
-        if let Some(rest) = line.strip_prefix(FILES_READ_PREFIX) {
-            read.extend(split_file_list(rest));
-        } else if let Some(rest) = line.strip_prefix(FILES_MODIFIED_PREFIX) {
-            modified.extend(split_file_list(rest));
+#[derive(Default)]
+struct FileList {
+    paths: Vec<String>,
+    omitted: usize,
+}
+
+impl FileList {
+    fn add(&mut self, path: &str) {
+        if path.is_empty() || self.paths.iter().any(|p| p == path) {
+            return;
+        }
+        if self.paths.len() == MAX_FILES_PER_KIND || path.len() > 4096 {
+            self.omitted = self.omitted.saturating_add(1);
         } else {
-            body.push(line);
+            self.paths.push(path.to_owned());
         }
     }
-    while body.last().is_some_and(|l| l.trim().is_empty()) {
-        body.pop();
-    }
-    (body.join("\n"), read, modified)
-}
 
-fn split_file_list(list: &str) -> Vec<String> {
-    list.split(", ")
-        .map(|f| f.trim().trim_start_matches("… +"))
-        .filter(|f| !f.is_empty() && !f.ends_with(" more"))
-        .map(str::to_string)
-        .collect()
-}
-
-fn merge_unique(dst: &mut Vec<String>, src: impl IntoIterator<Item = String>) {
-    for item in src {
-        if !dst.contains(&item) {
-            dst.push(item);
+    fn inherit(&mut self, list: &str) {
+        for path in list.split(", ").map(str::trim) {
+            if let Some(extra) = path
+                .strip_prefix("… +")
+                .and_then(|s| s.strip_suffix(" more"))
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                self.omitted = self.omitted.saturating_add(extra);
+            } else {
+                self.add(path);
+            }
         }
     }
-}
 
-fn render_files(files: &[String]) -> String {
-    if files.len() <= MAX_FILES_PER_KIND {
-        files.join(", ")
-    } else {
-        format!(
-            "{}, … +{} more",
-            files[..MAX_FILES_PER_KIND].join(", "),
-            files.len() - MAX_FILES_PER_KIND
-        )
+    fn render(mut self, prefix: &str, budget: usize) -> String {
+        if self.paths.is_empty() && self.omitted == 0 {
+            return String::new();
+        }
+        loop {
+            let mut line = format!("\n{prefix}{}", self.paths.join(", "));
+            if self.omitted > 0 {
+                if !self.paths.is_empty() {
+                    line.push_str(", ");
+                }
+                line.push_str(&format!("… +{} more", self.omitted));
+            }
+            if baiji_context::estimate_text_tokens(&line) <= budget || self.paths.is_empty() {
+                return line;
+            }
+            self.paths.pop();
+            self.omitted = self.omitted.saturating_add(1);
+        }
     }
 }
 
 /// 按字符数截断（避免 panic 于多字节边界）
 fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max).collect();
-        out.push('…');
-        out
+    match s.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_owned(),
     }
-}
-
-fn estimate_string_tokens(s: &str) -> usize {
-    // 与工具层台账共用同一估算器（baiji-agent 提供），保证口径一致
-    baiji_agent::estimate_text_tokens(s)
 }
 
 #[cfg(test)]
@@ -412,6 +446,23 @@ mod tests {
         let before = messages.len();
         assert!(compact(&mut messages, &policy).is_none());
         assert_eq!(messages.len(), before);
+    }
+
+    #[test]
+    fn compaction_retains_the_original_tail_allocations() {
+        let mut messages = vec![
+            Message::user("previous"),
+            Message::assistant("response"),
+            Message::user("current".repeat(10_000)),
+        ];
+        let before = messages[2].content.as_ptr();
+        let policy = CompactionPolicy {
+            max_estimated_tokens: 1,
+            keep_recent_turns: 1,
+        };
+        compact(&mut messages, &policy).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content.as_ptr(), before);
     }
 
     #[test]
@@ -612,7 +663,7 @@ mod tests {
         let turns: Vec<Vec<Message>> = (0..40)
             .map(|i| tool_turn("q", &[("read", &format!("src/file{i:02}.rs"))]))
             .collect();
-        let summary = summarize_turns(&turns);
+        let summary = summarize_turns(turns.iter().map(Vec::as_slice), 4096, None);
         assert!(summary.contains("… +10 more"), "{summary}");
         assert!(summary.contains("src/file00.rs"), "{summary}");
         assert!(summary.contains("src/file29.rs"), "{summary}");
@@ -621,12 +672,70 @@ mod tests {
 
     #[test]
     fn test_summary_without_files_has_no_file_lines() {
-        let summary = summarize_turns(&[make_one_turn_no_tools()]);
+        let summary = summarize_turns(
+            std::iter::once(make_one_turn_no_tools().as_slice()),
+            4096,
+            None,
+        );
         assert!(!summary.contains("Files read:"), "{summary}");
         // 占位实现：单轮无工具
         fn make_one_turn_no_tools() -> Vec<Message> {
             vec![Message::user("q"), Message::assistant("a")]
         }
+    }
+
+    #[test]
+    fn bounded_transcript_and_provider_summary_keep_actions_and_recent_progress() {
+        let mut messages = tool_turn("initial goal", &[("read", "lib.rs")]);
+        for _ in 0..400 {
+            messages.push(Message::user("中文中间内容".repeat(95)));
+            messages.push(Message::assistant("progress".repeat(80)));
+        }
+        messages.extend(tool_turn("last change", &[("edit", "main.rs")]));
+        let input = transcript(&messages, 1024);
+        assert!(baiji_context::estimate_text_tokens(&input) <= 1024);
+        assert!(
+            input.contains("initial goal")
+                && input.contains("last change")
+                && input.contains("main.rs")
+        );
+        let huge = format!("initial goal {} final progress", "中".repeat(60_000));
+        let summary = summarize_turns(messages.chunk_by(same_turn), 512, Some(&huge));
+        assert!(baiji_context::estimate_text_tokens(&summary) <= 512);
+        assert!(summary.contains("initial goal") && summary.contains("final progress"));
+        assert!(
+            summary.contains("Files read: lib.rs") && summary.contains("Files modified: main.rs")
+        );
+    }
+
+    #[test]
+    fn already_compacted_prefix_is_not_summarized_again() {
+        let policy = CompactionPolicy {
+            max_estimated_tokens: 1,
+            keep_recent_turns: 1,
+        };
+        let mut messages = make_messages(4);
+        assert!(compact(&mut messages, &policy).is_some());
+        let before = messages[0].content.clone();
+        assert!(compact(&mut messages, &policy).is_none());
+        assert_eq!(messages[0].content, before);
+    }
+
+    #[test]
+    fn repeated_compaction_keeps_both_ends_but_bounds_summary_growth() {
+        let policy = CompactionPolicy {
+            max_estimated_tokens: 6000,
+            keep_recent_turns: 1,
+        };
+        let mut messages = vec![Message::user("initial goal"), Message::assistant("alpha")];
+        for i in 0..600 {
+            messages.push(Message::user(format!("round-{i} {}", "中".repeat(80))));
+            messages.push(Message::assistant("a".repeat(100)));
+            compact(&mut messages, &policy);
+        }
+        assert!(messages[0].content.contains("initial goal"));
+        assert!(estimate_tokens(&messages) <= policy.max_estimated_tokens);
+        assert!(messages.iter().any(|m| m.content.contains("round-598")));
     }
 
     #[test]

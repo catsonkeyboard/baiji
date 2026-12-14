@@ -40,7 +40,11 @@ pub fn load_templates(dirs: &[PathBuf]) -> Vec<PromptTemplate> {
                 continue;
             };
             // 调用名要能在输入框里敲出来：`/name`
-            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            {
                 continue;
             }
             let Ok(content) = std::fs::read_to_string(&path) else {
@@ -49,7 +53,10 @@ pub fn load_templates(dirs: &[PathBuf]) -> Vec<PromptTemplate> {
             let (frontmatter, body) = crate::skills::split_frontmatter(&content);
             let description = frontmatter
                 .as_ref()
-                .and_then(|fm| fm.lines().find_map(|l| crate::skills::parse_kv(l, "description")))
+                .and_then(|fm| {
+                    fm.lines()
+                        .find_map(|l| crate::skills::parse_kv(l, "description"))
+                })
                 .unwrap_or_default();
             let template = PromptTemplate {
                 name: name.to_string(),
@@ -177,8 +184,7 @@ mod tests {
         std::fs::write(project.path().join("bad name.md"), "x").unwrap();
         std::fs::write(project.path().join("notes.txt"), "x").unwrap();
 
-        let templates =
-            load_templates(&[user.path().to_path_buf(), project.path().to_path_buf()]);
+        let templates = load_templates(&[user.path().to_path_buf(), project.path().to_path_buf()]);
         let names: Vec<&str> = templates.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["plain", "review"]);
         assert_eq!(templates[1].description, "Review a file"); // 项目级覆盖用户级
@@ -194,7 +200,10 @@ mod tests {
             expand_invocation("/plain focus on tests", &templates, &env).unwrap(),
             "Summarize the repo.\n\nfocus on tests"
         );
-        assert_eq!(expand_invocation("/plain", &templates, &env).unwrap(), "Summarize the repo.");
+        assert_eq!(
+            expand_invocation("/plain", &templates, &env).unwrap(),
+            "Summarize the repo."
+        );
         // 非模板 / 普通文本
         assert!(expand_invocation("/unknown x", &templates, &env).is_none());
         assert!(expand_invocation("just text /review", &templates, &env).is_none());

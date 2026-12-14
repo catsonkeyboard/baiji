@@ -89,15 +89,15 @@ fn load_skill_file(path: &Path) -> Option<Skill> {
 /// 分离 `---` 包裹的 frontmatter 与正文
 pub(crate) fn split_frontmatter(content: &str) -> (Option<String>, String) {
     let trimmed = content.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("---") {
-        if let Some(end) = rest.find("\n---") {
-            let frontmatter = rest[..end].trim().to_string();
-            let body = rest[end + 4..]
-                .trim_start_matches('-')
-                .trim_start()
-                .to_string();
-            return (Some(frontmatter), body);
-        }
+    if let Some(rest) = trimmed.strip_prefix("---")
+        && let Some(end) = rest.find("\n---")
+    {
+        let frontmatter = rest[..end].trim().to_string();
+        let body = rest[end + 4..]
+            .trim_start_matches('-')
+            .trim_start()
+            .to_string();
+        return (Some(frontmatter), body);
     }
     (None, content.to_string())
 }

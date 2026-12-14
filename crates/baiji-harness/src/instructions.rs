@@ -270,7 +270,11 @@ mod tests {
     #[test]
     fn test_oversized_instructions_are_truncated() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("AGENTS.md"), "规".repeat(MAX_INSTRUCTIONS_BYTES)).unwrap();
+        std::fs::write(
+            tmp.path().join("AGENTS.md"),
+            "规".repeat(MAX_INSTRUCTIONS_BYTES),
+        )
+        .unwrap();
         let section = load_project_instructions(tmp.path(), None).unwrap();
         assert!(section.contains("instructions truncated"));
         assert!(section.len() < MAX_INSTRUCTIONS_BYTES + 512);
