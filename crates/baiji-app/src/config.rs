@@ -484,7 +484,7 @@ impl AppConfig {
     fn load_or_create(path: &Path, project: &Path) -> Result<(Self, ModelRevision)> {
         if config_file::create_if_absent(path, Self::template)? {
             eprintln!(
-                "已生成默认配置 {}\n编辑该文件填写 api_key 后重新启动。\n支持厂商: {}",
+                "已生成默认配置 {}\n默认使用 GLM 和环境变量 ZHIPU_API_KEY。使用其他厂商时请修改 vendor 和 api_key。可运行 baiji --doctor 检查配置。\n支持厂商: {}",
                 path.display(),
                 baiji_ai::all_vendors()
                     .iter()

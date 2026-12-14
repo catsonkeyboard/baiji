@@ -172,6 +172,15 @@ impl Report {
                 "会话目录不可用，请检查目录类型和访问权限",
             ),
         }
+        let logs = home.join("logs");
+        if logs.exists() && !logs.is_dir() {
+            report.add(
+                "logs",
+                Level::Warn,
+                "logs_unavailable",
+                "日志目录位置已被文件占用，本次运行将跳过文件日志",
+            );
+        }
         let (level, code, message) = match std::env::var("BAIJI_TELEMETRY").as_deref() {
             Ok("file" | "jsonl")
                 if home.join("traces").exists() && !home.join("traces").is_dir() =>

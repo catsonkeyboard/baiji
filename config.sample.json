@@ -1,14 +1,73 @@
 {
-  "llm": {
-    "provider": "MODEL_PROVIDER",
-    "base_url": "BASE_URL",
-    "api_key": "YOUR_API_KEY",
-    "model": "MODEL_NAME",
-    "max_tokens": 4096,
-    "temperature": 0.7
+  "vendor": "glm",
+  "api_key": "$ZHIPU_API_KEY",
+  "model": null,
+  "vision_model": null,
+  "endpoint": null,
+  "protocol": null,
+  "base_url": null,
+  "max_tokens": 8192,
+  "thinking": null,
+  "llm_compaction": false,
+  "max_turns": 24,
+  "skills": {
+    "enabled": true,
+    "disabled": []
+  },
+  "hooks": {},
+  "compaction": {
+    "enabled": true,
+    "max_estimated_tokens": null,
+    "keep_recent_turns": 6
+  },
+  "retry": {
+    "max_retries": 2,
+    "base_delay_ms": 500,
+    "max_delay_ms": 30000
+  },
+  "external_agents": [
+    {
+      "name": "codex",
+      "command": "codex exec {prompt}",
+      "timeout_secs": 300
+    },
+    {
+      "name": "claude",
+      "command": "claude -p {prompt}",
+      "timeout_secs": 300
+    },
+    {
+      "name": "pi",
+      "command": "pi -p {prompt}",
+      "timeout_secs": 300
+    }
+  ],
+  "web": {
+    "enabled": true,
+    "search_engines": [
+      "duckduckgo",
+      "searxng"
+    ],
+    "searxng_url": null
+  },
+  "policy": {
+    "allowed_paths": [],
+    "require_confirmation_tools": [
+      "bash",
+      "write",
+      "edit"
+    ],
+    "max_tool_output_bytes": 32768,
+    "bash_timeout_secs": 30,
+    "compression_enabled": true,
+    "verbosity_steer": false,
+    "auto_continue": false,
+    "auto_continue_max_turns": 96,
+    "auto_approve_readonly": true,
+    "trusted_commands": []
   },
   "ui": {
     "theme": "dark",
-    "show_thoughts": false
+    "language": "en"
   }
 }

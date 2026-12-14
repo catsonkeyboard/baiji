@@ -47,13 +47,16 @@ async fn main() -> Result<ExitCode> {
         println!("已信任当前配置 {}", workdir.join("mcporter.json").display());
         return Ok(ExitCode::SUCCESS);
     }
-    // guard 持有到 main 返回，日志才会真正落盘
-    let _log_guards = init_logging(&baiji_dir);
-
     if options.list_sessions {
         headless::print_sessions(&AgentService::new(baiji_dir))?;
         return Ok(ExitCode::SUCCESS);
     }
+
+    // 只读命令无需初始化日志。日志路径不可用时保留配置诊断和 stdout 协议。
+    let _log_guards = init_logging(&baiji_dir).unwrap_or_else(|error| {
+        eprintln!("警告：无法初始化文件日志，本次运行将跳过文件日志。{error}");
+        Vec::new()
+    });
 
     // serve：常驻模式，配置每次运行时现读（不生成模板），标准输出只写协议消息
     if options.serve {
@@ -210,12 +213,20 @@ async fn main() -> Result<ExitCode> {
 /// 返回的 guard 必须存活到进程结束：non_blocking 的后台写线程随 guard 析构而停止，
 /// 提前丢弃会让之后的日志全部丢失。
 /// 不写到当前目录：那会在用户项目里留下 logs/，还会被 agent 自己的 grep/find 扫到。
-fn init_logging(baiji_dir: &std::path::Path) -> Vec<tracing_appender::non_blocking::WorkerGuard> {
+fn init_logging(
+    baiji_dir: &std::path::Path,
+) -> Result<Vec<tracing_appender::non_blocking::WorkerGuard>> {
+    use tracing_appender::rolling::{RollingFileAppender, Rotation};
     let log_dir = baiji_dir.join("logs");
-    std::fs::create_dir_all(&log_dir).ok();
-
-    let info_appender = tracing_appender::rolling::daily(&log_dir, "info.log");
-    let error_appender = tracing_appender::rolling::daily(&log_dir, "error.log");
+    let daily = |prefix: &str| {
+        RollingFileAppender::builder()
+            .rotation(Rotation::DAILY)
+            .filename_prefix(prefix)
+            .build(&log_dir)
+            .with_context(|| format!("请检查目录 {}", log_dir.display()))
+    };
+    let info_appender = daily("info.log")?;
+    let error_appender = daily("error.log")?;
     let (info_nb, info_guard) = tracing_appender::non_blocking(info_appender);
     let (error_nb, error_guard) = tracing_appender::non_blocking(error_appender);
 
@@ -230,6 +241,7 @@ fn init_logging(baiji_dir: &std::path::Path) -> Vec<tracing_appender::non_blocki
         )
         .with_ansi(false)
         .with_writer(info_writer.and(error_writer))
-        .init();
-    vec![info_guard, error_guard]
+        .try_init()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(vec![info_guard, error_guard])
 }

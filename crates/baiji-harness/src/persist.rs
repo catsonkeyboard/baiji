@@ -288,15 +288,26 @@ impl JsonlStore {
 
     /// 列出全部会话元信息（按文件名排序）
     pub fn list(&self) -> Result<Vec<SessionMeta>> {
-        let mut metas = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return Ok(metas);
+        Self::list_in(&self.dir)
+    }
+
+    /// 仅枚举已有日志，不创建存储目录。只有目录不存在时才将其视为空列表。
+    pub fn list_in(dir: &std::path::Path) -> Result<Vec<SessionMeta>> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("读取会话目录 {}", dir.display()));
+            }
         };
-        let mut files: Vec<_> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
-            .collect();
+        let mut metas = Vec::new();
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "jsonl") {
+                files.push(path);
+            }
+        }
         files.sort();
 
         for file in files {

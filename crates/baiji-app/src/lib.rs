@@ -71,7 +71,7 @@ impl AgentService {
     }
 
     pub fn list_sessions(&self) -> Result<Vec<baiji_harness::SessionMeta>> {
-        baiji_harness::JsonlStore::new(self.home.join("sessions")).list()
+        baiji_harness::JsonlStore::list_in(&self.home.join("sessions"))
     }
 
     /// 取消时不再发现模型、创建工具或启动项目进程。
