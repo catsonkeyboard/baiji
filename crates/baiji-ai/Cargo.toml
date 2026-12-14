@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "AI provider layer: Anthropic Messages, OpenAI-compatible Chat Completions/Responses, vendor registry, model discovery"
 
 [dependencies]

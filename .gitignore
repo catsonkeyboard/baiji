@@ -14,6 +14,20 @@ debug/
 # Sensitive config (use config.sample.json as template)
 config.json
 mcporter.json
+.env
+.env.*
+!.env.sample
+!.env.example
+
+# Machine-local baiji data. Keep shareable project skills, prompts and specs visible.
+.baiji/config.json.lock
+.baiji/sessions/
+.baiji/memory/
+.baiji/ctx-store/
+.baiji/logs/
+.baiji/traces/
+.baiji/mcp-trust/
+.baiji/prompt-history.jsonl*
 
 # WorkBuddy session memory (local only, never commit)
 .workbuddy/

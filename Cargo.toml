@@ -19,6 +19,7 @@ edition = "2024"
 authors = ["catsonkeyboard <124647734+catsonkeyboard@users.noreply.github.com>"]
 description = "A terminal AI Agent client: async streaming runtime, multi-vendor providers, coding tools"
 license = "MIT"
+repository = "https://github.com/catsonkeyboard/baiji"
 
 [workspace.dependencies]
 baiji-telemetry = { path = "crates/baiji-telemetry" }
@@ -70,6 +71,7 @@ edition.workspace = true
 authors.workspace = true
 description.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "baiji"
