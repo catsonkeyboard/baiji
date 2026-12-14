@@ -119,9 +119,15 @@ impl AgentTool for NowTool {
         serde_json::json!({"type": "object"})
     }
     async fn execute(&self, _args: Value) -> Result<ToolOutput> {
-        Ok(ToolOutput::ok(
-            chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-        ))
+        let now =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let format = time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second][offset_hour sign:mandatory]:[offset_minute]"
+        );
+        Ok(match now.format(format) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(_) => ToolOutput::err("could not format local time"),
+        })
     }
 }
 
@@ -174,7 +180,16 @@ mod tests {
             .await
             .unwrap();
         assert!(!out.is_error);
-        assert!(out.content.contains('T')); // RFC3339
+        let value = time::OffsetDateTime::parse(
+            &out.content,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert_eq!(out.content.len(), 25);
+        assert_eq!(value.nanosecond(), 0);
+        if let Ok(offset) = time::UtcOffset::local_offset_at(value) {
+            assert_eq!(value.offset(), offset);
+        }
     }
 
     #[tokio::test]

@@ -35,6 +35,22 @@ pub use templates::render;
 pub use templates::{PromptTemplate, load_templates};
 pub use todo::{TodoItem, TodoStatus, TodoStore, TodoTool, todo_section};
 
+/// 保留原有 JSONL 的 UTC 偏移和小数位数（整秒、毫秒、微秒或纳秒）。
+fn utc_timestamp(value: time::OffsetDateTime) -> String {
+    let utc = value.to_utc();
+    let (hh, mm, ss, ns) = utc.as_hms_nano();
+    let fraction = if ns == 0 {
+        String::new()
+    } else if ns.is_multiple_of(1_000_000) {
+        format!(".{:03}", ns / 1_000_000)
+    } else if ns.is_multiple_of(1_000) {
+        format!(".{:06}", ns / 1_000)
+    } else {
+        format!(".{ns:09}")
+    };
+    format!("{}T{hh:02}:{mm:02}:{ss:02}{fraction}+00:00", utc.date())
+}
+
 /// 自动接力的固定输入（用户可见、进入会话历史——下一轮模型自然衔接）
 pub const AUTO_CONTINUE_PROMPT: &str = "继续，按 todo 清单推进任务";
 
@@ -637,7 +653,9 @@ impl AgentHarness {
                 .unwrap_or_default(),
         };
         vars.insert("cwd", cwd);
-        vars.insert("date", chrono::Local::now().format("%Y-%m-%d").to_string());
+        let local =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        vars.insert("date", local.date().to_string());
         vars.insert("os", std::env::consts::OS.to_string());
         vars.insert("model", self.runtime.provider().model().to_string());
         vars

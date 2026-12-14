@@ -74,7 +74,7 @@ impl Session {
             meta: SessionMeta {
                 id: new_session_id(),
                 parent_id,
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at: crate::utc_timestamp(time::OffsetDateTime::now_utc()),
                 title: None,
                 project: None,
             },
@@ -109,7 +109,11 @@ pub fn title_from(content: &str) -> String {
 pub fn new_session_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+    let ts = time::OffsetDateTime::now_utc()
+        .format(time::macros::format_description!(
+            "[year][month][day]_[hour][minute][second]"
+        ))
+        .expect("UTC session timestamp");
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let noise = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

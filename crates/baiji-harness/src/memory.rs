@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 
 /// 注入系统提示的最大条目数
@@ -69,13 +70,13 @@ pub struct MemoryEntry {
 }
 
 impl MemoryEntry {
-    fn is_active(&self, now: &chrono::DateTime<chrono::Utc>) -> Result<bool> {
+    fn is_active(&self, now: OffsetDateTime) -> Result<bool> {
         let Some(expiry) = self.valid_until.as_deref() else {
             return Ok(true);
         };
-        let expiry = chrono::DateTime::parse_from_rfc3339(expiry)
-            .context("invalid memory expiration date")?;
-        Ok(expiry > *now)
+        let expiry =
+            OffsetDateTime::parse(expiry, &Rfc3339).context("invalid memory expiration date")?;
+        Ok(expiry > now)
     }
 }
 
@@ -153,10 +154,10 @@ impl MemoryStore {
     }
 
     fn read_active(&self, project: &str) -> Result<Vec<MemoryEntry>> {
-        let now = chrono::Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut active = Vec::new();
         for entry in self.load_raw(project)? {
-            if entry.is_active(&now)? {
+            if entry.is_active(now)? {
                 active.push(entry);
             }
         }
@@ -226,20 +227,20 @@ impl MemoryWriter<'_> {
         ttl_days: Option<u64>,
         source: impl Into<String>,
     ) -> Result<MemoryEntry> {
-        let now = chrono::Utc::now();
+        let now = OffsetDateTime::now_utc();
         let entry = MemoryEntry {
             fact: fact.into(),
             kind,
-            learned_at: now.to_rfc3339(),
+            learned_at: crate::utc_timestamp(now),
             valid_until: ttl_days
                 .map(|days| {
-                    i64::try_from(days)
+                    i32::try_from(days)
                         .ok()
-                        .and_then(chrono::Duration::try_days)
-                        .and_then(|ttl| now.checked_add_signed(ttl))
+                        .map(|days| time::Duration::days(i64::from(days)))
+                        .and_then(|ttl| now.checked_add(ttl))
                         // RFC 3339 只接受四位年份，避免写出无法再读回的到期时间。
-                        .filter(|until| chrono::Datelike::year(until) <= 9999)
-                        .map(|until| until.to_rfc3339())
+                        .filter(|until| until.year() <= 9999)
+                        .map(crate::utc_timestamp)
                         .context("ttl_days out of range")
                 })
                 .transpose()?,
@@ -439,14 +440,14 @@ pub fn memory_section(entries: &[MemoryEntry]) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
-    let now = chrono::Utc::now();
+    let now = OffsetDateTime::now_utc();
     let lines: Vec<String> = entries
         .iter()
         .take(MAX_PROMPT_ENTRIES)
         .map(|e| {
-            let age = chrono::DateTime::parse_from_rfc3339(&e.learned_at)
+            let age = OffsetDateTime::parse(&e.learned_at, &Rfc3339)
                 .map(|t| {
-                    let days = (now - t.with_timezone(&chrono::Utc)).num_days();
+                    let days = (now - t).whole_days();
                     if days == 0 {
                         "today".to_string()
                     } else {
@@ -474,6 +475,29 @@ mod tests {
     use super::*;
     use baiji_agent::AgentTool as _;
     use std::sync::Arc;
+
+    #[test]
+    fn legacy_timestamps_keep_precision_and_expire_at_the_same_instant() {
+        for fraction in ["", ".001", ".000101", ".123456789"] {
+            let stamp = format!("2026-01-01T00:00:00{fraction}+00:00");
+            let parsed = OffsetDateTime::parse(&stamp, &Rfc3339).unwrap();
+            assert_eq!(crate::utc_timestamp(parsed), stamp);
+        }
+        let entry = MemoryEntry {
+            fact: "timezone test".into(),
+            kind: MemoryKind::Fact,
+            learned_at: "2025-12-31T23:59:58Z".into(),
+            valid_until: Some("2026-01-01T08:00:00+08:00".into()),
+            source: "legacy".into(),
+        };
+        let expiry = OffsetDateTime::parse("2026-01-01T00:00:00Z", &Rfc3339).unwrap();
+        assert!(
+            entry
+                .is_active(expiry - time::Duration::NANOSECOND)
+                .unwrap()
+        );
+        assert!(!entry.is_active(expiry).unwrap());
+    }
 
     #[test]
     fn concurrent_memory_updates_retain_every_fact() {
@@ -731,7 +755,7 @@ mod tests {
         let entries = vec![MemoryEntry {
             fact: "构建用 cargo build --release".to_string(),
             kind: MemoryKind::Gotcha,
-            learned_at: chrono::Utc::now().to_rfc3339(),
+            learned_at: crate::utc_timestamp(OffsetDateTime::now_utc()),
             valid_until: None,
             source: "agent".to_string(),
         }];
@@ -744,7 +768,7 @@ mod tests {
         let long = MemoryEntry {
             fact: "x".repeat(500),
             kind: MemoryKind::Fact,
-            learned_at: chrono::Utc::now().to_rfc3339(),
+            learned_at: crate::utc_timestamp(OffsetDateTime::now_utc()),
             valid_until: None,
             source: "agent".to_string(),
         };
