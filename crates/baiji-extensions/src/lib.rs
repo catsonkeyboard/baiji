@@ -61,8 +61,21 @@ impl PluginManager {
         Self::default()
     }
 
-    /// 链式添加插件
-    pub fn add(mut self, plugin: Box<dyn Plugin>) -> Self {
+    /// 注册插件，按添加顺序依次初始化。
+    pub fn with_plugin(self, plugin: impl Plugin + 'static) -> Self {
+        self.with_boxed_plugin(Box::new(plugin))
+    }
+
+    /// 兼容原有的装箱插件接口。新代码使用 with_plugin 或 with_boxed_plugin。
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "保留已有的 PluginManager::add 公开接口，注册插件不定义算术运算"
+    )]
+    pub fn add(self, plugin: Box<dyn Plugin>) -> Self {
+        self.with_boxed_plugin(plugin)
+    }
+
+    pub fn with_boxed_plugin(mut self, plugin: Box<dyn Plugin>) -> Self {
         self.plugins.push(plugin);
         self
     }
@@ -144,8 +157,8 @@ mod tests {
         let mut hooks = HookRegistry::new();
 
         let applied = PluginManager::new()
-            .add(Box::new(ClockPlugin))
-            .add(Box::new(SafetyPlugin::default()))
+            .with_plugin(ClockPlugin)
+            .with_plugin(SafetyPlugin::default())
             .apply(&mut tools, &mut hooks)
             .unwrap();
 
@@ -169,7 +182,7 @@ mod tests {
         let mut tools = ToolRegistry::new();
         let mut hooks = HookRegistry::new();
         PluginManager::new()
-            .add(Box::new(SafetyPlugin::default()))
+            .with_plugin(SafetyPlugin::default())
             .apply(&mut tools, &mut hooks)
             .unwrap();
 

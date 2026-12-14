@@ -64,8 +64,14 @@ fn main() {
                 ]}
             })),
             "tools/call" => {
-                let params = value.get("params").cloned().unwrap_or(serde_json::Value::Null);
-                let tool = params.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+                let params = value
+                    .get("params")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let tool = params
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_default();
                 let text = params
                     .pointer("/arguments/text")
                     .and_then(|t| t.as_str())

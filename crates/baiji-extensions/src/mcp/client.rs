@@ -40,6 +40,7 @@ pub struct ServerSpec {
 /// 常驻 MCP server 客户端
 pub struct McpClient {
     spec: ServerSpec,
+    workdir: Option<std::path::PathBuf>,
     inner: tokio::sync::Mutex<Option<RunningServer>>,
 }
 
@@ -60,12 +61,32 @@ struct Pending {
     dead: bool,
 }
 
+/// 即使服务端永远不回复，超时或取消也要立即撤销登记。
+struct PendingRequest<'a> {
+    pending: &'a Mutex<Pending>,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.map.remove(&self.id);
+        }
+    }
+}
+
 impl McpClient {
     pub fn new(spec: ServerSpec) -> Self {
         Self {
             spec,
+            workdir: None,
             inner: tokio::sync::Mutex::new(None),
         }
+    }
+
+    pub(super) fn in_project(mut self, workdir: &std::path::Path) -> Self {
+        self.workdir = Some(workdir.to_path_buf());
+        self
     }
 
     /// 确保 server 存活且已握手（惰性启动/重启）
@@ -90,7 +111,7 @@ impl McpClient {
         }
 
         // 启动 + 握手（失败则不留半开进程）
-        let started = Self::spawn_and_init(&self.spec).await;
+        let started = self.spawn_and_init().await;
         match started {
             Ok(running) => {
                 *guard = Some(running);
@@ -101,8 +122,12 @@ impl McpClient {
     }
 
     /// spawn 进程并完成 initialize 握手。失败时击杀子进程（不留孤儿）。
-    async fn spawn_and_init(spec: &ServerSpec) -> Result<RunningServer> {
+    async fn spawn_and_init(&self) -> Result<RunningServer> {
+        let spec = &self.spec;
         let mut command = Command::new(&spec.command);
+        if let Some(workdir) = &self.workdir {
+            command.current_dir(workdir);
+        }
         command
             .args(&spec.args)
             .stdin(std::process::Stdio::piped())
@@ -116,10 +141,7 @@ impl McpClient {
         let mut child = command
             .spawn()
             .with_context(|| format!("Failed to spawn MCP server '{}'", spec.command))?;
-        let stdin = child
-            .stdin
-            .take()
-            .context("MCP server stdin unavailable")?;
+        let stdin = child.stdin.take().context("MCP server stdin unavailable")?;
         let stdout = child
             .stdout
             .take()
@@ -138,10 +160,15 @@ impl McpClient {
         // initialize 握手（协议规定的开场白）
         let result = tokio::time::timeout(
             INIT_TIMEOUT,
-            Self::rpc_over(&mut running.stdin, &running.pending, 1, initialize_request()),
+            Self::rpc_over(
+                &mut running.stdin,
+                &running.pending,
+                1,
+                initialize_request(),
+            ),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("MCP initialize timed out after {}s", INIT_TIMEOUT.as_secs()))?
+        .with_context(|| format!("MCP initialize timed out after {}s", INIT_TIMEOUT.as_secs()))?
         .with_context(|| format!("MCP initialize failed for '{}'", spec.command))?;
 
         // 协议规定的就绪通知（无 id，不需要响应）
@@ -158,8 +185,8 @@ impl McpClient {
 
     /// 就地 RPC：对已运行的进程发起一次请求并等待响应
     async fn rpc_over(
-        stdin: &mut tokio::process::ChildStdin,
-        pending: &Arc<Mutex<Pending>>,
+        stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+        pending: &Mutex<Pending>,
         id: u64,
         request: Value,
     ) -> Result<Value> {
@@ -171,13 +198,12 @@ impl McpClient {
             }
             map.map.insert(id, tx);
         }
-
+        let _request = PendingRequest { pending, id };
         let payload = format!("{}\n", serde_json::to_string(&request)?);
-        if let Err(e) = stdin.write_all(payload.as_bytes()).await {
-            // 写失败：注册的等待者必须摘除，否则泄漏
-            pending.lock().unwrap().map.remove(&id);
-            bail!("failed writing to MCP server stdin: {e}");
-        }
+        stdin
+            .write_all(payload.as_bytes())
+            .await
+            .context("failed writing to MCP server stdin")?;
 
         match rx.await {
             Ok(response) => {
@@ -210,18 +236,16 @@ impl McpClient {
             "params": params,
         });
         // 超时语义：放弃等待但不杀进程（进程供后续调用复用）。
-        // 超时后 future drop → rx drop → reader 侧 send 失败 → map 条目清除，无泄漏
         let fut = Self::rpc_over(&mut running.stdin, &running.pending, id, request);
-        match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, fut).await {
-            Ok(result) => result,
-            Err(_) => {
-                bail!(
+        tokio::time::timeout(DEFAULT_RPC_TIMEOUT, fut)
+            .await
+            .with_context(|| {
+                format!(
                     "MCP '{}' timed out after {}s (process kept alive)",
                     method,
                     DEFAULT_RPC_TIMEOUT.as_secs()
                 )
-            }
-        }
+            })?
     }
 
     /// `tools/list`：返回 server 的工具定义数组
@@ -258,7 +282,10 @@ pub struct CallToolResult {
 
 impl CallToolResult {
     fn from_json(result: &Value) -> Self {
-        let is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut text = String::new();
         if let Some(contents) = result.get("content").and_then(Value::as_array) {
             for block in contents {
@@ -317,7 +344,10 @@ async fn reader_loop<R: tokio::io::AsyncBufRead + Unpin>(
                 }
                 let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
                     // server 把日志打到 stdout 的情形：跳过非 JSON 噪声行
-                    debug!("MCP stdout noise: {}", trimmed.chars().take(120).collect::<String>());
+                    debug!(
+                        "MCP stdout noise: {}",
+                        trimmed.chars().take(120).collect::<String>()
+                    );
                     continue;
                 };
                 let Some(id) = value.get("id").and_then(Value::as_u64) else {
@@ -341,6 +371,22 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
+    #[tokio::test]
+    async fn abandoned_rpc_unregisters_even_without_a_response() {
+        let pending = Mutex::new(Pending::default());
+        let (mut writer, _reader) = tokio::io::duplex(256);
+        let mut request = Box::pin(McpClient::rpc_over(
+            &mut writer,
+            &pending,
+            5,
+            json!({"id": 5}),
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(pending.lock().unwrap().map.contains_key(&5));
+        drop(request);
+        assert!(pending.lock().unwrap().map.is_empty());
+    }
+
     /// reader 分发逻辑的纯管道测试：噪声跳过、通知忽略、EOF 后 dead 置位
     #[tokio::test]
     async fn test_reader_dispatch_noise_notification_and_dead() {
@@ -353,7 +399,9 @@ mod tests {
         pending.lock().unwrap().map.insert(7, waiter_tx);
 
         let mut tx = tx;
-        tx.write_all(b"this is a log line, not JSON\n").await.unwrap();
+        tx.write_all(b"this is a log line, not JSON\n")
+            .await
+            .unwrap();
         tx.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"some/notification\"}\n")
             .await
             .unwrap();

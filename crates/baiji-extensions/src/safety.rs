@@ -118,7 +118,10 @@ pub fn irreversible_escalation(working_dir: PathBuf) -> EscalateFn {
             return None;
         }
         let mut reason = assessment.explanation().trim_end().to_string();
-        if let Some(why) = args["justification"].as_str().filter(|s| !s.trim().is_empty()) {
+        if let Some(why) = args["justification"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
             reason.push_str("\njustification: ");
             reason.push_str(why.trim());
         }
@@ -135,7 +138,7 @@ mod tests {
         let mut tools = ToolRegistry::new();
         let mut hooks = HookRegistry::new();
         crate::PluginManager::new()
-            .add(Box::new(SafetyPlugin::new("/home/u/proj")))
+            .with_plugin(SafetyPlugin::new("/home/u/proj"))
             .apply(&mut tools, &mut hooks)
             .unwrap();
         hooks

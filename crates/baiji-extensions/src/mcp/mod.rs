@@ -9,8 +9,10 @@
 //! server 端状态（连接/会话/缓存）跨调用保留。见 [`client::McpClient`]。
 
 mod client;
+mod trust;
 
 pub use client::{CallToolResult, McpClient, ServerSpec};
+pub use trust::ProjectMcp;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -45,8 +47,12 @@ fn parse_config(config_path: &Path) -> Result<Option<Vec<(String, ServerSpec)>>>
     }
     let content = std::fs::read_to_string(config_path)
         .with_context(|| format!("Cannot read {}", config_path.display()))?;
+    Ok(Some(parse_servers(&content)?))
+}
+
+fn parse_servers(content: &str) -> Result<Vec<(String, ServerSpec)>> {
     let config: McpConfig =
-        serde_json::from_str(&content).context("Failed to parse mcporter.json")?;
+        serde_json::from_str(content).context("Failed to parse mcporter.json")?;
     let servers = config
         .mcp_servers
         .into_iter()
@@ -63,7 +69,7 @@ fn parse_config(config_path: &Path) -> Result<Option<Vec<(String, ServerSpec)>>>
             (name, spec)
         })
         .collect();
-    Ok(Some(servers))
+    Ok(servers)
 }
 
 /// LLM 侧的工具名：`mcp__server__tool`。
@@ -144,31 +150,46 @@ impl AgentTool for McpTool {
         match self.client.call_tool(&self.tool_name, args).await {
             Ok(result) => {
                 if result.is_error {
-                    Ok(ToolOutput::err(format!(
-                        "[MCP tool error] {}",
-                        result.text
-                    )))
+                    Ok(ToolOutput::err(format!("[MCP tool error] {}", result.text)))
                 } else {
                     Ok(ToolOutput::ok(result.text))
                 }
             }
-            Err(e) => Ok(ToolOutput::err(format!("[MCP error] {e}"))),
+            Err(e) => Ok(rpc_failure(e)),
         }
     }
 }
 
-/// 发现 mcporter.json 中的全部 MCP 工具并注册进工具表。
+fn rpc_failure(error: anyhow::Error) -> ToolOutput {
+    if error.is::<tokio::time::error::Elapsed>() {
+        ToolOutput::timed_out(format!("[MCP error] {error:#}"))
+    } else {
+        ToolOutput::err(format!("[MCP error] {error}"))
+    }
+}
+
+/// 显式传入已信任文件的底层接口。项目自动发现必须使用 ProjectMcp。
 /// 返回注册的工具数；文件不存在时返回 Ok(0)。
 /// 单个 server 启动/握手失败只告警跳过（fail-open），不中断其余 server。
 pub async fn register_mcp_tools(tools: &mut ToolRegistry, config_path: PathBuf) -> Result<usize> {
     let Some(servers) = parse_config(&config_path)? else {
         return Ok(0);
     };
+    register_servers(tools, servers, None).await
+}
 
+async fn register_servers(
+    tools: &mut ToolRegistry,
+    servers: Vec<(String, ServerSpec)>,
+    workdir: Option<&Path>,
+) -> Result<usize> {
     // 并发启动 + 握手：串行时每个慢 server 都给启动加最多 INIT 超时
-    let results = futures::future::join_all(servers.iter().map(|(name, spec)| {
-        let name = name.clone();
-        let client = Arc::new(McpClient::new(spec.clone()));
+    let results = futures::future::join_all(servers.into_iter().map(|(name, spec)| {
+        let mut client = McpClient::new(spec);
+        if let Some(dir) = workdir {
+            client = client.in_project(dir);
+        }
+        let client = Arc::new(client);
         async move {
             let list = client.list_tools().await;
             (name, client, list)
@@ -200,11 +221,26 @@ pub async fn register_mcp_tools(tools: &mut ToolRegistry, config_path: PathBuf) 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn rpc_timeout_survives_context_and_ignores_error_text() {
+        let error = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>())
+            .await
+            .context("tools/call failed")
+            .unwrap_err();
+        assert_eq!(rpc_failure(error).status, baiji_agent::ToolStatus::TimedOut);
+        assert_eq!(
+            rpc_failure(anyhow::anyhow!("timed out")).status,
+            baiji_agent::ToolStatus::Failed
+        );
+    }
+
     #[test]
     fn test_parse_config_missing_file() {
-        assert!(parse_config(Path::new("/nonexistent/mcporter.json"))
-            .unwrap()
-            .is_none());
+        assert!(
+            parse_config(Path::new("/nonexistent/mcporter.json"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
