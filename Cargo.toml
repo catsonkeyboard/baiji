@@ -4,6 +4,7 @@ members = [
     "crates/baiji-telemetry",
     "crates/baiji-command-risk",
     "crates/baiji-ai",
+    "crates/baiji-context",
     "crates/baiji-agent",
     "crates/baiji-tools",
     "crates/baiji-harness",
@@ -22,6 +23,7 @@ license = "MIT"
 baiji-telemetry = { path = "crates/baiji-telemetry" }
 baiji-command-risk = { path = "crates/baiji-command-risk" }
 baiji-ai = { path = "crates/baiji-ai" }
+baiji-context = { path = "crates/baiji-context" }
 baiji-agent = { path = "crates/baiji-agent" }
 baiji-tools = { path = "crates/baiji-tools" }
 baiji-harness = { path = "crates/baiji-harness" }

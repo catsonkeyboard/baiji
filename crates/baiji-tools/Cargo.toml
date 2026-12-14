@@ -7,14 +7,16 @@ license.workspace = true
 description = "Coding tools (read/write/edit/bash/grep/find/ls) + ExecutionEnv"
 
 [dependencies]
+baiji-context = { workspace = true }
 baiji-agent = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+tempfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 regex = { workspace = true }
-sha2 = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
 tree-sitter-python = { workspace = true }
@@ -31,6 +33,3 @@ encoding_rs = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }

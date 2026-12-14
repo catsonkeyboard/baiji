@@ -150,6 +150,16 @@ name = "baiji-command-risk"
 version = "0.2.0"
 
 [[package]]
+name = "baiji-context"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "baiji-ai",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "baiji-extensions"
 version = "0.2.0"
 dependencies = [
@@ -204,6 +214,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "baiji-agent",
+ "baiji-context",
  "encoding_rs",
  "futures",
  "ignore",
@@ -212,9 +223,9 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tree-sitter",
  "tree-sitter-go",

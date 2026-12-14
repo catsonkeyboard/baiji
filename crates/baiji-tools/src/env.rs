@@ -5,10 +5,10 @@
 //! - 输出截断（防止工具结果撑爆上下文）
 //! - 文件大小 / 搜索深度 / 命令超时限制
 
-use anyhow::{Context, Result, anyhow};
-use sha2::{Digest, Sha256};
+use anyhow::{Result, anyhow};
+pub use baiji_context::{DEFAULT_CTX_STORE_TTL, prune_ctx_store, spill_to_store};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// 执行环境
 #[derive(Debug, Clone)]
@@ -40,10 +40,6 @@ pub struct ExecutionEnv {
     /// 默认 true；给程序调用的常驻模式会关掉
     pub background_jobs: bool,
 }
-
-/// 句柄文件默认保留 7 天：覆盖"隔天 resume 会话后 expand 旧句柄"的场景，
-/// 同时保证 ctx-store 不会只增不减。
-pub const DEFAULT_CTX_STORE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// 每进程只自动清理一次（TUI 单进程长跑；重复调用无意义且有 IO 成本）
 static CTX_STORE_PRUNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -119,14 +115,7 @@ impl ExecutionEnv {
             .ctx_store
             .as_deref()
             .ok_or_else(|| anyhow!("ctx store not configured"))?;
-        if !is_valid_handle(handle) {
-            return Err(anyhow!(
-                "invalid handle '{handle}' (expected 16-char hex like ctx:0123abcd…)"
-            ));
-        }
-        let file = store.join(handle);
-        std::fs::read_to_string(&file)
-            .with_context(|| format!("no stored content for handle '{handle}'"))
+        baiji_context::retrieve(store, handle)
     }
 
     /// 追加路径白名单（相对路径基于 workdir 解析）
@@ -207,13 +196,7 @@ impl ExecutionEnv {
         while cut > 0 && !output.is_char_boundary(cut) {
             cut -= 1;
         }
-        let marker = match self.spill(output) {
-            Some(handle) => format!(
-                "\n[truncated at {} bytes; full content handle: ctx:{handle} — call the expand tool with this handle to retrieve it]",
-                output.len()
-            ),
-            None => format!("\n[truncated at {} bytes of {}]", cut, output.len()),
-        };
+        let marker = truncation_marker(cut, output.len(), self.spill(output).as_deref());
         format!("{}{}", &output[..cut], marker)
     }
 
@@ -228,6 +211,16 @@ impl ExecutionEnv {
             Some(output.len() as u64),
             Some(baiji_agent::estimate_text_tokens(output) as u64),
         )
+    }
+}
+
+/// 流式输出与内存输出使用相同的截断标记。
+pub(crate) fn truncation_marker(cut: usize, bytes: usize, handle: Option<&str>) -> String {
+    match handle {
+        Some(handle) => format!(
+            "\n[truncated at {bytes} bytes; full content handle: ctx:{handle} — call the expand tool with this handle to retrieve it]"
+        ),
+        None => format!("\n[truncated at {cut} bytes of {bytes}]"),
     }
 }
 
@@ -261,73 +254,6 @@ pub async fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
         tokio::fs::remove_file(&tmp).await.ok();
     }
     result
-}
-
-/// 合法句柄：16 位小写十六进制
-fn is_valid_handle(handle: &str) -> bool {
-    handle.len() == 16
-        && handle
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// 清理过期的句柄文件：只删名字形如 16 位十六进制、mtime 超过 ttl 的文件；
-/// 非句柄文件一律不动。尽力而为（IO 错误忽略），返回删除数量。
-pub fn prune_ctx_store(dir: &Path, ttl: Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if !is_valid_handle(&name) {
-            continue;
-        }
-        let expired = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .is_some_and(|age| age > ttl);
-        if expired && std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
-/// 把内容 spill 到内容寻址存储目录：句柄 = sha256 前 16 位十六进制，
-/// 同内容只写一次。`ExecutionEnv::spill` 与 harness 的历史 stub 化共用
-/// （句柄格式必须全局唯一实现——expand 凭它取回）。
-pub fn spill_to_store(dir: &Path, content: &str) -> Option<String> {
-    let digest = Sha256::digest(content.as_bytes());
-    let handle = digest
-        .iter()
-        .take(8)
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let file = dir.join(&handle);
-    // 已存在且长度一致则跳过写入（去重）；长度不符 = 上次写入中途崩溃留下的截断文件，重写修复。
-    // 先写临时文件再 rename（同目录原子替换）：并发 spill 同一内容、或写到一半崩溃，
-    // 都不会让句柄指向半截内容。目录可能尚未创建（如 harness 单独配置时）
-    let complete = std::fs::metadata(&file).is_ok_and(|m| m.len() == content.len() as u64);
-    if !complete {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        std::fs::create_dir_all(dir).ok()?;
-        let tmp = dir.join(format!(
-            ".{handle}.tmp-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let written = std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, &file));
-        if written.is_err() {
-            std::fs::remove_file(&tmp).ok();
-            return None;
-        }
-    }
-    Some(handle)
 }
 
 /// 词法归一化：消除 `.` 与 `..`，不触碰文件系统
@@ -402,10 +328,10 @@ fn is_child_of(path: &Path, root: &Path) -> bool {
 
 /// `~` / `~/x` 展开为 HOME
 fn expand_tilde(input: &str) -> String {
-    if input == "~" || input.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return input.replacen("~", &home.to_string_lossy(), 1);
-        }
+    if (input == "~" || input.starts_with("~/"))
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return input.replacen("~", &home.to_string_lossy(), 1);
     }
     input.to_string()
 }
@@ -503,8 +429,14 @@ mod tests {
         let handle = spill_to_store(dir.path(), &content).unwrap();
         // 模拟上次写入中途崩溃：句柄文件只剩一半
         std::fs::write(dir.path().join(&handle), &content[..content.len() / 2]).unwrap();
-        assert_eq!(spill_to_store(dir.path(), &content).as_deref(), Some(handle.as_str()));
-        assert_eq!(std::fs::read_to_string(dir.path().join(&handle)).unwrap(), content);
+        assert_eq!(
+            spill_to_store(dir.path(), &content).as_deref(),
+            Some(handle.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(&handle)).unwrap(),
+            content
+        );
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()

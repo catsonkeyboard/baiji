@@ -1,0 +1,13 @@
+[package]
+name = "baiji-context"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared context budgets, token estimates and content-addressed tool output storage"
+
+[dependencies]
+baiji-ai = { workspace = true }
+sha2 = { workspace = true }
+anyhow = { workspace = true }
+tempfile = { workspace = true }
