@@ -3,12 +3,14 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use baiji_ai::ToolDefinition;
+pub use baiji_ai::ToolStatus;
 use serde_json::Value;
 use std::sync::Arc;
 
 /// 工具执行结果
 #[derive(Debug, Clone)]
 pub struct ToolOutput {
+    pub status: ToolStatus,
     /// 返回给 LLM 的文本内容
     pub content: String,
     /// 是否为错误结果（用于事件与遥测标注）
@@ -21,18 +23,13 @@ pub struct ToolOutput {
     pub original_tokens: Option<u64>,
 }
 
-/// 文本 token 估算（启发式，与 harness compaction 同一口径）：
-/// ASCII ~0.25/字符，非 ASCII（CJK 等）~0.5/字符，+1 常数。
-pub fn estimate_text_tokens(s: &str) -> usize {
-    let ascii = s.chars().filter(|c| c.is_ascii()).count();
-    let non_ascii = s.chars().filter(|c| !c.is_ascii()).count();
-    ascii / 4 + non_ascii / 2 + 1
-}
+pub use baiji_context::estimate_text_tokens;
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            status: ToolStatus::Success,
             is_error: false,
             original_bytes: None,
             original_tokens: None,
@@ -42,9 +39,45 @@ impl ToolOutput {
     pub fn err(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            status: ToolStatus::Failed,
             is_error: true,
             original_bytes: None,
             original_tokens: None,
+        }
+    }
+
+    pub fn with_status(mut self, status: ToolStatus) -> Self {
+        self.status = status;
+        self.is_error = status.is_error();
+        self
+    }
+
+    pub fn policy_denied(content: impl Into<String>) -> Self {
+        Self::err(content).with_status(ToolStatus::DeniedByPolicy)
+    }
+
+    pub fn timed_out(content: impl Into<String>) -> Self {
+        Self::err(content).with_status(ToolStatus::TimedOut)
+    }
+
+    /// 旧扩展可能只改写 is_error。拒绝和中断原因由执行器决定，正文脱敏不能将其抹掉。
+    pub(crate) fn normalized(self, original: ToolStatus) -> Self {
+        let status = match original {
+            ToolStatus::Success | ToolStatus::Failed => match self.status {
+                ToolStatus::Success if self.is_error => ToolStatus::Failed,
+                ToolStatus::Failed if !self.is_error => ToolStatus::Success,
+                status => status,
+            },
+            _ => original,
+        };
+        self.with_status(status)
+    }
+
+    pub(crate) fn into_result(self, id: &str) -> baiji_ai::ToolResult {
+        baiji_ai::ToolResult {
+            tool_call_id: id.to_owned(),
+            content: self.content,
+            status: Some(self.status),
         }
     }
 
@@ -88,11 +121,30 @@ pub trait AgentTool: Send + Sync {
 
     async fn execute(&self, args: Value) -> Result<ToolOutput>;
 
+    /// 只有明确注册的外部代理允许从客户端直接调用，且始终受计划模式限制。
+    fn is_external_agent(&self) -> bool {
+        false
+    }
+
     /// 是否可与其他并行工具同轮并发执行（如 task 子代理——各自独立上下文，
     /// 并发无共享状态）。默认 false：串行执行（HITL 顺序/副作用确定性）。
-    /// runtime 只在一轮的**全部**工具调用都声明 parallel 时才并发执行
+    /// 运行时只并发执行连续的独立调用，串行工具和确认操作分隔相邻批次。
     fn parallel(&self) -> bool {
         false
+    }
+
+    /// 可选的跨会话配额。等待配额时不占用父运行的并发名额。
+    fn parallel_slots(&self, _args: &Value) -> Option<Arc<tokio::sync::Semaphore>> {
+        None
+    }
+
+    /// 带调度器已取得的许可执行。工具自行实现限流时应复用该许可，避免重复申请。
+    async fn execute_with_permit(
+        &self,
+        args: Value,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<ToolOutput> {
+        self.execute(args).await
     }
 
     /// 转为 LLM 工具定义

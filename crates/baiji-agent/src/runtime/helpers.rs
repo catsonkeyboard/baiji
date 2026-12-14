@@ -1,13 +1,13 @@
 //! runtime 辅助函数：上下文精简（elide）、消息提交、重试退避、verbosity steer。
 //! 从 mod.rs 拆出的自由函数与常量。
 
+use crate::EventSink;
 use crate::event::AgentEvent;
 use baiji_ai::{Message, Role, StopReason};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::UnboundedSender;
 
-/// spill 闭包：内容 → ctx 句柄（main.rs 用 baiji_tools::spill_to_store 构造）
+/// spill 闭包：内容 → ctx 句柄（main.rs 用 baiji_context::spill_to_store 构造）
 pub(crate) type SpillFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// 最近这么多条工具结果消息保持原样（模型正在用）
@@ -15,31 +15,6 @@ const KEEP_RECENT_TOOL_MESSAGES: usize = 3;
 /// 小于此字节数的工具结果不值得精简
 const ELIDE_MIN_BYTES: usize = 1024;
 pub(super) const ELIDED_NOTE: &str = "[elided to save context — this older tool output was removed; re-run the tool if you need it again]";
-
-/// 粗略 token 估算（厂商未上报 usage 时的兜底）：ASCII ≈ 4 字符/token，其它 ≈ 2
-pub(super) fn rough_token_estimate(messages: &[Message]) -> usize {
-    let estimate = |s: &str| {
-        let ascii = s.bytes().filter(u8::is_ascii).count();
-        let other = s.chars().count().saturating_sub(ascii);
-        ascii / 4 + other / 2
-    };
-    messages
-        .iter()
-        .map(|m| {
-            estimate(&m.content)
-                + m.tool_calls
-                    .iter()
-                    .flatten()
-                    .map(|c| estimate(&c.arguments.to_string()))
-                    .sum::<usize>()
-                + m.tool_results
-                    .iter()
-                    .flatten()
-                    .map(|r| estimate(&r.content))
-                    .sum::<usize>()
-        })
-        .sum()
-}
 
 /// 把较早的大块工具结果替换为占位说明，返回释放的字节数。
 /// 消息条数与 tool_call ↔ tool_result 的配对保持不变（API 要求严格配对）。
@@ -75,12 +50,12 @@ pub(super) fn elide_old_tool_results(convo: &mut [Message], spill: Option<&Spill
 }
 
 /// 新消息进入工作上下文，并通知持久化层增量落盘
-pub(super) fn commit(convo: &mut Vec<Message>, events: &UnboundedSender<AgentEvent>, message: Message) {
+pub(super) async fn commit(convo: &mut Vec<Message>, events: &dyn EventSink, message: Message) {
     events
-        .send(AgentEvent::MessageCommitted {
+        .emit(AgentEvent::MessageCommitted {
             message: message.clone(),
         })
-        .ok();
+        .await;
     convo.push(message);
 }
 
@@ -118,7 +93,11 @@ pub(super) const SKIPPED_BY_STEERING: &str = "[Skipped] 用户在运行中发来
 /// 用户取消后，未执行/被中断的工具调用的结果
 pub(super) const CANCELLED_BY_USER: &str = "[Cancelled] 用户取消了本次运行，此工具调用未完成";
 
-pub(super) fn invalid_args_message(tool: &str, stop: Option<&StopReason>, max_tokens: u32) -> String {
+pub(super) fn invalid_args_message(
+    tool: &str,
+    stop: Option<&StopReason>,
+    max_tokens: u32,
+) -> String {
     if stop == Some(&StopReason::MaxTokens) {
         format!(
             "[Error] tool '{tool}' was NOT executed: the response hit the output limit \
@@ -142,11 +121,26 @@ pub(super) fn user_input_of(messages: &[Message]) -> String {
         .unwrap_or_default()
 }
 
-/// 把 convo 中新增的消息（index > 1 + history_len）追加到持久化历史
-pub(super) fn sync_new_messages(convo: &[Message], history_len: usize, messages: &mut Vec<Message>) {
-    let new_start = 1 + history_len; // 跳过 system + 原有历史
-    messages.truncate(history_len); // 幂等：重复调用不会产生重复消息
-    if convo.len() > new_start {
-        messages.extend(convo[new_start..].iter().cloned());
+/// 工作副本可以精简旧工具结果。仅把新增消息带回会话，包括 future 被直接丢弃时。
+pub(super) struct WorkingHistory<'a> {
+    original: &'a mut Vec<Message>,
+    pub(super) convo: Vec<Message>,
+}
+
+impl<'a> WorkingHistory<'a> {
+    pub(super) fn new(system: &str, original: &'a mut Vec<Message>) -> Self {
+        let mut convo = Vec::with_capacity(original.len() + 2);
+        convo.push(Message::system(system));
+        convo.extend_from_slice(original);
+        Self { original, convo }
+    }
+}
+
+impl Drop for WorkingHistory<'_> {
+    fn drop(&mut self) {
+        let first_new = self.original.len() + 1;
+        if first_new < self.convo.len() {
+            self.original.extend(self.convo.drain(first_new..));
+        }
     }
 }

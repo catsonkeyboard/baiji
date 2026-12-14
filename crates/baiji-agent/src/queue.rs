@@ -11,6 +11,7 @@ use std::sync::Mutex;
 #[derive(Debug, Default)]
 pub struct SteeringQueue {
     inner: Mutex<VecDeque<String>>,
+    changed: tokio::sync::Notify,
 }
 
 impl SteeringQueue {
@@ -21,6 +22,18 @@ impl SteeringQueue {
     /// 用户侧：压入一条引导消息
     pub fn push(&self, message: impl Into<String>) {
         self.inner.lock().unwrap().push_back(message.into());
+        self.changed.notify_waiters();
+    }
+
+    /// 先登记通知再检查队列，避免在两者之间错过新指令。只唤醒等待者，不消费消息。
+    pub(crate) async fn pending(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if !self.is_empty() {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// Runtime 侧：取出并清空所有待处理消息
@@ -51,7 +64,10 @@ mod tests {
         queue.push("second");
         assert_eq!(queue.len(), 2);
 
-        assert_eq!(queue.drain(), vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(
+            queue.drain(),
+            vec!["first".to_string(), "second".to_string()]
+        );
         assert!(queue.is_empty());
         assert!(queue.drain().is_empty());
     }

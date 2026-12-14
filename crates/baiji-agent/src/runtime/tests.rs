@@ -1,10 +1,11 @@
 use super::*;
 use crate::runtime::helpers::{
-    ELIDED_NOTE, STEER_SUFFIX, elide_old_tool_results, retry_delay, steer_last_user,
+    CANCELLED_BY_USER, ELIDED_NOTE, SKIPPED_BY_STEERING, STEER_SUFFIX, elide_old_tool_results,
+    retry_delay, steer_last_user,
 };
 use crate::tool::{AgentTool, ToolOutput};
 use async_trait::async_trait;
-use baiji_ai::{ChatResponse, Protocol, StreamChunk};
+use baiji_ai::{ChatResponse, Protocol, StreamChunk, ToolResult};
 use futures::StreamExt;
 
 // ===== verbosity steer =====
@@ -401,6 +402,14 @@ fn test_thinking_level_builder_and_hot_swap() {
     assert_eq!(runtime.thinking(), None);
 }
 
+#[test]
+fn test_context_budget_getter_matches_setter() {
+    let runtime = runtime_with(MockProvider::new(Script::AnswerOnly("ok")));
+    assert_eq!(runtime.context_budget(), 0, "默认 0 = 不限");
+    runtime.set_context_budget(48_000);
+    assert_eq!(runtime.context_budget(), 48_000);
+}
+
 #[tokio::test]
 async fn test_wrapup_notice_on_last_two_turns_request_copy_only() {
     // 每轮都调工具 → 跑满预算；捕获每次请求断言倒计时提醒
@@ -472,6 +481,7 @@ async fn test_plan_mode_denies_non_readonly_tool() {
 
     // 工具被计划模式门控拒绝（is_error 结果回传，循环继续到最终答案）
     let result = &messages[2].tool_results.as_ref().unwrap()[0];
+    assert_eq!(result.status, Some(crate::ToolStatus::DeniedByPolicy));
     assert!(result.content.contains("[Plan mode]"), "{}", result.content);
     assert_eq!(messages.last().unwrap().content, "planned");
     assert!(
@@ -612,8 +622,7 @@ impl Provider for TwoCallsProvider {
     async fn chat_stream(
         &self,
         _: ChatRequest,
-    ) -> anyhow::Result<futures::stream::BoxStream<'static, anyhow::Result<StreamChunk>>>
-    {
+    ) -> anyhow::Result<futures::stream::BoxStream<'static, anyhow::Result<StreamChunk>>> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let chunks: Vec<anyhow::Result<StreamChunk>> = if n == 1 {
             let mut v = Vec::new();
@@ -739,8 +748,8 @@ async fn test_parallel_tools_run_concurrently() {
 }
 
 #[tokio::test]
-async fn test_mixed_tools_fall_back_to_sequential() {
-    // 一轮里有非 parallel 工具 → 整轮回退串行（in-flight 计数恒 ≤ 1；结果仍配对）
+async fn serial_tool_never_overlaps_its_parallel_neighbor() {
+    // 串行工具需要等相邻并发组完成后才能开始。
     use std::sync::atomic::{AtomicUsize as AU, Ordering as O};
 
     struct Tracker {
@@ -915,6 +924,10 @@ async fn test_hook_denies_tool() {
     let mut messages = vec![Message::user("hi")];
     drive(&runtime, &mut messages).await;
 
+    assert_eq!(
+        messages[2].tool_results.as_ref().unwrap()[0].status,
+        Some(crate::ToolStatus::DeniedByHook)
+    );
     // 工具结果被替换为 Deny 文案，但循环继续并给出最终答案
     assert!(
         messages[2].tool_results.as_ref().unwrap()[0]
@@ -926,7 +939,9 @@ async fn test_hook_denies_tool() {
 
 #[tokio::test]
 async fn test_cancel_interrupts() {
-    struct PendingProvider;
+    struct PendingProvider {
+        before_headers: bool,
+    }
 
     #[async_trait]
     impl Provider for PendingProvider {
@@ -937,6 +952,9 @@ async fn test_cancel_interrupts() {
             &self,
             _: ChatRequest,
         ) -> Result<futures::stream::BoxStream<'static, Result<StreamChunk>>> {
+            if self.before_headers {
+                std::future::pending::<()>().await;
+            }
             // 永不结束的流，等待被取消
             Ok(futures::stream::pending().boxed())
         }
@@ -951,28 +969,33 @@ async fn test_cancel_interrupts() {
         }
     }
 
-    let runtime = AgentRuntime::new(Arc::new(PendingProvider));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let cancel = CancellationToken::new();
-    let steering = SteeringQueue::new();
+    for before_headers in [true, false] {
+        let runtime = AgentRuntime::new(Arc::new(PendingProvider { before_headers }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let steering = SteeringQueue::new();
 
-    let mut messages = vec![Message::user("hi")];
-    tokio::spawn({
-        let cancel = cancel.clone();
-        async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            cancel.cancel();
-        }
-    });
+        let mut messages = vec![Message::user("hi")];
+        tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.cancel();
+            }
+        });
 
-    let answer = runtime
-        .run("sys", &mut messages, &tx, &cancel, &steering)
+        let answer = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.run("sys", &mut messages, &tx, &cancel, &steering),
+        )
         .await
+        .expect("cancellation must interrupt opening the stream as well as reading it")
         .unwrap();
-    assert_eq!(answer, "");
-    // 取消只以 Interrupted 结束：再补一个 RunCompleted 会让 UI 把
-    // 「Esc 后补发的新 run」误判为已结束
-    assert_eq!(terminal_event_kinds(&mut rx), vec!["interrupted"]);
+        assert_eq!(answer, "");
+        // 取消只以 Interrupted 结束：再补一个 RunCompleted 会让 UI 把
+        // 「Esc 后补发的新 run」误判为已结束
+        assert_eq!(terminal_event_kinds(&mut rx), vec!["interrupted"]);
+    }
 }
 
 #[tokio::test]
@@ -1010,6 +1033,54 @@ fn terminal_event_kinds(
         }
     }
     kinds
+}
+
+#[tokio::test]
+async fn lifecycle_hook_errors_emit_exactly_one_failure() {
+    struct FailingHook {
+        fail_start: bool,
+    }
+    #[async_trait]
+    impl crate::Hook for FailingHook {
+        fn name(&self) -> &str {
+            "failing-hook"
+        }
+        async fn on_run_start(&self, _: &str) -> Result<()> {
+            anyhow::ensure!(!self.fail_start, "start failed");
+            Ok(())
+        }
+        async fn on_run_end(&self, _: &str) -> Result<()> {
+            anyhow::bail!("end failed")
+        }
+    }
+
+    for fail_start in [false, true] {
+        let mut hooks = HookRegistry::new();
+        hooks.register(Arc::new(FailingHook { fail_start }));
+        let runtime = runtime_with(MockProvider::new(Script::AnswerOnly("ok"))).with_hooks(hooks);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut history = vec![Message::user("hi")];
+        let error = runtime
+            .run(
+                "sys",
+                &mut history,
+                &tx,
+                &CancellationToken::new(),
+                &SteeringQueue::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            if fail_start {
+                "start failed"
+            } else {
+                "end failed"
+            }
+        );
+        assert_eq!(terminal_event_kinds(&mut rx), ["run_failed"]);
+        assert_eq!(history.len(), if fail_start { 1 } else { 2 });
+    }
 }
 
 #[tokio::test]
@@ -1112,6 +1183,7 @@ async fn test_steering_skipped_tools_still_get_results() {
     assert_eq!(call_ids, vec!["a", "b", "c"]);
     assert_eq!(result_ids, call_ids, "every tool_call needs a tool_result");
     assert!(results[0].content.starts_with("appended:"));
+    assert_eq!(results[1].status, Some(crate::ToolStatus::Skipped));
     assert_eq!(results[1].content, SKIPPED_BY_STEERING);
     assert_eq!(results[2].content, SKIPPED_BY_STEERING);
 }
@@ -1140,9 +1212,8 @@ async fn test_truncated_tool_args_are_not_executed() {
 
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(CountingTool));
-    let runtime =
-        AgentRuntime::new(Arc::new(MockProvider::new(Script::TruncatedToolThenAnswer)))
-            .with_tools(tools);
+    let runtime = AgentRuntime::new(Arc::new(MockProvider::new(Script::TruncatedToolThenAnswer)))
+        .with_tools(tools);
 
     let mut messages = vec![Message::user("hi")];
     let events = drive(&runtime, &mut messages).await;
@@ -1219,6 +1290,11 @@ async fn test_cancel_interrupts_running_tool() {
     // 三个调用都有结果：被中断的 + 两个未执行的
     let results = messages[2].tool_results.as_ref().unwrap();
     assert_eq!(results.len(), 3);
+    assert!(
+        results
+            .iter()
+            .all(|r| r.status == Some(crate::ToolStatus::Cancelled))
+    );
     assert!(results.iter().all(|r| r.content == CANCELLED_BY_USER));
     assert_eq!(terminal_event_kinds(&mut rx), vec!["interrupted"]);
 }
@@ -1289,13 +1365,16 @@ async fn test_confirmation_gate_denies_tool() {
         args: r#"{"text":"x"}"#,
         answer: "ok",
     });
-    let gate =
-        crate::ConfirmationGate::new(vec!["append".to_string()], Arc::new(StrictApprover));
+    let gate = crate::ConfirmationGate::new(vec!["append".to_string()], Arc::new(StrictApprover));
     let runtime = runtime_with(provider).with_confirmation(gate);
 
     let mut messages = vec![Message::user("hi")];
     drive(&runtime, &mut messages).await;
 
+    assert_eq!(
+        messages[2].tool_results.as_ref().unwrap()[0].status,
+        Some(crate::ToolStatus::DeniedByUser)
+    );
     // 工具被用户拒绝，结果回传 Deny 文案，循环继续到最终答案
     assert!(
         messages[2].tool_results.as_ref().unwrap()[0]
@@ -1325,12 +1404,7 @@ async fn test_confirmation_allow_all_skips_reprompts() {
         }
     }
 
-    let provider = MockProvider::new(Script::ToolThenAnswer {
-        tool_id: "t1",
-        tool_name: "append",
-        args: r#"{"text":"x"}"#,
-        answer: "ok",
-    });
+    let provider = MockProvider::new(Script::ThreeToolsThenAnswer);
     let approver = Arc::new(AllowAllApprover {
         prompts: AtomicUsize::new(0),
     });
@@ -1346,6 +1420,13 @@ async fn test_confirmation_allow_all_skips_reprompts() {
         "appended:x"
     );
     assert_eq!(approver.prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(messages[2].tool_results.as_ref().unwrap().len(), 3);
+
+    // Same runtime and session, fresh run. Each batch should prompt exactly once.
+    runtime.swap_provider(Arc::new(MockProvider::new(Script::ThreeToolsThenAnswer)));
+    messages.push(Message::user("again"));
+    drive(&runtime, &mut messages).await;
+    assert_eq!(approver.prompts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1488,6 +1569,7 @@ async fn test_no_retry_on_client_error() {
 fn test_elide_old_tool_results_keeps_recent_and_pairing() {
     let tool_msg = |id: &str, size: usize| Message {
         tool_results: Some(vec![ToolResult {
+            status: None,
             tool_call_id: id.to_string(),
             content: "x".repeat(size),
         }]),
@@ -1531,10 +1613,11 @@ fn test_elide_with_spill_is_reversible() {
     let store = dir.path().join("ctx");
     // 生产同款 spill 实现（main.rs 注入的就是它）
     let spill: SpillFn =
-        Arc::new(move |content: &str| baiji_tools::spill_to_store(&store, content));
+        Arc::new(move |content: &str| baiji_context::spill_to_store(&store, content));
     let original = "meaningful old tool output\n".repeat(80); // 2.2KB
     let tool_msg = |id: &str, content: String| Message {
         tool_results: Some(vec![ToolResult {
+            status: None,
             tool_call_id: id.to_string(),
             content,
         }]),
@@ -1687,7 +1770,13 @@ async fn run_seq(
     let mut history = vec![Message::user("q")];
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let result = runtime
-        .run("sys", &mut history, &tx, &CancellationToken::new(), steering)
+        .run(
+            "sys",
+            &mut history,
+            &tx,
+            &CancellationToken::new(),
+            steering,
+        )
         .await;
     (result, history)
 }
@@ -1699,15 +1788,253 @@ fn append_tools() -> ToolRegistry {
 }
 
 #[tokio::test]
+async fn interleaved_call_fragments_are_joined_by_id_in_start_order() {
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![
+            StreamChunk::ToolCallStart {
+                id: "a".into(),
+                name: "append".into(),
+            },
+            StreamChunk::ToolCallArguments {
+                id: "a".into(),
+                arguments: r#"{"text":"#.into(),
+            },
+            StreamChunk::ToolCallStart {
+                id: "b".into(),
+                name: "append".into(),
+            },
+            StreamChunk::ToolCallArguments {
+                id: "b".into(),
+                arguments: r#"{"text":"second"}"#.into(),
+            },
+            StreamChunk::ToolCallArguments {
+                id: "a".into(),
+                arguments: r#""first"}"#.into(),
+            },
+            StreamChunk::Done,
+        ],
+        text("complete"),
+    ]));
+    let (answer, messages) = run_seq(provider, append_tools(), &SteeringQueue::new()).await;
+    assert_eq!(answer.unwrap(), "complete");
+    let results = messages[2].tool_results.as_ref().unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| (r.tool_call_id.as_str(), r.content.as_str()))
+            .collect::<Vec<_>>(),
+        [("a", "appended:first"), ("b", "appended:second")]
+    );
+}
+
+#[tokio::test]
+async fn truncated_tool_header_is_not_a_parameterless_call() {
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![
+            StreamChunk::ToolCallStart {
+                id: "call".into(),
+                name: "append".into(),
+            },
+            StreamChunk::Stop(StopReason::MaxTokens),
+            StreamChunk::Done,
+        ],
+        text("recovered"),
+    ]));
+    let (answer, history) = run_seq(provider, append_tools(), &SteeringQueue::new()).await;
+    assert_eq!(answer.unwrap(), "recovered");
+    let result = &history[2].tool_results.as_ref().unwrap()[0];
+    assert!(result.content.contains("NOT executed"));
+    assert_eq!(result.tool_call_id, "call");
+}
+
+#[tokio::test]
+async fn invalid_stream_identity_never_reaches_the_scheduler() {
+    let start = StreamChunk::ToolCallStart {
+        id: "a".into(),
+        name: "append".into(),
+    };
+    for invalid in [
+        start.clone(),
+        StreamChunk::ToolCallArguments {
+            id: "unknown".into(),
+            arguments: "{}".into(),
+        },
+    ] {
+        let provider = Arc::new(SeqProvider::new(vec![
+            vec![start.clone(), invalid, StreamChunk::Done],
+            text("bad"),
+        ]));
+        let (answer, messages) = run_seq(provider, append_tools(), &SteeringQueue::new()).await;
+        assert!(answer.is_err());
+        assert_eq!(messages.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn retry_after_reasoning_discards_the_failed_attempt() {
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![
+            StreamChunk::Reasoning("obsolete".into()),
+            StreamChunk::Error("overloaded_error".into()),
+        ],
+        text("success"),
+    ]));
+    let runtime = AgentRuntime::new(provider).with_retry(1, 1, 1);
+    let mut messages = vec![Message::user("hi")];
+    let events = drive(&runtime, &mut messages).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::StreamRestarted))
+            .count(),
+        1
+    );
+    assert_eq!(messages.last().unwrap().content, "success");
+}
+
+#[tokio::test]
+async fn empty_continuation_is_retried_with_the_confirmed_prefix() {
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![
+            StreamChunk::Content("first".into()),
+            StreamChunk::Stop(StopReason::MaxTokens),
+            StreamChunk::Done,
+        ],
+        vec![StreamChunk::Done],
+        text("second"),
+    ]));
+    let (answer, history) =
+        run_seq(provider.clone(), ToolRegistry::new(), &SteeringQueue::new()).await;
+    assert_eq!(answer.unwrap(), "firstsecond");
+    assert_eq!(history.len(), 2);
+    let requests = provider.requests.lock().unwrap();
+    assert!(
+        requests[2]
+            .iter()
+            .any(|message| message.role == Role::Assistant && message.content == "first")
+    );
+}
+
+#[tokio::test]
+async fn exhausted_continuation_stream_includes_the_persisted_marker() {
+    let provider = Arc::new(SeqProvider::new(vec![vec![
+        StreamChunk::Content("first".into()),
+        StreamChunk::Stop(StopReason::MaxTokens),
+        StreamChunk::Done,
+    ]]));
+    let runtime = AgentRuntime::new(provider).with_limits(1, 1024);
+    let mut history = vec![Message::user("q")];
+    let output = drive(&runtime, &mut history)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { text } => Some(text),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(output.contains("max_tokens=1024"));
+    assert_eq!(output, history.last().unwrap().content);
+}
+
+#[tokio::test]
+async fn cancellation_during_backoff_stops_before_the_next_request() {
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![
+            StreamChunk::Content("old".into()),
+            StreamChunk::Error("overloaded_error".into()),
+        ],
+        text("must not run"),
+    ]));
+    let runtime = AgentRuntime::new(provider.clone()).with_retry(2, 30_000, 30_000);
+    let mut history = vec![Message::user("q")];
+    let cancel = CancellationToken::new();
+    let steering = SteeringQueue::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let run = runtime.run("sys", &mut history, &tx, &cancel, &steering);
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|e| matches!(e, AgentEvent::StreamRestarted))
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(history.len(), 1);
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::Interrupted)));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn retry_never_executes_tools_left_in_the_abandoned_attempt() {
+    let mut failed = call("a", "append", r#"{"text":"wrong"}"#);
+    failed.pop();
+    failed.push(StreamChunk::Error("overloaded_error".into()));
+    let provider = Arc::new(SeqProvider::new(vec![failed, text("done")]));
+    let runtime = AgentRuntime::new(provider)
+        .with_tools(append_tools())
+        .with_retry(1, 1, 1);
+    let mut history = vec![Message::user("q")];
+    let events = drive(&runtime, &mut history).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolStarted { .. }))
+    );
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].content, "done");
+}
+
+#[tokio::test]
+async fn retry_during_continuation_restores_the_confirmed_prefix() {
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![
+            StreamChunk::Content("begin".into()),
+            StreamChunk::Stop(baiji_ai::StopReason::MaxTokens),
+            StreamChunk::Done,
+        ],
+        vec![
+            StreamChunk::Content("discard".into()),
+            StreamChunk::Error("overloaded_error".into()),
+        ],
+        text("end"),
+    ]));
+    let runtime = AgentRuntime::new(provider).with_retry(1, 1, 1);
+    let mut messages = vec![Message::user("question")];
+    let mut shown = String::new();
+    for event in drive(&runtime, &mut messages).await {
+        match event {
+            AgentEvent::StreamRestarted => shown.clear(),
+            AgentEvent::TextDelta { text } => shown.push_str(&text),
+            _ => {}
+        }
+    }
+    assert_eq!(shown, "beginend");
+    assert_eq!(messages.last().unwrap().content, shown);
+}
+
+#[tokio::test]
 async fn test_empty_response_retries_with_request_copy_notice() {
     let provider = Arc::new(SeqProvider::new(vec![vec![StreamChunk::Done], text("ok")]));
-    let (answer, history) = run_seq(provider.clone(), ToolRegistry::new(), &SteeringQueue::new()).await;
+    let (answer, history) =
+        run_seq(provider.clone(), ToolRegistry::new(), &SteeringQueue::new()).await;
     assert_eq!(answer.unwrap(), "ok");
     // 历史干净：只有 user + 最终 assistant
     assert_eq!(history.len(), 2);
     let requests = provider.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    assert!(requests[1].last().unwrap().content.contains("previous response was empty"));
+    assert!(
+        requests[1]
+            .last()
+            .unwrap()
+            .content
+            .contains("previous response was empty")
+    );
 }
 
 #[tokio::test]
@@ -1715,7 +2042,10 @@ async fn test_empty_response_gives_up_after_retry_budget() {
     let provider = Arc::new(SeqProvider::new(vec![vec![StreamChunk::Done]; 5]));
     let (answer, _) = run_seq(provider.clone(), ToolRegistry::new(), &SteeringQueue::new()).await;
     assert!(answer.is_err());
-    assert_eq!(provider.requests.lock().unwrap().len(), 1 + MAX_EMPTY_RETRIES as usize);
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
+        1 + MAX_EMPTY_RETRIES as usize
+    );
 }
 
 #[tokio::test]
@@ -1728,7 +2058,8 @@ async fn test_truncated_final_answer_auto_continues_into_one_message() {
         ],
         text(" part two."),
     ]));
-    let (answer, history) = run_seq(provider.clone(), ToolRegistry::new(), &SteeringQueue::new()).await;
+    let (answer, history) =
+        run_seq(provider.clone(), ToolRegistry::new(), &SteeringQueue::new()).await;
     let answer = answer.unwrap();
     assert_eq!(answer, "part one, part two.");
     assert!(!answer.contains("被截断"));
@@ -1739,13 +2070,19 @@ async fn test_truncated_final_answer_auto_continues_into_one_message() {
     let n = second.len();
     assert_eq!(second[n - 2].role, Role::Assistant);
     assert_eq!(second[n - 2].content, "part one,");
-    assert!(second[n - 1].content.contains("cut off by the output token limit"));
+    assert!(
+        second[n - 1]
+            .content
+            .contains("cut off by the output token limit")
+    );
 }
 
 #[tokio::test]
 async fn test_text_markup_tool_call_is_recovered_and_executed() {
     let provider = Arc::new(SeqProvider::new(vec![
-        text("Appending.\n<invoke name=\"append\">\n<parameter name=\"text\">hi</parameter>\n</invoke>"),
+        text(
+            "Appending.\n<invoke name=\"append\">\n<parameter name=\"text\">hi</parameter>\n</invoke>",
+        ),
         text("done"),
     ]));
     let (answer, history) = run_seq(provider, append_tools(), &SteeringQueue::new()).await;
@@ -1767,7 +2104,13 @@ async fn test_unparseable_markup_asks_to_reissue_without_polluting_history() {
     assert_eq!(answer.unwrap(), "fixed answer");
     assert_eq!(history.len(), 2, "garbled turn stays out of history");
     let requests = provider.requests.lock().unwrap();
-    assert!(requests[1].last().unwrap().content.contains("could not be parsed"));
+    assert!(
+        requests[1]
+            .last()
+            .unwrap()
+            .content
+            .contains("could not be parsed")
+    );
 }
 
 #[tokio::test]
@@ -1786,7 +2129,11 @@ async fn test_tool_name_alias_resolved_and_unknown_gets_suggestion() {
         .map(|r| r.content.as_str())
         .collect();
     assert_eq!(results[0], "appended:a");
-    assert!(results[1].contains("Did you mean 'append'"), "{}", results[1]);
+    assert!(
+        results[1].contains("Did you mean 'append'"),
+        "{}",
+        results[1]
+    );
 }
 
 #[tokio::test]
@@ -1806,7 +2153,11 @@ async fn test_tool_args_coerced_by_schema() {
             }})
         }
         async fn execute(&self, args: serde_json::Value) -> Result<ToolOutput> {
-            Ok(ToolOutput::ok(format!("{:?}/{:?}", args["on"].as_bool(), args["n"].as_i64())))
+            Ok(ToolOutput::ok(format!(
+                "{:?}/{:?}",
+                args["on"].as_bool(),
+                args["n"].as_i64()
+            )))
         }
     }
     let mut tools = ToolRegistry::new();
@@ -1873,7 +2224,13 @@ async fn test_partial_answer_survives_error_during_continuation() {
     let mut history = vec![Message::user("q")];
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let result = runtime
-        .run("sys", &mut history, &tx, &CancellationToken::new(), &SteeringQueue::new())
+        .run(
+            "sys",
+            &mut history,
+            &tx,
+            &CancellationToken::new(),
+            &SteeringQueue::new(),
+        )
         .await;
     assert!(result.is_err());
     // 已流出的半截回答带截断标记保留在历史里
@@ -1885,7 +2242,9 @@ async fn test_partial_answer_survives_error_during_continuation() {
 #[tokio::test]
 async fn test_recovered_markup_replaces_streamed_text_for_the_ui() {
     let provider = Arc::new(SeqProvider::new(vec![
-        text("Appending.\n<invoke name=\"append\">\n<parameter name=\"text\">hi</parameter>\n</invoke>"),
+        text(
+            "Appending.\n<invoke name=\"append\">\n<parameter name=\"text\">hi</parameter>\n</invoke>",
+        ),
         text("done"),
     ]));
     let runtime = AgentRuntime::new(provider).with_tools(append_tools());
@@ -1900,7 +2259,9 @@ async fn test_recovered_markup_replaces_streamed_text_for_the_ui() {
         &events[restart + 1],
         AgentEvent::TextDelta { text } if text == "Appending."
     ));
-    assert!(matches!(&events[restart + 2], AgentEvent::ToolStarted { name, .. } if name == "append"));
+    assert!(
+        matches!(&events[restart + 2], AgentEvent::ToolStarted { name, .. } if name == "append")
+    );
 }
 
 #[tokio::test]
@@ -1932,4 +2293,624 @@ async fn test_recovered_markup_value_ending_in_inline_code_is_exact() {
         history[2].tool_results.as_ref().unwrap()[0].content,
         "appended:run `cargo test`"
     );
+}
+
+#[tokio::test]
+async fn parallel_limit_preserves_pairing_and_does_not_start_cancelled_queue() {
+    #[derive(Default)]
+    struct Tracker {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl AgentTool for Tracker {
+        fn name(&self) -> &str {
+            "probe"
+        }
+        fn description(&self) -> &str {
+            "probe"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn parallel(&self) -> bool {
+            true
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<ToolOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let n = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(n, Ordering::SeqCst);
+            let id = args["id"].as_u64().unwrap();
+            tokio::time::sleep(Duration::from_millis(if id == 0 { 25 } else { 1 })).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ToolOutput::ok(id.to_string()))
+        }
+    }
+    let tracker = Arc::new(Tracker::default());
+    let mut tools = ToolRegistry::new();
+    tools.register(tracker.clone());
+    let runtime = AgentRuntime::new(Arc::new(MockProvider::new(Script::AnswerOnly("ok"))))
+        .with_tools(tools)
+        .with_parallel_limit(2);
+    let calls: Vec<_> = (0..9)
+        .map(|i| baiji_ai::ToolCall {
+            id: i.to_string(),
+            name: "probe".into(),
+            arguments: serde_json::json!({"id":i}),
+        })
+        .collect();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = RunContext {
+        events: &tx,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::default(),
+        max_turns: 24,
+    };
+    let results = runtime
+        .schedule_tools(&calls, &Default::default(), None, &run)
+        .await;
+    assert_eq!(tracker.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(results.len(), calls.len());
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(result.tool_call_id, i.to_string());
+        assert_eq!(result.content, i.to_string());
+    }
+    run.cancel.cancel();
+    let skipped = runtime
+        .schedule_tools(&calls, &Default::default(), None, &run)
+        .await;
+    assert_eq!(tracker.calls.load(Ordering::SeqCst), calls.len());
+    assert_eq!(skipped.len(), calls.len());
+    assert!(
+        skipped
+            .iter()
+            .all(|result| result.content == CANCELLED_BY_USER)
+    );
+}
+
+fn batch_call(id: &str, name: &str) -> baiji_ai::ToolCall {
+    baiji_ai::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: serde_json::json!({"prompt":"synthetic task"}),
+    }
+}
+
+#[tokio::test]
+async fn mixed_batches_parallelize_runs_without_crossing_serial_or_approval_steps() {
+    #[derive(Default)]
+    struct State {
+        active: AtomicUsize,
+        step: AtomicUsize,
+        peaks: [AtomicUsize; 3],
+    }
+    struct Probe(&'static str, Arc<State>);
+    #[async_trait]
+    impl AgentTool for Probe {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "synthetic"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn parallel(&self) -> bool {
+            self.0 != "serial"
+        }
+        async fn execute(&self, _: serde_json::Value) -> Result<ToolOutput> {
+            let state = &self.1;
+            if self.0 == "independent" {
+                let step = state.step.load(Ordering::SeqCst);
+                let active = state.active.fetch_add(1, Ordering::SeqCst) + 1;
+                state.peaks[step].fetch_max(active, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                assert_eq!(state.step.load(Ordering::SeqCst), step);
+                state.active.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                assert_eq!(state.active.load(Ordering::SeqCst), 0);
+                let step = state.step.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(self.0, ["serial", "manual"][step]);
+                tokio::task::yield_now().await;
+            }
+            Ok(ToolOutput::ok(self.0))
+        }
+    }
+    let state = Arc::new(State::default());
+    let mut tools = ToolRegistry::new();
+    for name in ["independent", "serial", "manual"] {
+        tools.register(Arc::new(Probe(name, state.clone())));
+    }
+    let runtime = AgentRuntime::new(Arc::new(SeqProvider::new(vec![])))
+        .with_tools(tools)
+        .with_parallel_limit(2);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = RunContext {
+        events: &tx,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::new(vec!["manual".into()], Arc::new(crate::AutoApprover)),
+        max_turns: 1,
+    };
+    let names = [
+        "independent",
+        "independent",
+        "serial",
+        "independent",
+        "independent",
+        "functions.manual",
+        "independent",
+        "independent",
+    ];
+    let calls: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| batch_call(&i.to_string(), name))
+        .collect();
+    let output = runtime
+        .schedule_tools(&calls, &Default::default(), None, &run)
+        .await;
+    assert_eq!(state.step.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        state.peaks.each_ref().map(|n| n.load(Ordering::SeqCst)),
+        [2, 2, 2]
+    );
+    assert!(
+        output
+            .iter()
+            .zip(&calls)
+            .all(|(out, call)| out.tool_call_id == call.id
+                && out.status == Some(crate::ToolStatus::Success))
+    );
+}
+
+#[tokio::test]
+async fn saturated_subagents_do_not_block_independent_work_or_ignore_steering() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = slots.acquire().await.unwrap();
+    let provider = Arc::new(SeqProvider::new(vec![text("unexpected")]));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(
+        crate::SubagentTool::new(provider.clone(), vec![]).with_slots(slots.clone()),
+    ));
+    let overlap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tools.register(Arc::new(BarrierProbe {
+        name: "independent",
+        barrier: Arc::new(tokio::sync::Barrier::new(1)),
+        overlap: overlap.clone(),
+        parallel: true,
+        wait_ms: 200,
+    }));
+    let runtime = AgentRuntime::new(provider.clone())
+        .with_tools(tools)
+        .with_parallel_limit(2);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = RunContext {
+        events: &tx,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::default(),
+        max_turns: 1,
+    };
+    let calls = [
+        batch_call("a", "task"),
+        batch_call("b", "task"),
+        batch_call("c", "independent"),
+    ];
+    let invalid = Default::default();
+    let future = runtime.schedule_tools(&calls, &invalid, None, &run);
+    tokio::pin!(future);
+    assert!(futures::poll!(&mut future).is_pending());
+    assert!(
+        overlap.load(Ordering::SeqCst),
+        "ready read starved behind waiting tasks"
+    );
+    run.steering.push("change direction");
+    let results = tokio::time::timeout(Duration::from_secs(1), future)
+        .await
+        .expect("queued calls must wake up");
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r.tool_call_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert!(
+        results[..2]
+            .iter()
+            .all(|r| r.status == Some(crate::ToolStatus::Skipped))
+    );
+    assert_eq!(results[2].status, Some(crate::ToolStatus::Success));
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .all(|e| !matches!(e,AgentEvent::ToolStarted{name,..} if name=="task"))
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+    drop(held);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn steering_before_the_first_serial_call_prevents_its_execution() {
+    let runtime = AgentRuntime::new(Arc::new(SeqProvider::new(vec![]))).with_tools(append_tools());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = RunContext {
+        events: &tx,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::default(),
+        max_turns: 1,
+    };
+    run.steering.push("reconsider");
+    let out = runtime
+        .schedule_tools(
+            &[batch_call("a", "append")],
+            &Default::default(),
+            None,
+            &run,
+        )
+        .await;
+    assert_eq!(out[0].status, Some(crate::ToolStatus::Skipped));
+    assert!(rx.try_recv().is_err());
+}
+
+fn task_runtime(
+    provider: Arc<SeqProvider>,
+    slots: Arc<tokio::sync::Semaphore>,
+    retries: u32,
+) -> AgentRuntime {
+    let parent = AgentRuntime::new(provider).with_retry(retries, 30_000, 30_000);
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(
+        crate::SubagentTool::from_runtime(&parent, vec![]).with_slots(slots),
+    ));
+    parent.with_tools(tools)
+}
+
+#[tokio::test]
+async fn cancellation_releases_the_shared_slot_to_another_parent() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let first = Arc::new(SeqProvider::new(vec![vec![StreamChunk::Error(
+        "overloaded_error".into(),
+    )]]));
+    let second = Arc::new(SeqProvider::new(vec![text("other session")]));
+    let a = task_runtime(first.clone(), slots.clone(), 1);
+    let b = task_runtime(second.clone(), slots.clone(), 0);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let run_a = RunContext {
+        events: &tx,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::default(),
+        max_turns: 1,
+    };
+    let run_b = RunContext {
+        events: &tx,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::default(),
+        max_turns: 1,
+    };
+    let calls_a = [batch_call("a1", "task"), batch_call("a2", "task")];
+    let calls_b = [batch_call("b", "task")];
+    let valid = Default::default();
+    let pending_a = a.schedule_tools(&calls_a, &valid, None, &run_a);
+    let pending_b = b.schedule_tools(&calls_b, &valid, None, &run_b);
+    tokio::pin!(pending_a, pending_b);
+    assert!(futures::poll!(&mut pending_a).is_pending());
+    assert_eq!(first.requests.lock().unwrap().len(), 1);
+    assert_eq!(slots.available_permits(), 0);
+    assert!(futures::poll!(&mut pending_b).is_pending());
+    assert!(second.requests.lock().unwrap().is_empty());
+    run_a.cancel.cancel();
+    let (out_a, out_b) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(pending_a, pending_b)
+    })
+    .await
+    .unwrap();
+    assert_eq!(out_a.len(), 2);
+    assert!(
+        out_a
+            .iter()
+            .all(|r| r.status == Some(crate::ToolStatus::Cancelled))
+    );
+    assert_eq!(out_b[0].content, "other session");
+    assert_eq!(first.requests.lock().unwrap().len(), 1);
+    assert_eq!(second.requests.lock().unwrap().len(), 1);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn subagent_failure_respects_parent_retry_policy_and_releases_its_permit() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![StreamChunk::Error("overloaded_error".into())],
+        text("second task"),
+    ]));
+    let runtime = task_runtime(provider.clone(), slots.clone(), 0);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = RunContext {
+        events: &tx,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::default(),
+        max_turns: 1,
+    };
+    let results = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.schedule_tools(
+            &[batch_call("one", "task"), batch_call("two", "task")],
+            &Default::default(),
+            None,
+            &run,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(results[0].status, Some(crate::ToolStatus::Failed));
+    assert_eq!(results[1].content, "second task");
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn single_slot_runtime_observes_steering_while_waiting_for_quota() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = slots.acquire().await.unwrap();
+    let provider = Arc::new(SeqProvider::new(vec![text("not expected")]));
+    let runtime = task_runtime(provider.clone(), slots.clone(), 0).with_parallel_limit(1);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = RunContext {
+        events: &tx,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::default(),
+        max_turns: 1,
+    };
+    let mut bad = batch_call("invalid", "task");
+    bad.arguments = serde_json::json!({});
+    let calls = [bad, batch_call("waiting", "task")];
+    let valid = Default::default();
+    let work = runtime.schedule_tools(&calls, &valid, None, &run);
+    tokio::pin!(work);
+    assert!(futures::poll!(&mut work).is_pending());
+    run.steering.push("new instruction");
+    let results = tokio::time::timeout(Duration::from_secs(1), work)
+        .await
+        .unwrap();
+    assert_eq!(results[0].status, Some(crate::ToolStatus::Failed));
+    assert_eq!(results[1].status, Some(crate::ToolStatus::Skipped));
+    assert!(provider.requests.lock().unwrap().is_empty());
+    drop(held);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn traces_classify_retries_and_exclude_message_content() {
+    let trace = RecordingTelemetry::new();
+    let provider = Arc::new(FlakyProvider {
+        status: 429,
+        failures: 1,
+        calls: AtomicUsize::new(0),
+    });
+    let runtime = AgentRuntime::new(provider).with_telemetry(trace.shared());
+    let mut history = vec![Message::user("private prompt")];
+    drive(&runtime, &mut history).await;
+    let log = trace.log();
+    assert!(log.spans.iter().all(|s| s.ended));
+    let attempts: Vec<_> = log
+        .spans
+        .iter()
+        .filter(|s| s.name == "model.request")
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].error.as_deref(), Some("rate_limit"));
+    assert!(
+        attempts[0]
+            .attributes
+            .contains(&("http_status".into(), AttrValue::Uint(429)))
+    );
+    assert!(
+        attempts[1]
+            .attributes
+            .iter()
+            .any(|(key, _)| key == "first_text_ms")
+    );
+    assert_eq!(log.events.len(), 1);
+    assert_eq!(log.events[0].name, "model.retry");
+    assert!(
+        log.events[0]
+            .attributes
+            .contains(&("delay_ms".into(), AttrValue::Uint(1)))
+    );
+    let debug = format!("{log:?}");
+    assert!(!debug.contains("private prompt") && !debug.contains("full answer"));
+}
+
+#[tokio::test]
+async fn error_and_empty_response_end_all_spans_without_recording_error_bodies() {
+    for (frame, expected) in [
+        (
+            vec![StreamChunk::Error("synthetic-hidden-secret".into())],
+            "provider",
+        ),
+        (vec![StreamChunk::Done], "empty_response"),
+    ] {
+        let trace = RecordingTelemetry::new();
+        let runtime = AgentRuntime::new(Arc::new(SeqProvider::new(vec![frame])))
+            .with_limits(1, 2048)
+            .with_telemetry(trace.shared());
+        let mut history = vec![Message::user("sensitive input")];
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = runtime
+            .run(
+                "system",
+                &mut history,
+                &tx,
+                &CancellationToken::new(),
+                &SteeringQueue::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error_kind(&err), expected);
+        let log = trace.log();
+        assert!(log.spans.iter().all(|s| s.ended));
+        assert!(
+            log.spans
+                .iter()
+                .filter(|s| s.name.starts_with("agent."))
+                .all(|s| s.error.as_deref() == Some(expected))
+        );
+        assert!(!format!("{log:?}").contains("synthetic-hidden-secret"));
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_run_closes_active_spans_even_in_retry_backoff() {
+    let trace = RecordingTelemetry::new();
+    let provider = Arc::new(SeqProvider::new(vec![vec![StreamChunk::Error(
+        "overloaded_error".into(),
+    )]]));
+    let runtime = AgentRuntime::new(provider)
+        .with_retry(2, 30000, 30000)
+        .with_telemetry(trace.shared());
+    let mut history = vec![Message::user("q")];
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let steering = SteeringQueue::new();
+    {
+        let run = runtime.run("sys", &mut history, &tx, &cancel, &steering);
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+    }
+    let log = trace.log();
+    assert!(log.spans.iter().all(|s| s.ended));
+    assert_eq!(
+        log.spans
+            .iter()
+            .filter(|s| s
+                .attributes
+                .contains(&("status".into(), "abandoned".into())))
+            .count(),
+        2
+    );
+}
+
+struct DirectAgent(Arc<AtomicUsize>);
+#[async_trait]
+impl AgentTool for DirectAgent {
+    // 名称恰好与可选的只读工具相同。权限仍取决于实际注册的类型。
+    fn name(&self) -> &str {
+        "webfetch"
+    }
+    fn description(&self) -> &str {
+        "synthetic external tool"
+    }
+    fn is_external_agent(&self) -> bool {
+        true
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object"})
+    }
+    async fn execute(&self, _: serde_json::Value) -> Result<ToolOutput> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::ok("direct result"))
+    }
+}
+
+#[tokio::test]
+async fn direct_agent_requires_registered_identity_and_obeys_hooks_and_plan() {
+    struct Block;
+    #[async_trait]
+    impl crate::Hook for Block {
+        fn name(&self) -> &str {
+            "block"
+        }
+        async fn on_tool_call(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<crate::HookDecision> {
+            Ok(crate::HookDecision::Deny("blocked".to_owned()))
+        }
+    }
+    let invoked = Arc::new(AtomicUsize::new(0));
+    let mut tools = append_tools();
+    tools.register(Arc::new(DirectAgent(invoked.clone())));
+    let mut hooks = HookRegistry::new();
+    hooks.register(Arc::new(Block));
+    let provider = Arc::new(SeqProvider::new(vec![]));
+    let runtime = AgentRuntime::new(provider.clone())
+        .with_tools(tools)
+        .with_hooks(hooks);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    for name in ["append", "functions.webfetch", "missing"] {
+        assert!(
+            runtime
+                .execute_external_agent(name, "task", &tx, &cancel)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        runtime
+            .execute_external_agent("webfetch", "task", &tx, &cancel)
+            .await
+            .unwrap(),
+        crate::ToolStatus::DeniedByHook
+    );
+    runtime.set_plan_mode(true);
+    assert!(
+        !runtime
+            .request_tool_definitions()
+            .iter()
+            .any(|t| t.name == "webfetch")
+    );
+    assert_eq!(
+        runtime
+            .execute_external_agent("webfetch", "task", &tx, &cancel)
+            .await
+            .unwrap(),
+        crate::ToolStatus::DeniedByPolicy
+    );
+    assert_eq!(invoked.load(Ordering::SeqCst), 0);
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn switching_to_plan_during_confirmation_blocks_a_pending_tool() {
+    struct Wait(tokio::sync::Notify);
+    #[async_trait]
+    impl crate::Approver for Wait {
+        async fn confirm(
+            &self,
+            _: crate::ConfirmationRequest,
+            _: &CancellationToken,
+        ) -> crate::ConfirmationDecision {
+            self.0.notified().await;
+            crate::ConfirmationDecision::Allow
+        }
+    }
+    let invoked = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(DirectAgent(invoked.clone())));
+    let approver = Arc::new(Wait(Default::default()));
+    let gate = ConfirmationGate::new(vec!["webfetch".into()], approver.clone());
+    let runtime = AgentRuntime::new(Arc::new(SeqProvider::new(vec![])))
+        .with_tools(tools)
+        .with_confirmation(gate);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let command = runtime.execute_external_agent("webfetch", "pending", &tx, &cancel);
+    tokio::pin!(command);
+    assert!(futures::poll!(&mut command).is_pending());
+    runtime.set_plan_mode(true);
+    approver.0.notify_one();
+    assert_eq!(command.await.unwrap(), crate::ToolStatus::DeniedByPolicy);
+    assert_eq!(invoked.load(Ordering::SeqCst), 0);
 }

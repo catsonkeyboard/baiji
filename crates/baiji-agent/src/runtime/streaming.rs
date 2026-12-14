@@ -1,54 +1,157 @@
 //! streaming：LLM 流式调用与重试（AgentRuntime 的流式子层）。
 //! stream_with_retry / stream_llm_response 与 TurnResponse 从 mod.rs 拆出。
 
+use crate::EventSink;
 use crate::event::AgentEvent;
 use crate::runtime::helpers::retry_delay;
-use crate::runtime::AgentRuntime;
+use crate::runtime::{AgentRuntime, RunError, error_kind};
 use anyhow::Result;
-use baiji_ai::{ChatRequest, ReasoningBlock, StopReason, StreamChunk, ToolCall, TokenUsage};
+use baiji_ai::{ChatRequest, ReasoningBlock, StopReason, StreamChunk, TokenUsage, ToolCall};
+use baiji_telemetry::{TraceSpan, attrs};
 use futures::StreamExt;
-use std::collections::HashSet;
-use tokio::sync::mpsc::UnboundedSender;
+use std::collections::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+
+/// 同一轮工具调用可以交错输出，工具的执行与结果顺序始终采用开始事件的顺序。
+#[derive(Default)]
+struct PendingCalls {
+    order: Vec<(String, String, String)>,
+    positions: HashMap<String, usize>,
+}
+
+impl PendingCalls {
+    fn start(&mut self, id: String, name: String) -> Result<()> {
+        anyhow::ensure!(
+            !id.trim().is_empty() && !name.trim().is_empty(),
+            RunError::InvalidStream("missing streamed tool identity")
+        );
+        anyhow::ensure!(
+            self.positions
+                .insert(id.clone(), self.order.len())
+                .is_none(),
+            RunError::InvalidStream("duplicate streamed tool id")
+        );
+        self.order.push((id, name, String::new()));
+        Ok(())
+    }
+
+    fn append(&mut self, id: &str, fragment: &str) -> Result<()> {
+        let index =
+            self.positions.get(id).copied().ok_or_else(|| {
+                RunError::InvalidStream("arguments for an unknown streamed tool id")
+            })?;
+        self.order[index].2.push_str(fragment);
+        Ok(())
+    }
+
+    fn finish(self, stop: Option<&StopReason>) -> (Vec<ToolCall>, HashSet<String>) {
+        let mut invalid = HashSet::new();
+        let calls = self
+            .order
+            .into_iter()
+            .map(|(id, name, args)| {
+                let arguments = if args.trim().is_empty() {
+                    // 上限处只有调用头时，不能把尚未来得及传输的参数当成合法空对象。
+                    if stop == Some(&StopReason::MaxTokens) {
+                        invalid.insert(id.clone());
+                    }
+                    serde_json::json!({})
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&args) {
+                        Ok(value) if value.is_object() => value,
+                        _ => {
+                            // 历史需保留合法对象。调度器为此 ID 返回错误结果，不执行工具。
+                            invalid.insert(id.clone());
+                            serde_json::json!({})
+                        }
+                    }
+                };
+                ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }
+            })
+            .collect();
+        (calls, invalid)
+    }
+}
+
+/// 重试/修复仅作废本次请求已经流出的内容，之前完成的续写段仍属于当前答案。
+pub(super) async fn reset_stream(events: &dyn EventSink, confirmed: &str) {
+    events.emit(AgentEvent::StreamRestarted).await;
+    if !confirmed.is_empty() {
+        events
+            .emit(AgentEvent::TextDelta {
+                text: confirmed.to_owned(),
+            })
+            .await;
+    }
+}
 
 impl AgentRuntime {
     /// 流式 LLM 调用，瞬时错误自动重试（指数退避）
     pub(super) async fn stream_with_retry(
         &self,
-        request: ChatRequest,
-        events: &UnboundedSender<AgentEvent>,
+        request: impl Fn() -> ChatRequest,
+        confirmed: &str,
+        events: &dyn EventSink,
         cancel: &CancellationToken,
     ) -> Result<Option<TurnResponse>> {
         let mut attempt: u32 = 0;
         loop {
-            let mut streamed_text = false;
+            let mut streamed = false;
+            let span = TraceSpan::start(self.telemetry.as_ref(), "model.request", || {
+                attrs(&[("attempt", (u64::from(attempt) + 1).into())])
+            });
             match self
-                .stream_llm_response(request.clone(), events, cancel, &mut streamed_text)
+                .stream_llm_response(request(), events, cancel, &mut streamed, &span)
                 .await
             {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    span.finish(if response.is_some() {
+                        "completed"
+                    } else {
+                        "cancelled"
+                    });
+                    return Ok(response);
+                }
                 Err(e) => {
-                    // 按状态码 / 传输层错误类型判定（不再对错误文本做子串匹配）
-                    if !baiji_ai::is_transient_error(&e) || attempt >= self.max_retries {
+                    let failure = baiji_ai::classify_error(&e);
+                    let kind = error_kind(&e);
+                    span.set_attribute("retryable", failure.retryable().into());
+                    if let Some(status) = failure.http_status {
+                        span.set_attribute("http_status", u64::from(status).into());
+                    }
+                    if !failure.retryable() || attempt >= self.policy.max_retries {
+                        span.fail(kind);
                         return Err(e);
                     }
                     // 已经流出的半截回答作废：通知 UI 清掉，否则重试后文本会出现两遍
-                    if streamed_text {
-                        events.send(AgentEvent::StreamRestarted).ok();
+                    if streamed {
+                        reset_stream(events, confirmed).await;
                     }
                     let delay = retry_delay(
-                        self.retry_base_delay,
+                        self.policy.retry_base_delay,
                         attempt,
-                        self.retry_max_delay,
-                        baiji_ai::retry_after(&e),
+                        self.policy.retry_max_delay,
+                        failure.retry_after,
                     );
+                    span.event(self.telemetry.as_ref(), "model.retry", || {
+                        attrs(&[
+                            ("attempt", (u64::from(attempt) + 1).into()),
+                            ("error.kind", kind.into()),
+                            ("delay_ms", (delay.as_millis() as u64).into()),
+                            ("stream_reset", streamed.into()),
+                        ])
+                    });
+                    span.fail(kind);
                     warn!(
-                        "LLM call failed (attempt {}/{}): {}; retrying in {:?}",
-                        attempt + 1,
-                        self.max_retries,
-                        e,
-                        delay
+                        kind,
+                        attempt = attempt + 1,
+                        ?delay,
+                        "model request failed, retrying"
                     );
                     tokio::select! {
                         biased;
@@ -66,44 +169,25 @@ impl AgentRuntime {
     pub(super) async fn stream_llm_response(
         &self,
         request: ChatRequest,
-        events: &UnboundedSender<AgentEvent>,
+        events: &dyn EventSink,
         cancel: &CancellationToken,
-        streamed_text: &mut bool,
+        streamed: &mut bool,
+        span: &TraceSpan,
     ) -> Result<Option<TurnResponse>> {
-        let mut stream = self.provider().chat_stream(request).await?;
+        let provider = self.provider();
+        let started = std::time::Instant::now();
+        let mut stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            stream = provider.chat_stream(request) => stream?,
+        };
         let mut text = String::new();
-        let mut tool_calls: Vec<ToolCall> = Vec::new();
-        let mut invalid_args: HashSet<String> = HashSet::new();
+        let mut pending = PendingCalls::default();
         let mut stop: Option<StopReason> = None;
         let mut usage: Option<TokenUsage> = None;
         // 思考内容：thinking 累积当前块，遇到签名（Anthropic）即封块
         let mut thinking = String::new();
         let mut reasoning: Vec<ReasoningBlock> = Vec::new();
-        // (id, name, accumulated_args_json)
-        let mut current_tool: Option<(String, String, String)> = None;
-
-        // 收尾一个工具调用：空参数 = 无参工具（合法）；非空但解析失败 = 无效，标记后不执行
-        let mut finish_tool = |(id, name, args): (String, String, String),
-                               tool_calls: &mut Vec<ToolCall>| {
-            let arguments = if args.trim().is_empty() {
-                serde_json::json!({})
-            } else {
-                match serde_json::from_str::<serde_json::Value>(&args) {
-                    Ok(value) if value.is_object() => value,
-                    _ => {
-                        invalid_args.insert(id.clone());
-                        // 历史里仍须是合法对象，否则下一次请求会被 API 拒绝
-                        serde_json::json!({})
-                    }
-                }
-            };
-            tool_calls.push(ToolCall {
-                id,
-                name,
-                arguments,
-            });
-        };
-
         loop {
             tokio::select! {
                 biased;
@@ -115,27 +199,25 @@ impl AgentRuntime {
                         // 文本增量始终是文本（工具参数走 ToolCallArguments）
                         Some(Ok(StreamChunk::Content(t))) => {
                             if !t.is_empty() {
+                                if text.is_empty() {
+                                    span.set_attribute("first_text_ms",(started.elapsed().as_millis() as u64).into());
+                                }
                                 text.push_str(&t);
-                                *streamed_text = true;
-                                events.send(AgentEvent::TextDelta { text: t }).ok();
+                                *streamed = true;
+                                events.emit(AgentEvent::TextDelta { text: t }).await;
                             }
                         }
                         Some(Ok(StreamChunk::ToolCallStart { id, name })) => {
-                            // 结束上一个工具调用
-                            if let Some(prev) = current_tool.take() {
-                                finish_tool(prev, &mut tool_calls);
-                            }
-                            current_tool = Some((id, name, String::new()));
+                            pending.start(id, name)?;
                         }
-                        Some(Ok(StreamChunk::ToolCallArguments { id: _, arguments })) => {
-                            if let Some((_, _, args)) = current_tool.as_mut() {
-                                args.push_str(&arguments);
-                            }
+                        Some(Ok(StreamChunk::ToolCallArguments { id, arguments })) => {
+                            pending.append(&id, &arguments)?;
                         }
                         Some(Ok(StreamChunk::Stop(reason))) => stop = Some(reason),
                         Some(Ok(StreamChunk::Reasoning(t))) => {
+                            *streamed |= !t.is_empty();
                             thinking.push_str(&t);
-                            events.send(AgentEvent::ReasoningDelta { text: t }).ok();
+                            events.emit(AgentEvent::ReasoningDelta { text: t }).await;
                         }
                         Some(Ok(StreamChunk::ReasoningSignature(signature))) => {
                             reasoning.push(ReasoningBlock {
@@ -162,12 +244,7 @@ impl AgentRuntime {
                             });
                         }
                         Some(Ok(StreamChunk::Usage(u))) => usage = Some(u),
-                        Some(Ok(StreamChunk::Done)) | None => {
-                            if let Some(last) = current_tool.take() {
-                                finish_tool(last, &mut tool_calls);
-                            }
-                            break;
-                        }
+                        Some(Ok(StreamChunk::Done)) | None => break,
                         Some(Ok(StreamChunk::Error(e))) => {
                             return Err(anyhow::anyhow!("Stream error: {}", e));
                         }
@@ -177,6 +254,7 @@ impl AgentRuntime {
             }
         }
 
+        let (tool_calls, invalid_args) = pending.finish(stop.as_ref());
         if !thinking.is_empty() {
             reasoning.push(ReasoningBlock {
                 text: thinking,
@@ -186,16 +264,25 @@ impl AgentRuntime {
             });
         }
         if let Some(usage) = usage {
+            for (key, value) in [
+                ("input_tokens", usage.input_tokens),
+                ("output_tokens", usage.output_tokens),
+                ("cache_read_tokens", usage.cache_read_tokens),
+                ("cache_write_tokens", usage.cache_write_tokens),
+            ] {
+                span.set_attribute(key, u64::from(value).into());
+            }
             events
-                .send(AgentEvent::UsageReported {
+                .emit(AgentEvent::UsageReported {
                     input_tokens: usage.input_tokens,
                     output_tokens: usage.output_tokens,
                 })
-                .ok();
+                .await;
         }
 
         Ok(Some(TurnResponse {
-            context_tokens: usage.map(|u| (u.input_tokens + u.output_tokens) as usize),
+            context_tokens: usage
+                .map(|u| (u.input_tokens as usize).saturating_add(u.output_tokens as usize)),
             reasoning: (!reasoning.is_empty()).then_some(reasoning),
             content: text,
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
@@ -216,4 +303,3 @@ pub(super) struct TurnResponse {
     pub(super) invalid_args: HashSet<String>,
     pub(super) stop: Option<StopReason>,
 }
-

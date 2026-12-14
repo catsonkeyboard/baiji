@@ -139,10 +139,7 @@ pub(crate) fn resolve_tool_name(name: &str, tools: &ToolRegistry) -> Result<Stri
         .unwrap_or(trimmed);
     let names = tools.names();
     // 去前缀、大小写不敏感
-    if let Some(found) = names
-        .iter()
-        .find(|n| n.eq_ignore_ascii_case(stripped))
-    {
+    if let Some(found) = names.iter().find(|n| n.eq_ignore_ascii_case(stripped)) {
         return Ok(found.to_string());
     }
     let lowered = stripped.to_ascii_lowercase().replace('-', "_");
@@ -319,7 +316,16 @@ mod tests {
 
     fn registry() -> ToolRegistry {
         let mut r = ToolRegistry::new();
-        for name in ["read", "write", "edit", "bash", "grep", "find", "ls", "mcp__gh__search"] {
+        for name in [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "grep",
+            "find",
+            "ls",
+            "mcp__gh__search",
+        ] {
             r.register(Arc::new(Named(name)));
         }
         r
@@ -419,7 +425,10 @@ mod tests {
         );
         assert_eq!(coerce_args(&schema, Value::Null), json!({}));
         // 无 schema 信息时不动
-        assert_eq!(coerce_args(&json!({}), json!({"x": "1"})), json!({"x": "1"}));
+        assert_eq!(
+            coerce_args(&json!({}), json!({"x": "1"})),
+            json!({"x": "1"})
+        );
     }
 
     #[test]
@@ -461,9 +470,13 @@ mod tests {
         ));
         // 代码块里的示例不算
         let fenced = "Format:\n```xml\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>\n```";
-        assert!(matches!(recover_text_tool_calls(fenced, &r), TextToolRecovery::None));
+        assert!(matches!(
+            recover_text_tool_calls(fenced, &r),
+            TextToolRecovery::None
+        ));
         // 未注册的工具：不执行，按不可解析处理
-        let unknown = "<invoke name=\"deploy\">\n<parameter name=\"env\">prod</parameter>\n</invoke>";
+        let unknown =
+            "<invoke name=\"deploy\">\n<parameter name=\"env\">prod</parameter>\n</invoke>";
         assert!(matches!(
             recover_text_tool_calls(unknown, &r),
             TextToolRecovery::Unparseable(_)

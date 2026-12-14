@@ -14,31 +14,29 @@
 //!   └─ 新增消息（assistant/tool/steering）回写 `messages`
 //! ```
 
-use crate::confirmation::{ConfirmationDecision, ConfirmationGate, ConfirmationRequest};
+use crate::EventSink;
+use crate::confirmation::ConfirmationGate;
 use crate::event::AgentEvent;
-use crate::runtime::helpers::{
-    CANCELLED_BY_USER, SKIPPED_BY_STEERING, SpillFn, commit, elide_old_tool_results,
-    invalid_args_message, rough_token_estimate, steer_last_user, sync_new_messages,
-    user_input_of,
-};
 use crate::hooks::HookRegistry;
 use crate::queue::SteeringQueue;
-use crate::tool::{ToolOutput, ToolRegistry};
+use crate::runtime::helpers::{
+    SpillFn, WorkingHistory, commit, elide_old_tool_results, steer_last_user, user_input_of,
+};
+use crate::tool::ToolRegistry;
 use anyhow::Result;
-use baiji_ai::{ChatRequest, Message, Provider, Role, StopReason, ToolCall, ToolResult};
-use baiji_telemetry::{AttrValue, NoopTelemetry, Telemetry, attrs};
+use baiji_ai::{ChatRequest, Message, Provider, Role, StopReason};
+use baiji_telemetry::{AttrValue, NoopTelemetry, Telemetry, TraceSpan, attrs};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+mod executor;
 mod helpers;
 mod markup;
 mod repair;
+mod scheduler;
 mod streaming;
-
-pub(crate) use repair::{coerce_args, resolve_tool_name};
 
 /// 连续空响应最多重试次数（之后报错）
 const MAX_EMPTY_RETRIES: u32 = 3;
@@ -55,30 +53,94 @@ token limit. Continue exactly where you left off — do not repeat anything alre
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoopEnd {
     Completed,
-    /// 用户取消；`Interrupted` 已在循环内发出
+    /// 用户取消，统一由 run 发出终结事件。
     Interrupted,
+}
+
+/// 保留面向用户的错误说明。遥测只记录稳定分类。
+#[derive(Debug)]
+pub enum RunError {
+    TurnLimit(u32),
+    NoBudget,
+    EmptyResponse,
+    Hook(anyhow::Error),
+    InvalidStream(&'static str),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TurnLimit(limit) => write!(f, "达到最大迭代次数 ({limit})"),
+            Self::NoBudget => f.write_str("turn budget exhausted"),
+            Self::EmptyResponse => f.write_str("LLM 返回了空响应"),
+            Self::Hook(err) => std::fmt::Display::fmt(err, f),
+            Self::InvalidStream(msg) => f.write_str(msg),
+        }
+    }
+}
+impl std::error::Error for RunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Hook(error) => error.source(),
+            _ => None,
+        }
+    }
+}
+
+pub fn error_kind(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<RunError>() {
+        Some(RunError::TurnLimit(_) | RunError::NoBudget) => "turn_limit",
+        Some(RunError::EmptyResponse) => "empty_response",
+        Some(RunError::Hook(_)) => "hook",
+        Some(RunError::InvalidStream(_)) => "protocol",
+        None => baiji_ai::classify_error(error).kind.as_str(),
+    }
+}
+
+/// 每次 run 独享的执行上下文；同一运行的多轮工具调用共享审批记录。
+struct RunContext<'a> {
+    events: &'a dyn EventSink,
+    cancel: &'a CancellationToken,
+    steering: &'a SteeringQueue,
+    confirmation: ConfirmationGate,
+    max_turns: u32,
+}
+
+/// 可传给子运行时的执行配置，不包含会话、审批状态和工具注册表。
+#[derive(Clone)]
+pub(crate) struct ExecutionPolicy {
+    parallel_limit: usize,
+    max_retries: u32,
+    retry_base_delay: Duration,
+    retry_max_delay: Duration,
+    spill: Option<SpillFn>,
+}
+
+impl Default for ExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            parallel_limit: 8,
+            max_retries: 2,
+            retry_base_delay: Duration::from_millis(500),
+            retry_max_delay: Duration::from_millis(30_000),
+            spill: None,
+        }
+    }
 }
 
 /// Agent 运行时
 pub struct AgentRuntime {
     /// 可热替换的 Provider（TUI 内切换厂商/端点时 swap）
-    provider: Arc<std::sync::RwLock<Arc<dyn Provider>>>,
+    model: crate::ModelHandle,
     tools: ToolRegistry,
     hooks: HookRegistry,
     confirmation: ConfirmationGate,
-    telemetry: Arc<dyn Telemetry>,
+    pub(crate) telemetry: Arc<dyn Telemetry>,
     /// 最大 LLM 轮次
     max_turns: u32,
-    /// 传给 LLM 的 max_tokens
-    max_tokens: u32,
+    pub(crate) policy: ExecutionPolicy,
     /// 运行中上下文预算（token；0 = 不限）。单个长轮次内超出时就地精简旧工具结果
     context_budget: std::sync::atomic::AtomicUsize,
-    /// 瞬时错误重试次数
-    max_retries: u32,
-    /// 指数退避基距（base × 2^attempt）
-    retry_base_delay: Duration,
-    /// 单次退避上限（服务端 Retry-After 同样受约束）
-    retry_max_delay: Duration,
     /// verbosity steer：向请求内最后一条 user 消息追加恒定"简洁作答"指令
     /// （请求级注入，不改会话历史；参考 lean-ctx，输出 token 实测可省约三分之一）
     verbosity_steer: bool,
@@ -88,10 +150,6 @@ pub struct AgentRuntime {
     /// 计划模式（只读规划态；AtomicBool 支持运行中热切换）。
     /// 开启后：发给模型的工具定义过滤为只读白名单，白名单外的调用直接拒绝
     plan_mode: std::sync::atomic::AtomicBool,
-    /// spill 能力（可选）：运行中就地精简旧工具结果时，原文写入 ctx store
-    /// 返回句柄（可逆）。闭包注入而非依赖 baiji-tools——agent 在依赖图上
-    /// 位于 tools 之下，直接依赖会成环
-    spill: Option<SpillFn>,
 }
 
 /// 计划模式（只读规划态）可用的工具白名单。
@@ -99,28 +157,37 @@ pub struct AgentRuntime {
 /// （其工具集本身已是只读子集）。白名单外的工具（write/edit/bash 及全部
 /// MCP 工具）在计划模式下：定义不发给模型，模型经历史发起的调用直接拒绝。
 pub const PLAN_MODE_ALLOWED_TOOLS: &[&str] = &[
-    "read", "grep", "find", "ls", "search", "imports", "expand", "task", "todo", "memory", "skill",
-    "now", "webfetch", "websearch", "recall",
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "search",
+    "imports",
+    "expand",
+    "task",
+    "todo",
+    "memory",
+    "skill",
+    "now",
+    "webfetch",
+    "websearch",
+    "recall",
 ];
 
 impl AgentRuntime {
     pub fn new(provider: Arc<dyn Provider>) -> Self {
         Self {
-            provider: Arc::new(std::sync::RwLock::new(provider)),
+            model: crate::ModelHandle::new(provider),
             tools: ToolRegistry::new(),
             hooks: HookRegistry::new(),
             confirmation: ConfirmationGate::default(),
             telemetry: Arc::new(NoopTelemetry),
             max_turns: 24,
-            max_tokens: 8192,
+            policy: ExecutionPolicy::default(),
             context_budget: std::sync::atomic::AtomicUsize::new(0),
-            max_retries: 2,
-            retry_base_delay: Duration::from_millis(500),
-            retry_max_delay: Duration::from_millis(30_000),
             verbosity_steer: false,
             thinking: std::sync::RwLock::new(None),
             plan_mode: std::sync::atomic::AtomicBool::new(false),
-            spill: None,
         }
     }
 
@@ -146,8 +213,8 @@ impl AgentRuntime {
     }
 
     /// 单次 LLM 响应的输出上限（对应配置 `max_tokens`）
-    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
-        self.max_tokens = max_tokens.max(1);
+    pub fn with_max_tokens(self, max_tokens: u32) -> Self {
+        self.model.set_requested_tokens(max_tokens);
         self
     }
 
@@ -191,38 +258,48 @@ impl AgentRuntime {
         self.plan_mode.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// 发给模型的工具定义：计划模式下只保留只读白名单（模型看不到写工具，
-    /// 执行路径另有拒绝兜底）
+    /// 计划模式同时约束定义和执行。即使外部代理与未启用的只读工具同名也不能放行。
+    fn tool_allowed(&self, name: &str) -> bool {
+        !self.plan_mode()
+            || (PLAN_MODE_ALLOWED_TOOLS.contains(&name)
+                && self
+                    .tools
+                    .get(name)
+                    .is_some_and(|tool| !tool.is_external_agent()))
+    }
+
     fn request_tool_definitions(&self) -> Vec<baiji_ai::ToolDefinition> {
-        if self.plan_mode() {
-            self.tools
-                .definitions()
-                .into_iter()
-                .filter(|d| PLAN_MODE_ALLOWED_TOOLS.contains(&d.name.as_str()))
-                .collect()
-        } else {
-            self.tools.definitions()
-        }
+        self.tools
+            .tools()
+            .iter()
+            .filter(|tool| self.tool_allowed(tool.name()))
+            .map(|tool| tool.definition())
+            .collect()
     }
 
     /// 注入 spill 能力：运行中精简旧工具结果时原文可逆（ctx 句柄 + expand 取回）
     pub fn with_spill(mut self, spill: SpillFn) -> Self {
-        self.spill = Some(spill);
+        self.policy.spill = Some(spill);
         self
     }
 
     /// 瞬时错误重试策略（配置 `retry` 段）：次数 + 指数退避基距 + 单次上限
     pub fn with_retry(mut self, max_retries: u32, base_delay_ms: u64, max_delay_ms: u64) -> Self {
-        self.max_retries = max_retries;
-        self.retry_base_delay = Duration::from_millis(base_delay_ms.max(1));
-        self.retry_max_delay = Duration::from_millis(max_delay_ms.max(1));
+        self.policy.max_retries = max_retries;
+        self.policy.retry_base_delay = Duration::from_millis(base_delay_ms.max(1));
+        self.policy.retry_max_delay = Duration::from_millis(max_delay_ms.max(1));
+        self
+    }
+
+    /// 同一批次最多同时执行的工具数，1 表示只走串行路径。
+    pub fn with_parallel_limit(mut self, limit: usize) -> Self {
+        self.policy.parallel_limit = limit.max(1);
         self
     }
 
     pub fn with_limits(mut self, max_turns: u32, max_tokens: u32) -> Self {
         self.max_turns = max_turns;
-        self.max_tokens = max_tokens;
-        self
+        self.with_max_tokens(max_tokens)
     }
 
     /// 设置运行中的上下文预算（token）。可在热切换模型时调用。
@@ -231,8 +308,14 @@ impl AgentRuntime {
             .store(tokens, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// 当前运行中上下文预算（token；0 = 不限/未知，UI 不据此显示百分比）
+    pub fn context_budget(&self) -> usize {
+        self.context_budget
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn max_tokens(&self) -> u32 {
-        self.max_tokens
+        self.model.max_tokens()
     }
 
     pub fn tools(&self) -> &ToolRegistry {
@@ -241,12 +324,26 @@ impl AgentRuntime {
 
     /// 当前 Provider（克隆句柄）
     pub fn provider(&self) -> Arc<dyn Provider> {
-        self.provider.read().unwrap().clone()
+        self.model.provider()
     }
 
     /// 热切换 Provider（下一次 LLM 调用生效）
     pub fn swap_provider(&self, provider: Arc<dyn Provider>) {
-        *self.provider.write().unwrap() = provider;
+        let limits = baiji_ai::model_limits(provider.model(), None);
+        self.model.replace(provider, None, limits);
+    }
+
+    pub fn model_handle(&self) -> crate::ModelHandle {
+        self.model.clone()
+    }
+
+    pub fn set_model(
+        &self,
+        provider: Arc<dyn Provider>,
+        config: baiji_ai::ProviderConfig,
+        limits: baiji_ai::ModelLimits,
+    ) {
+        self.model.replace(provider, Some(config), limits);
     }
 
     /// 执行一次 Agent 运行。
@@ -259,68 +356,97 @@ impl AgentRuntime {
         &self,
         system_prompt: &str,
         messages: &mut Vec<Message>,
-        events: &UnboundedSender<AgentEvent>,
+        events: &dyn EventSink,
         cancel: &CancellationToken,
         steering: &SteeringQueue,
     ) -> Result<String> {
-        let history_len = messages.len();
+        self.run_with_turn_limit(system_prompt, messages, events, cancel, steering, None)
+            .await
+    }
 
-        self.hooks.run_start(&user_input_of(messages)).await?;
+    /// 本次接力的剩余轮次只影响这次运行，不改共享 Runtime 的原始上限。
+    pub async fn run_with_turn_limit(
+        &self,
+        system_prompt: &str,
+        messages: &mut Vec<Message>,
+        events: &dyn EventSink,
+        cancel: &CancellationToken,
+        steering: &SteeringQueue,
+        turn_limit: Option<u32>,
+    ) -> Result<String> {
         let provider = self.provider();
-        let run_span = self.telemetry.span(
-            "agent.run",
-            attrs(&[("model", AttrValue::from(provider.model().to_string()))]),
-        );
-
-        // 工作上下文 = system + 完整历史
-        let mut convo = vec![Message::system(system_prompt)];
-        convo.extend(messages.iter().cloned());
+        let run_span = TraceSpan::start(self.telemetry.as_ref(), "agent.run", || {
+            attrs(&[
+                ("model", AttrValue::from(provider.model())),
+                ("protocol", provider.protocol().as_str().into()),
+                (
+                    "turn_limit",
+                    u64::from(self.max_turns.min(turn_limit.unwrap_or(u32::MAX))).into(),
+                ),
+            ])
+        });
 
         let mut final_answer = String::new();
-        let result = self
-            .run_loop(&mut convo, events, cancel, steering, &mut final_answer)
+        let run = RunContext {
+            events,
+            cancel,
+            steering,
+            confirmation: self.confirmation.for_run(),
+            max_turns: self.max_turns.min(turn_limit.unwrap_or(u32::MAX)),
+        };
+        // 所有正常返回路径都只在这里提交一次终结事件，包含生命周期钩子失败。
+        let result = run_span
+            .scope(async {
+                self.hooks
+                    .run_start(&user_input_of(messages))
+                    .await
+                    .map_err(RunError::Hook)?;
+                let outcome = {
+                    let mut history = WorkingHistory::new(system_prompt, messages);
+                    self.run_loop(&mut history.convo, &run, &mut final_answer)
+                        .await
+                };
+                let cleanup = self.hooks.run_end(&final_answer).await;
+                // 保留执行错误，避免次生的收尾错误掩盖根因。
+                let end = outcome?;
+                cleanup.map_err(RunError::Hook)?;
+                Ok::<_, anyhow::Error>(end)
+            })
             .await;
 
-        // 无论成功、取消还是失败，新增消息只在此处回写一次（失败时保留部分进度）
-        sync_new_messages(&convo, history_len, messages);
-
-        match result {
+        let terminal = match &result {
             Ok(end) => {
-                self.hooks.run_end(&final_answer).await?;
-                run_span.end();
-                // 每次 run 恰好一个结束事件：取消时 run_loop 已发出 Interrupted，
-                // 再补 RunCompleted 会让 UI 把 Esc 后补发的新 run 当成已结束
-                if end == LoopEnd::Completed {
-                    events
-                        .send(AgentEvent::RunCompleted {
-                            answer: final_answer.clone(),
-                        })
-                        .ok();
+                run_span.finish(if matches!(end, LoopEnd::Interrupted) {
+                    "cancelled"
+                } else {
+                    "completed"
+                });
+                match end {
+                    LoopEnd::Completed => AgentEvent::RunCompleted {
+                        answer: final_answer.clone(),
+                    },
+                    LoopEnd::Interrupted => AgentEvent::Interrupted,
                 }
-                Ok(final_answer)
             }
-            Err(e) => {
-                self.hooks.run_end(&final_answer).await?;
-                run_span.end_with_error(&e.to_string());
-                events
-                    .send(AgentEvent::RunFailed {
-                        error: e.to_string(),
-                    })
-                    .ok();
-                Err(e)
+            Err(error) => {
+                run_span.fail(error_kind(error));
+                let error = error.to_string();
+                AgentEvent::RunFailed { error }
             }
-        }
+        };
+        events.emit(terminal).await;
+        result.map(|_| final_answer)
     }
 
     async fn run_loop(
         &self,
         convo: &mut Vec<Message>,
-        events: &UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-        steering: &SteeringQueue,
+        run: &RunContext<'_>,
         final_answer: &mut String,
     ) -> Result<LoopEnd> {
+        let (events, cancel, steering) = (run.events, run.cancel, run.steering);
         let mut turn: u32 = 0;
+        let mut estimate = baiji_context::TokenEstimate::default();
         // 补救用的请求后缀（仅进入下一次请求副本，不进历史）：空响应/信封解析失败提醒、
         // 截断续写的"半截回答 + 继续"
         let mut request_suffix: Vec<Message> = Vec::new();
@@ -332,75 +458,84 @@ impl AgentRuntime {
 
         loop {
             if cancel.is_cancelled() {
-                self.commit_partial_answer(convo, events, &mut partial_answer);
-                events.send(AgentEvent::Interrupted).ok();
+                self.commit_partial_answer(convo, events, &mut partial_answer)
+                    .await;
                 return Ok(LoopEnd::Interrupted);
             }
 
             turn += 1;
-            if turn > self.max_turns {
-                let msg = format!("达到最大迭代次数 ({})", self.max_turns);
-                warn!("{}", msg);
-                return Err(anyhow::anyhow!("{}", msg));
+            if turn > run.max_turns {
+                return Err(RunError::TurnLimit(run.max_turns).into());
             }
 
             // 注入 steering 消息（用户运行中的新指令）
             for msg in steering.drain() {
-                info!("Steering message: {}", msg);
-                commit(convo, events, Message::user(msg));
+                info!("Steering message received ({} bytes)", msg.len());
+                commit(convo, events, Message::user(msg)).await;
             }
 
-            self.hooks.turn_start(turn).await?;
-            events.send(AgentEvent::TurnStarted { turn }).ok();
-            let turn_span = self.telemetry.span(
-                "agent.turn",
-                attrs(&[("turn", AttrValue::Uint(turn as u64))]),
-            );
+            self.hooks.turn_start(turn).await.map_err(RunError::Hook)?;
+            events.emit(AgentEvent::TurnStarted { turn }).await;
+            let turn_span = TraceSpan::start(self.telemetry.as_ref(), "agent.turn", || {
+                attrs(&[("turn", AttrValue::Uint(turn as u64))])
+            });
 
             // LLM 流式调用（带重试）。verbosity steer 只注入请求副本，
             // 会话历史（convo / messages）不受影响，也不会被持久化
-            let mut request_messages = convo.clone();
-            if self.verbosity_steer {
-                steer_last_user(&mut request_messages);
-            }
-            request_messages.append(&mut request_suffix);
             // 轮次预算告急提醒（同样仅请求副本）：倒计时 2 轮起提示收尾，
             // 最后一轮强制"只作答不再调工具"——避免跑满预算直接报
             // "达到最大迭代次数"而拿不到任何结果（子代理尤其常见）
-            let remaining = self.max_turns.saturating_sub(turn);
+            let remaining = run.max_turns.saturating_sub(turn);
             if remaining == 1 {
-                request_messages.push(Message::user(
+                request_suffix.push(Message::user(
                     "[system notice] You have ONE turn left after this one before the hard turn \
                      limit. Wrap up now: finish the current step only, then prepare your final \
                      answer.",
                 ));
             } else if remaining == 0 {
-                request_messages.push(Message::user(
+                request_suffix.push(Message::user(
                     "[system notice] FINAL TURN — the turn limit is reached. Do NOT call any \
                      tools. Give your final answer NOW based on what you have gathered.",
                 ));
             }
-            let request = ChatRequest::new(request_messages)
-                .with_tools(self.request_tool_definitions())
-                .with_max_tokens(self.max_tokens)
-                .with_thinking(self.thinking());
-            let mut response = match self.stream_with_retry(request, events, cancel).await {
+            let suffix = std::mem::take(&mut request_suffix);
+            let tools = self.request_tool_definitions();
+            let max_tokens = self.max_tokens();
+            let thinking = self.thinking();
+            // 按实际请求次数才构造消息副本。重试复用同一轮的后缀和参数。
+            let request = || {
+                let mut messages = Vec::with_capacity(convo.len() + suffix.len());
+                messages.extend_from_slice(convo);
+                if self.verbosity_steer {
+                    steer_last_user(&mut messages);
+                }
+                messages.extend_from_slice(&suffix);
+                ChatRequest::new(messages)
+                    .with_tools(tools.clone())
+                    .with_max_tokens(max_tokens)
+                    .with_thinking(thinking)
+            };
+            let mut response = match turn_span
+                .scope(self.stream_with_retry(request, &partial_answer, events, cancel))
+                .await
+            {
                 Ok(Some(response)) => response,
                 Ok(None) => {
                     // 用户取消
-                    self.commit_partial_answer(convo, events, &mut partial_answer);
-                    events.send(AgentEvent::Interrupted).ok();
-                    turn_span.end();
+                    self.commit_partial_answer(convo, events, &mut partial_answer)
+                        .await;
+                    turn_span.finish("cancelled");
                     return Ok(LoopEnd::Interrupted);
                 }
                 Err(e) => {
-                    self.commit_partial_answer(convo, events, &mut partial_answer);
-                    turn_span.end();
+                    self.commit_partial_answer(convo, events, &mut partial_answer)
+                        .await;
+                    turn_span.fail(error_kind(&e));
                     return Err(e);
                 }
             };
             // 还有轮次可用于补救（最后一轮不再重试/续写，直接收尾）
-            let can_retry = turn < self.max_turns;
+            let can_retry = turn < run.max_turns;
 
             // 正文泄漏的工具调用信封（DSML invoke/parameter、to=functions.X {json}）：
             // 只在没有结构化调用时扫描，且只认已注册工具
@@ -410,16 +545,20 @@ impl AgentRuntime {
                         warn!(
                             "recovered {} tool call(s) written as text markup: {}",
                             calls.len(),
-                            calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+                            calls
+                                .iter()
+                                .map(|c| c.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         );
                         // 已流出的正文含信封原文：让 UI 清掉流式缓冲，换成去掉信封后的正文
-                        events.send(AgentEvent::StreamRestarted).ok();
+                        streaming::reset_stream(events, &partial_answer).await;
                         if !sanitized.trim().is_empty() {
                             events
-                                .send(AgentEvent::TextDelta {
+                                .emit(AgentEvent::TextDelta {
                                     text: sanitized.clone(),
                                 })
-                                .ok();
+                                .await;
                         }
                         response.content = sanitized;
                         response.tool_calls = Some(calls);
@@ -428,14 +567,16 @@ impl AgentRuntime {
                         if can_retry && markup_retries < MAX_MARKUP_RETRIES =>
                     {
                         markup_retries += 1;
-                        warn!("unparseable tool-call markup in text ({reason}); asking to re-issue");
-                        events.send(AgentEvent::StreamRestarted).ok();
+                        warn!(
+                            "unparseable tool-call markup in text ({reason}); asking to re-issue"
+                        );
+                        streaming::reset_stream(events, &partial_answer).await;
                         request_suffix = vec![
                             Message::assistant(response.content.clone()),
                             Message::user(markup::unparsed_markup_notice(&reason)),
                         ];
-                        events.send(AgentEvent::TurnFinished { turn }).ok();
-                        turn_span.end();
+                        events.emit(AgentEvent::TurnFinished { turn }).await;
+                        turn_span.finish("markup_retry");
                         continue;
                     }
                     _ => {}
@@ -450,112 +591,31 @@ impl AgentRuntime {
 
             match response.tool_calls {
                 Some(tool_calls) if !tool_calls.is_empty() => {
-                    // assistant 消息（含工具调用）+ 工具结果
-                    let mut tool_results = Vec::new();
-
-                    // 并行批次：本轮全部调用都是 parallel 工具（如多个 task
-                    // 子代理，各自独立上下文）时并发执行，结果按原顺序配对。
-                    // steering/取消只在批次级生效——已并发的兄弟调用无法
-                    // 中途跳过（并行语义的固有代价）
-                    // HITL 门控的调用不并发：审批一次只能裁决一个请求
-                    // （TUI 里新请求会顶掉未裁决的旧请求，并发即误拒）
-                    let all_parallel = tool_calls.len() > 1
-                        && tool_calls.iter().all(|c| {
-                            !response.invalid_args.contains(&c.id)
-                                && resolve_tool_name(&c.name, &self.tools).is_ok_and(|n| {
-                                    !self.confirmation.needs(&n)
-                                        && self.tools.get(&n).is_some_and(|t| t.parallel())
-                                })
-                        });
-                    if all_parallel {
-                        info!(
-                            "running {} parallel tool calls concurrently",
-                            tool_calls.len()
-                        );
-                        let outputs = futures::future::join_all(
-                            tool_calls
-                                .iter()
-                                .map(|tc| self.execute_tool_with_hooks(tc, events, cancel)),
-                        )
+                    let tool_results = turn_span
+                        .scope(self.schedule_tools(
+                            &tool_calls,
+                            &response.invalid_args,
+                            response.stop.as_ref(),
+                            run,
+                        ))
                         .await;
-                        for (tool_call, output) in tool_calls.iter().zip(outputs) {
-                            // 与串行路径同语义：工具级 Err 中止 run（is_error 走结果）
-                            let output = output?;
-                            tool_results.push(ToolResult {
-                                tool_call_id: tool_call.id.clone(),
-                                content: output.content.clone(),
-                            });
-                        }
-                        if !steering.is_empty() {
-                            info!("Steering detected after parallel batch");
-                        }
-                    } else {
-                        let mut skip_rest = false;
-                        for tool_call in &tool_calls {
-                            // 每个 tool_call 都必须有对应的 tool_result，
-                            // 否则严格的 API（如 Anthropic）会拒绝下一次请求
-                            if skip_rest || cancel.is_cancelled() {
-                                let reason = if cancel.is_cancelled() {
-                                    CANCELLED_BY_USER
-                                } else {
-                                    SKIPPED_BY_STEERING
-                                };
-                                tool_results.push(ToolResult {
-                                    tool_call_id: tool_call.id.clone(),
-                                    content: reason.to_string(),
-                                });
-                                continue;
-                            }
-
-                            // 参数 JSON 无效（多为触及 max_tokens 被截断）：绝不以 `{}` 执行，
-                            // 把原因告诉模型让它重试
-                            if response.invalid_args.contains(&tool_call.id) {
-                                let content = invalid_args_message(
-                                    &tool_call.name,
-                                    response.stop.as_ref(),
-                                    self.max_tokens,
-                                );
-                                warn!("tool '{}' not executed: {}", tool_call.name, content);
-                                events
-                                    .send(AgentEvent::ToolStarted {
-                                        id: tool_call.id.clone(),
-                                        name: tool_call.name.clone(),
-                                        args: tool_call.arguments.clone(),
-                                    })
-                                    .ok();
-                                events
-                                    .send(AgentEvent::ToolFinished {
-                                        id: tool_call.id.clone(),
-                                        name: tool_call.name.clone(),
-                                        output: content.clone(),
-                                        is_error: true,
-                                        duration_ms: 0,
-                                        original_bytes: None,
-                                        original_tokens: None,
-                                    })
-                                    .ok();
-                                tool_results.push(ToolResult {
-                                    tool_call_id: tool_call.id.clone(),
-                                    content,
-                                });
-                                continue;
-                            }
-
-                            let output = self
-                                .execute_tool_with_hooks(tool_call, events, cancel)
-                                .await?;
-                            tool_results.push(ToolResult {
-                                tool_call_id: tool_call.id.clone(),
-                                content: output.content.clone(),
-                            });
-
-                            // 每个工具执行后检查 steering：发现则跳过剩余工具
-                            if !steering.is_empty() {
-                                info!("Steering detected, skipping remaining tools");
-                                skip_rest = true;
-                            }
-                        }
-                    }
+                    turn_span.set_attribute("tool_calls", (tool_results.len() as u64).into());
+                    turn_span.set_attribute(
+                        "tool_errors",
+                        (tool_results
+                            .iter()
+                            .filter(|r| r.status.is_some_and(|s| s.is_error()))
+                            .count() as u64)
+                            .into(),
+                    );
+                    turn_span.set_attribute(
+                        "tool_denials",
+                        (tool_results
+                            .iter()
+                            .filter(|r| r.status.is_some_and(|s| s.is_denied()))
+                            .count() as u64)
+                            .into(),
+                    );
 
                     empty_retries = 0;
                     commit(
@@ -564,13 +624,14 @@ impl AgentRuntime {
                         Message {
                             role: Role::Assistant,
                             content: std::mem::take(&mut partial_answer) + &response.content,
-                            tool_calls: Some(tool_calls.clone()),
+                            tool_calls: Some(tool_calls),
                             tool_results: None,
                             // 思考模型要求在工具循环内回传（由各 provider 决定如何带上）
-                            reasoning: response.reasoning.clone(),
+                            reasoning: response.reasoning,
                             images: Vec::new(),
                         },
-                    );
+                    )
+                    .await;
                     commit(
                         convo,
                         events,
@@ -582,7 +643,8 @@ impl AgentRuntime {
                             reasoning: None,
                             images: Vec::new(),
                         },
-                    );
+                    )
+                    .await;
 
                     // 单个长轮次内上下文逼近窗口：就地精简旧的工具结果。
                     // （轮次之间的压缩由 Harness 负责，但它只在 run 开始前执行）
@@ -590,13 +652,18 @@ impl AgentRuntime {
                         .context_budget
                         .load(std::sync::atomic::Ordering::Relaxed);
                     if budget > 0 {
-                        let observed = response
-                            .context_tokens
-                            .unwrap_or(0)
-                            .max(rough_token_estimate(convo));
+                        // usage 覆盖至 assistant 调用为止，本轮刚产生的工具结果必须另计。
+                        let prefix = estimate.extend(&convo[..convo.len() - 1]);
+                        let observed = estimate.extend(convo).saturating_add(
+                            response
+                                .context_tokens
+                                .unwrap_or_default()
+                                .saturating_sub(prefix),
+                        );
                         if observed > budget {
-                            let freed = elide_old_tool_results(convo, self.spill.as_ref());
+                            let freed = elide_old_tool_results(convo, self.policy.spill.as_ref());
                             if freed > 0 {
+                                estimate.reset();
                                 warn!(
                                     "context ~{observed} tokens over budget {budget}: elided {freed} bytes of old tool results"
                                 );
@@ -604,26 +671,41 @@ impl AgentRuntime {
                         }
                     }
 
-                    events.send(AgentEvent::TurnFinished { turn }).ok();
-                    turn_span.end();
+                    events.emit(AgentEvent::TurnFinished { turn }).await;
+                    turn_span.finish(if cancel.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "tools"
+                    });
                     // 继续下一轮（新一轮开头注入 steering）
                 }
                 _ => {
                     // 无工具调用 — 最终答案
-                    if response.content.trim().is_empty() && partial_answer.is_empty() {
+                    if response.content.trim().is_empty() {
                         // 空响应（多见于工具结果之后、或只有 reasoning）：提醒后重试，
                         // 而不是让整个 run 失败
                         if can_retry && empty_retries < MAX_EMPTY_RETRIES {
                             empty_retries += 1;
                             warn!("empty LLM response (retry {empty_retries}/{MAX_EMPTY_RETRIES})");
-                            request_suffix = vec![Message::user(EMPTY_RESPONSE_NOTICE)];
-                            events.send(AgentEvent::TurnFinished { turn }).ok();
-                            turn_span.end();
+                            if !response.content.is_empty() || response.reasoning.is_some() {
+                                streaming::reset_stream(events, &partial_answer).await;
+                            }
+                            request_suffix = if partial_answer.is_empty() {
+                                vec![Message::user(EMPTY_RESPONSE_NOTICE)]
+                            } else {
+                                vec![
+                                    Message::assistant(partial_answer.clone()),
+                                    Message::user(CONTINUE_NOTICE),
+                                ]
+                            };
+                            events.emit(AgentEvent::TurnFinished { turn }).await;
+                            turn_span.finish("empty_retry");
                             continue;
                         }
-                        let msg = "LLM 返回了空响应";
-                        warn!("{}", msg);
-                        return Err(anyhow::anyhow!("{}", msg));
+                        self.commit_partial_answer(convo, events, &mut partial_answer)
+                            .await;
+                        turn_span.fail("empty_response");
+                        return Err(RunError::EmptyResponse.into());
                     }
                     empty_retries = 0;
                     let truncated = response.stop == Some(StopReason::MaxTokens);
@@ -634,30 +716,29 @@ impl AgentRuntime {
                         partial_answer.push_str(&response.content);
                         warn!(
                             "final answer truncated at max_tokens={}; auto-continuing ({continuations}/{MAX_CONTINUATIONS})",
-                            self.max_tokens
+                            self.max_tokens()
                         );
                         request_suffix = vec![
                             Message::assistant(partial_answer.clone()),
                             Message::user(CONTINUE_NOTICE),
                         ];
-                        events.send(AgentEvent::TurnFinished { turn }).ok();
-                        turn_span.end();
+                        events.emit(AgentEvent::TurnFinished { turn }).await;
+                        turn_span.finish("continuation");
                         continue;
                     }
                     let mut answer = std::mem::take(&mut partial_answer) + &response.content;
                     if truncated {
-                        warn!("final answer truncated at max_tokens={}", self.max_tokens);
+                        warn!("final answer truncated at max_tokens={}", self.max_tokens());
                         // 标记进入答案与历史：用户看到截断提示，
                         // 模型下一轮也能看到并从中断处续写
-                        answer.push_str(&format!(
-                            "\n\n[答案因 max_tokens={} 被截断 — 可发送\u{201c}继续\u{201d}获取剩余部分]",
-                            self.max_tokens
-                        ));
+                        let marker = self.truncation_marker();
+                        answer.push_str(&marker);
+                        events.emit(AgentEvent::TextDelta { text: marker }).await;
                     }
                     *final_answer = answer.clone();
-                    commit(convo, events, Message::assistant(answer));
-                    events.send(AgentEvent::TurnFinished { turn }).ok();
-                    turn_span.end();
+                    commit(convo, events, Message::assistant(answer)).await;
+                    events.emit(AgentEvent::TurnFinished { turn }).await;
+                    turn_span.finish("completed");
                     // 最终回答期间到达的 steering 留在队列里：由调用方（TUI）以新 run
                     // 提交——新 run 有完整轮次预算，答案也不会与下一段输出粘连
                     break;
@@ -668,225 +749,26 @@ impl AgentRuntime {
         Ok(LoopEnd::Completed)
     }
 
+    fn truncation_marker(&self) -> String {
+        format!(
+            "\n\n[答案因 max_tokens={} 被截断 — 可发送\u{201c}继续\u{201d}获取剩余部分]",
+            self.max_tokens()
+        )
+    }
+
     /// 截断续写途中被取消/出错：已流给用户的半截回答带截断标记落入历史，不丢
-    fn commit_partial_answer(
+    async fn commit_partial_answer(
         &self,
         convo: &mut Vec<Message>,
-        events: &UnboundedSender<AgentEvent>,
+        events: &dyn EventSink,
         partial_answer: &mut String,
     ) {
         if partial_answer.is_empty() {
             return;
         }
         let mut answer = std::mem::take(partial_answer);
-        answer.push_str(&format!(
-            "\n\n[答案因 max_tokens={} 被截断 — 可发送\u{201c}继续\u{201d}获取剩余部分]",
-            self.max_tokens
-        ));
-        commit(convo, events, Message::assistant(answer));
-    }
-
-    /// 工具执行 + hooks + HITL 确认 + 事件 + 遥测
-    async fn execute_tool_with_hooks(
-        &self,
-        tool_call: &ToolCall,
-        events: &UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> Result<ToolOutput> {
-        // 工具名修复（functions.read / read_file / Bash → read / bash）；未知名带建议回给模型
-        let resolved = match resolve_tool_name(&tool_call.name, &self.tools) {
-            Ok(resolved) => resolved,
-            Err(message) => {
-                warn!("unknown tool '{}'", tool_call.name);
-                events
-                    .send(AgentEvent::ToolStarted {
-                        id: tool_call.id.clone(),
-                        name: tool_call.name.clone(),
-                        args: tool_call.arguments.clone(),
-                    })
-                    .ok();
-                events
-                    .send(AgentEvent::ToolFinished {
-                        id: tool_call.id.clone(),
-                        name: tool_call.name.clone(),
-                        output: message.clone(),
-                        is_error: true,
-                        duration_ms: 0,
-                        original_bytes: None,
-                        original_tokens: None,
-                    })
-                    .ok();
-                return Ok(ToolOutput::err(message));
-            }
-        };
-        let name = resolved.as_str();
-        if name != tool_call.name {
-            info!("tool name '{}' resolved to '{name}'", tool_call.name);
-        }
-        // 按 schema 宽松纠正参数类型（"true" → true、"10" → 10）；hooks、确认框、
-        // 工具本体看到的都是纠正后的参数
-        let call_args = match self.tools.get(name) {
-            Some(tool) => coerce_args(&tool.parameters(), tool_call.arguments.clone()),
-            None => tool_call.arguments.clone(),
-        };
-        events
-            .send(AgentEvent::ToolStarted {
-                id: tool_call.id.clone(),
-                name: name.to_string(),
-                args: call_args.clone(),
-            })
-            .ok();
-
-        let started = std::time::Instant::now();
-        let tool_span = self.telemetry.span(
-            "agent.tool",
-            attrs(&[("name", AttrValue::from(name.to_string()))]),
-        );
-
-        // 计划模式门控：白名单外的工具不执行（定义已过滤，这里兜底历史里的
-        // 调用与热切换竞态），拒绝原因作为 is_error 结果回传给模型
-        if self.plan_mode() && !PLAN_MODE_ALLOWED_TOOLS.contains(&name) {
-            let output = ToolOutput::err(format!(
-                "[Plan mode] tool '{name}' is not allowed while planning — this session is \
-                 read-only. Explore with read/search/grep/task, then present your \
-                 implementation plan as the final answer; the user approves it before execution."
-            ));
-            tool_span.set_attribute("duration_ms", AttrValue::Uint(0));
-            tool_span.set_attribute("is_error", AttrValue::Bool(true));
-            tool_span.set_attribute("denied", AttrValue::from("plan_mode"));
-            tool_span.end();
-            events
-                .send(AgentEvent::ToolFinished {
-                    id: tool_call.id.clone(),
-                    name: name.to_string(),
-                    output: output.content.clone(),
-                    is_error: true,
-                    duration_ms: 0,
-                    original_bytes: None,
-                    original_tokens: None,
-                })
-                .ok();
-            return Ok(output);
-        }
-
-        // Hook 拦截/改写 + HITL 确认。
-        // hook 自身报错按拒绝处理（fail closed），而不是中止整个 run：
-        // 中止会丢掉本轮已执行工具的结果，留下不配对的 tool_use。
-        let decision = match self.hooks.tool_call(name, &call_args).await {
-            Ok(decision) => decision,
-            Err(e) => {
-                warn!("hook failed on tool '{}': {e}", name);
-                crate::HookDecision::Deny(format!("hook error: {e}"))
-            }
-        };
-        let output = match decision {
-            crate::HookDecision::Deny(reason) => {
-                warn!("Tool '{}' denied by hook: {}", name, reason);
-                ToolOutput::err(format!("[Denied by hook] {}", reason))
-            }
-            allowed => {
-                // 改写后的参数：人工确认看到的、工具执行的都是它
-                let args = match allowed {
-                    crate::HookDecision::Modify(new_args) => {
-                        info!("Tool '{}' arguments rewritten by hook", name);
-                        new_args
-                    }
-                    _ => call_args.clone(),
-                };
-                let denied = if self.confirmation.needs(name) {
-                    match self
-                        .confirmation
-                        .confirm(
-                            ConfirmationRequest {
-                                call_id: Some(tool_call.id.clone()),
-                                ..ConfirmationRequest::new(name, args.clone())
-                            },
-                            cancel,
-                        )
-                        .await
-                    {
-                        ConfirmationDecision::Deny(reason) => Some(reason),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                match denied {
-                    Some(reason) => {
-                        warn!("Tool '{}' denied by user: {}", name, reason);
-                        ToolOutput::err(format!("[Denied by user] {}", reason))
-                    }
-                    None => self.run_tool(name, &args, cancel).await,
-                }
-            }
-        };
-
-        let duration_ms = started.elapsed().as_millis() as u64;
-        tool_span.set_attribute("duration_ms", AttrValue::Uint(duration_ms));
-        tool_span.set_attribute("is_error", AttrValue::Bool(output.is_error));
-        tool_span.set_attribute(
-            "bytes_delivered",
-            AttrValue::Uint(output.content.len() as u64),
-        );
-        tool_span.set_attribute(
-            "tokens_delivered",
-            AttrValue::Uint(crate::estimate_text_tokens(&output.content) as u64),
-        );
-        if let Some(original) = output.original_bytes {
-            tool_span.set_attribute("bytes_original", AttrValue::Uint(original));
-            tool_span.set_attribute("bytes_saved", AttrValue::Uint(output.bytes_saved()));
-        }
-        if let Some(tokens) = output.original_tokens {
-            tool_span.set_attribute("tokens_original", AttrValue::Uint(tokens));
-            tool_span.set_attribute("tokens_saved", AttrValue::Uint(output.tokens_saved()));
-        }
-        tool_span.end();
-
-        // 结果流过 hooks（可改写，如脱敏）；hook 报错不丢结果
-        let output = match self.hooks.tool_result(name, output.clone()).await {
-            Ok(rewritten) => rewritten,
-            Err(e) => {
-                warn!("tool_result hook failed on '{}': {e}", name);
-                output
-            }
-        };
-
-        events
-            .send(AgentEvent::ToolFinished {
-                id: tool_call.id.clone(),
-                name: name.to_string(),
-                output: output.content.clone(),
-                is_error: output.is_error,
-                duration_ms,
-                original_bytes: output.original_bytes,
-                original_tokens: output.original_tokens,
-            })
-            .ok();
-
-        Ok(output)
-    }
-
-    /// 执行工具本体（查找 + 调用，错误包装为 ToolOutput）。
-    ///
-    /// 取消 = 丢弃工具的 future：bash 的进程组守卫会随之 SIGKILL 整个进程组，
-    /// 其它工具的 IO 在下一个 await 点停止。
-    async fn run_tool(
-        &self,
-        name: &str,
-        args: &serde_json::Value,
-        cancel: &CancellationToken,
-    ) -> ToolOutput {
-        let Some(tool) = self.tools.get(name) else {
-            return ToolOutput::err(format!("[Unknown tool: {}]", name));
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => ToolOutput::err(CANCELLED_BY_USER),
-            result = tool.execute(args.clone()) => match result {
-                Ok(output) => output,
-                Err(e) => ToolOutput::err(format!("[Tool error] {}", e)),
-            },
-        }
+        answer.push_str(&self.truncation_marker());
+        commit(convo, events, Message::assistant(answer)).await;
     }
 }
 

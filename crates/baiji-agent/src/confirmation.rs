@@ -116,6 +116,14 @@ impl Default for ConfirmationGate {
 }
 
 impl ConfirmationGate {
+    /// 复用审批策略，授权集合只属于新运行；并发运行不会互相清空或继承授权。
+    pub(crate) fn for_run(&self) -> Self {
+        Self {
+            granted_all: Default::default(),
+            ..self.clone()
+        }
+    }
+
     pub fn new(required: Vec<String>, approver: Arc<dyn Approver>) -> Self {
         Self {
             required: required.into_iter().collect(),
@@ -243,17 +251,23 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             verdict: ConfirmationDecision::Deny("no".into()),
         });
-        let gate = ConfirmationGate::new(vec!["bash".into()], approver.clone())
-            .with_auto_approve(Arc::new(|tool, args| {
-                tool == "bash" && command_of(args) == "ls"
-            }));
+        let gate = ConfirmationGate::new(vec!["bash".into()], approver.clone()).with_auto_approve(
+            Arc::new(|tool, args| tool == "bash" && command_of(args) == "ls"),
+        );
         let cancel = CancellationToken::new();
-        assert_eq!(gate.confirm(bash("ls"), &cancel).await, ConfirmationDecision::Allow);
+        assert_eq!(
+            gate.confirm(bash("ls"), &cancel).await,
+            ConfirmationDecision::Allow
+        );
         assert!(matches!(
             gate.confirm(bash("make"), &cancel).await,
             ConfirmationDecision::Deny(_)
         ));
-        assert_eq!(approver.seen.lock().unwrap().len(), 1, "only `make` prompted");
+        assert_eq!(
+            approver.seen.lock().unwrap().len(),
+            1,
+            "only `make` prompted"
+        );
     }
 
     #[tokio::test]
@@ -283,10 +297,16 @@ mod tests {
         {
             let seen = approver.seen.lock().unwrap();
             assert_eq!(seen.len(), 2, "escalated commands prompt every time");
-            assert_eq!(seen[0].reason.as_deref(), Some("discards uncommitted changes"));
+            assert_eq!(
+                seen[0].reason.as_deref(),
+                Some("discards uncommitted changes")
+            );
         }
         // 普通命令走 auto_approve，不弹窗
-        assert_eq!(gate.confirm(bash("ls"), &cancel).await, ConfirmationDecision::Allow);
+        assert_eq!(
+            gate.confirm(bash("ls"), &cancel).await,
+            ConfirmationDecision::Allow
+        );
         assert_eq!(approver.seen.lock().unwrap().len(), 2);
     }
 
@@ -300,7 +320,8 @@ mod tests {
         let gate = ConfirmationGate::new(vec!["write".into()], approver.clone())
             .with_escalation(Arc::new(|_, _| Some("risky".into())));
         assert_eq!(
-            gate.confirm(bash("git reset --hard"), &CancellationToken::new()).await,
+            gate.confirm(bash("git reset --hard"), &CancellationToken::new())
+                .await,
             ConfirmationDecision::Allow
         );
         assert_eq!(approver.calls.load(Ordering::SeqCst), 0);
@@ -311,7 +332,8 @@ mod tests {
         let gate = ConfirmationGate::default();
         assert!(!gate.needs("bash"));
         assert_eq!(
-            gate.confirm(request("bash"), &CancellationToken::new()).await,
+            gate.confirm(request("bash"), &CancellationToken::new())
+                .await,
             ConfirmationDecision::Allow
         );
     }
@@ -326,7 +348,8 @@ mod tests {
 
         assert!(gate.needs("bash"));
         assert_eq!(
-            gate.confirm(request("bash"), &CancellationToken::new()).await,
+            gate.confirm(request("bash"), &CancellationToken::new())
+                .await,
             ConfirmationDecision::Deny("too risky".to_string())
         );
         assert!(!gate.needs("read"));
@@ -355,12 +378,14 @@ mod tests {
 
         // 第一次询问 → AllowAll
         assert_eq!(
-            gate.confirm(request("bash"), &CancellationToken::new()).await,
+            gate.confirm(request("bash"), &CancellationToken::new())
+                .await,
             ConfirmationDecision::AllowAll
         );
         // 后续同名工具静默放行
         assert_eq!(
-            gate.confirm(request("bash"), &CancellationToken::new()).await,
+            gate.confirm(request("bash"), &CancellationToken::new())
+                .await,
             ConfirmationDecision::Allow
         );
         assert_eq!(approver.calls.load(Ordering::SeqCst), 1, "no re-prompt");

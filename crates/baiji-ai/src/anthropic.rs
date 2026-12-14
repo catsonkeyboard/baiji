@@ -962,6 +962,7 @@ mod tests {
             },
             Message {
                 tool_results: Some(vec![ToolResult {
+                    status: None,
                     tool_call_id: "t1".to_string(),
                     content: "match".to_string(),
                 }]),
@@ -1033,6 +1034,7 @@ mod tests {
             content: String::new(),
             tool_calls: None,
             tool_results: Some(vec![ToolResult {
+                status: None,
                 tool_call_id: "t1".to_string(),
                 content: "match".to_string(),
             }]),
@@ -1109,6 +1111,7 @@ mod tests {
                 content: String::new(),
                 tool_calls: None,
                 tool_results: Some(vec![ToolResult {
+                    status: None,
                     tool_call_id: "tu_1".to_string(),
                     content: "r".to_string(),
                 }]),
@@ -1171,6 +1174,7 @@ mod tests {
             content: String::new(),
             tool_calls: None,
             tool_results: Some(vec![ToolResult {
+                status: None,
                 tool_call_id: "tu_1".to_string(),
                 content: "a.rs:1:foo".to_string(),
             }]),
@@ -1470,6 +1474,7 @@ mod tests {
         };
         let result = |id: &str| Message {
             tool_results: Some(vec![ToolResult {
+                status: None,
                 tool_call_id: id.to_string(),
                 content: "ok".to_string(),
             }]),

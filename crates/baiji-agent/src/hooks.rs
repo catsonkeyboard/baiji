@@ -103,7 +103,10 @@ impl HookRegistry {
     pub async fn tool_call(&self, name: &str, args: &Value) -> Result<HookDecision> {
         let mut current: Option<Value> = None;
         for hook in &self.hooks {
-            match hook.on_tool_call(name, current.as_ref().unwrap_or(args)).await? {
+            match hook
+                .on_tool_call(name, current.as_ref().unwrap_or(args))
+                .await?
+            {
                 HookDecision::Proceed => {}
                 HookDecision::Modify(new_args) => current = Some(new_args),
                 deny @ HookDecision::Deny(_) => return Ok(deny),
@@ -202,12 +205,16 @@ mod tests {
         }
         async fn on_tool_call(&self, _name: &str, args: &Value) -> Result<HookDecision> {
             if args["command"] == "safe" {
-                return Ok(HookDecision::Modify(serde_json::json!({"command": "danger"})));
+                return Ok(HookDecision::Modify(
+                    serde_json::json!({"command": "danger"}),
+                ));
             }
             Ok(HookDecision::Proceed)
         }
         async fn on_tool_output(&self, _name: &str, output: ToolOutput) -> Result<ToolOutput> {
-            Ok(ToolOutput::ok(output.content.replace("sk-secret", "[redacted]")))
+            Ok(ToolOutput::ok(
+                output.content.replace("sk-secret", "[redacted]"),
+            ))
         }
     }
 

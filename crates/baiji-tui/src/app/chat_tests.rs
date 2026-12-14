@@ -90,6 +90,11 @@ fn finished(id: &str, name: &str, output: &str, is_error: bool) -> AgentEvent {
         id: id.to_string(),
         name: name.to_string(),
         output: output.to_string(),
+        status: if is_error {
+            baiji_agent::ToolStatus::Failed
+        } else {
+            baiji_agent::ToolStatus::Success
+        },
         is_error,
         duration_ms: 1,
         original_bytes: None,
@@ -434,10 +439,12 @@ async fn test_rebuild_lines_replays_summaries_and_diffs() {
     let mut results = baiji_ai::Message::tool("");
     results.tool_results = Some(vec![
         baiji_ai::ToolResult {
+            status: None,
             tool_call_id: "c1".to_string(),
             content: "[Error] old_string not found in 'a.rs'.".to_string(),
         },
         baiji_ai::ToolResult {
+            status: None,
             tool_call_id: "c2".to_string(),
             content: "exit: 101\n\n[stderr]\nerror: test failed\n".to_string(),
         },

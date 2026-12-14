@@ -10,16 +10,15 @@
 //!   name/description/tools/model/thinking/max_turns，正文即子代理系统提示。
 //!   调用方在 task 的 `agent` 参数里按名分发（[`AgentRole`] / [`SubagentRegistry`]）
 //! - 并行编排：`task` 声明 [`AgentTool::parallel`]——一轮里的多个 task 调用
-//!   由父 runtime 并发执行（join_all），结果按原顺序配对回传
+//!   由父 runtime 限流并发执行，结果按原顺序配对回传
 //! - 递归深度上限 1：子工具集构造时剔除 `task` 自身
 //! - 取消传播：父 runtime 在 `select!` 中 await 工具 future，Esc 取消时
 //!   future 被 drop，子代理的内部流随之中止（无额外机制）
 //! - 子代理失败（超轮次/LLM 错误）以 `is_error` 工具结果返回，不炸父 run
 //! - 已知简化：子代理事件不向父流转发（上下文隔离的代价）；Provider 按
-//!   角色构建后缓存，父级热切换不传播（重载角色可刷新）
+//!   角色构建后缓存，父级热切换时替换整份模型快照。
 
 use crate::AgentRuntime;
-use crate::event::AgentEvent;
 use crate::queue::SteeringQueue;
 use crate::tool::{AgentTool, ToolOutput, ToolRegistry};
 use baiji_ai::{Message, Provider, ThinkingLevel};
@@ -29,7 +28,15 @@ use tokio_util::sync::CancellationToken;
 
 /// 子代理默认可用的工具（只读集；写入类工具由装配方显式追加）
 pub const SUBAGENT_ALLOWED_TOOLS: &[&str] = &[
-    "read", "grep", "find", "ls", "search", "imports", "expand", "webfetch", "websearch",
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "search",
+    "imports",
+    "expand",
+    "webfetch",
+    "websearch",
     "recall",
 ];
 
@@ -160,15 +167,15 @@ pub fn parse_agent_role(content: &str, fallback_name: &str) -> Option<AgentRole>
 /// 分离 `---` 包裹的 frontmatter 与正文
 fn split_frontmatter(content: &str) -> (Option<String>, String) {
     let trimmed = content.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("---") {
-        if let Some(end) = rest.find("\n---") {
-            let frontmatter = rest[..end].trim().to_string();
-            let body = rest[end + 4..]
-                .trim_start_matches('-')
-                .trim_start()
-                .to_string();
-            return (Some(frontmatter), body);
-        }
+    if let Some(rest) = trimmed.strip_prefix("---")
+        && let Some(end) = rest.find("\n---")
+    {
+        let frontmatter = rest[..end].trim().to_string();
+        let body = rest[end + 4..]
+            .trim_start_matches('-')
+            .trim_start()
+            .to_string();
+        return (Some(frontmatter), body);
     }
     (None, content.to_string())
 }
@@ -233,20 +240,34 @@ impl SubagentRegistry {
 /// `task` 工具：独立上下文跑子任务，回传最终答案。
 /// 指定 `agent` 参数时按 [`AgentRole`] 分发（专属系统提示/工具集/模型/预算）
 pub struct SubagentTool {
-    provider: Arc<dyn Provider>,
+    model: crate::ModelHandle,
+    policy: crate::runtime::ExecutionPolicy,
+    telemetry: Arc<dyn baiji_telemetry::Telemetry>,
     tools: Vec<Arc<dyn AgentTool>>,
     max_turns: u32,
     registry: Option<Arc<SubagentRegistry>>,
-    /// 角色指定 model 时构建独立 provider 的原料（None = 角色只能继承父 provider）
-    provider_config: Option<baiji_ai::ProviderConfig>,
-    /// 已构建的角色 provider 缓存（model → provider）
-    role_providers: std::sync::Mutex<std::collections::HashMap<String, Arc<dyn Provider>>>,
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl SubagentTool {
     pub fn new(provider: Arc<dyn Provider>, tools: Vec<Arc<dyn AgentTool>>) -> Self {
+        Self::from_model(crate::ModelHandle::new(provider), tools)
+    }
+
+    /// 保留独立对话、角色提示、工具子集和轮次预算。网络重试、并发上限和可逆精简与父级一致。
+    pub fn from_runtime(parent: &AgentRuntime, tools: Vec<Arc<dyn AgentTool>>) -> Self {
         Self {
-            provider,
+            policy: parent.policy.clone(),
+            telemetry: parent.telemetry.clone(),
+            ..Self::from_model(parent.model_handle(), tools)
+        }
+    }
+
+    pub fn from_model(model: crate::ModelHandle, tools: Vec<Arc<dyn AgentTool>>) -> Self {
+        Self {
+            model,
+            policy: Default::default(),
+            telemetry: Arc::new(baiji_telemetry::NoopTelemetry),
             // 递归防护：深度上限 1——子工具集里绝不含 task 自身
             tools: tools
                 .into_iter()
@@ -254,9 +275,14 @@ impl SubagentTool {
                 .collect(),
             max_turns: DEFAULT_MAX_TURNS,
             registry: None,
-            provider_config: None,
-            role_providers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
         }
+    }
+
+    /// 在同一应用服务的多个父会话间共享子代理配额。
+    pub fn with_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.slots = slots;
+        self
     }
 
     pub fn with_max_turns(mut self, max_turns: u32) -> Self {
@@ -272,7 +298,11 @@ impl SubagentTool {
 
     /// 提供构建角色专属 provider 的原料（角色 `model` 字段生效的前提）
     pub fn with_provider_config(mut self, config: baiji_ai::ProviderConfig) -> Self {
-        self.provider_config = Some(config);
+        // 保持独立构造的兼容接口，避免通过 builder 修改共享的主模型。
+        let provider = self.model.provider();
+        let limits = baiji_ai::model_limits(provider.model(), None);
+        self.model = crate::ModelHandle::new(provider.clone());
+        self.model.replace(provider, Some(config), limits);
         self
     }
 
@@ -283,36 +313,6 @@ impl SubagentTool {
     /// 子代理实际可用的工具名（测试/诊断用）
     pub fn sub_tool_names(&self) -> Vec<&str> {
         self.tools.iter().map(|t| t.name()).collect()
-    }
-
-    /// 角色专属 provider：按 model 构建并缓存；无原料或构建失败回退父级
-    fn provider_for_role(&self, role: &AgentRole) -> Arc<dyn Provider> {
-        let Some(model) = &role.model else {
-            return self.provider.clone();
-        };
-        if let Some(cached) = self.role_providers.lock().unwrap().get(model) {
-            return cached.clone();
-        }
-        let built = self.provider_config.clone().and_then(|mut config| {
-            config.model = model.clone();
-            baiji_ai::build_provider(config).ok()
-        });
-        match built {
-            Some(provider) => {
-                self.role_providers
-                    .lock()
-                    .unwrap()
-                    .insert(model.clone(), provider.clone());
-                provider
-            }
-            None => {
-                tracing::warn!(
-                    "subagent role '{}' model '{model}' unavailable, falling back to the parent provider",
-                    role.name
-                );
-                self.provider.clone()
-            }
-        }
     }
 }
 
@@ -339,7 +339,7 @@ impl AgentTool for SubagentTool {
             "properties": {
                 "prompt": {"type": "string", "description": "Self-contained subtask description"},
                 "agent": {"type": "string", "description": "Optional role name from the 'Subagents' section — uses that role's prompt/tools/model/budget"},
-                "tools": {"type": "array", "items": {"type": "string"}, "description": "Extra tool names to allow beyond the read-only default (optional; a role's own tool list takes precedence)"}
+                "tools": {"type": "array", "items": {"type": "string"}, "description": "Restrict the read-only tool set to these names (a role's own list takes precedence)"}
             },
             "required": ["prompt"]
         })
@@ -350,7 +350,53 @@ impl AgentTool for SubagentTool {
         true
     }
 
+    fn parallel_slots(&self, args: &serde_json::Value) -> Option<Arc<tokio::sync::Semaphore>> {
+        // 无效调用无需等配额。实际校验仍在 execute_inner 中对钩子处理后的参数执行。
+        if args["prompt"].as_str().is_none_or(|s| s.trim().is_empty()) {
+            return None;
+        }
+        if let Some(agent) = args["agent"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let registry = self.registry.as_ref()?;
+            if !registry
+                .roles
+                .read()
+                .unwrap()
+                .iter()
+                .any(|role| role.name == agent)
+            {
+                return None;
+            }
+        }
+        Some(self.slots.clone())
+    }
+
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolOutput> {
+        self.execute_inner(args, None).await
+    }
+
+    async fn execute_with_permit(
+        &self,
+        args: serde_json::Value,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> anyhow::Result<ToolOutput> {
+        anyhow::ensure!(
+            Arc::ptr_eq(permit.semaphore(), &self.slots),
+            "invalid subagent permit"
+        );
+        self.execute_inner(args, Some(permit)).await
+    }
+}
+
+impl SubagentTool {
+    async fn execute_inner(
+        &self,
+        args: serde_json::Value,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> anyhow::Result<ToolOutput> {
         let Some(prompt) = args["prompt"]
             .as_str()
             .map(str::trim)
@@ -388,6 +434,15 @@ impl AgentTool for SubagentTool {
             None => None,
         };
 
+        // 父级取消会丢弃本 future，排队和执行阶段的许可都由 RAII 自动释放。
+        let _slot = match permit {
+            Some(slot) => slot,
+            None => match self.slots.clone().acquire_owned().await {
+                Ok(slot) => slot,
+                Err(_) => return Ok(ToolOutput::err("[Subagent unavailable] scheduler closed")),
+            },
+        };
+
         // 子注册表：角色限定集 > 调用点指定集 > 全部（仍在只读白名单内）
         let extra: Vec<String> = args["tools"]
             .as_array()
@@ -417,10 +472,10 @@ impl AgentTool for SubagentTool {
             .map(|r| r.system_prompt.trim())
             .filter(|p| !p.is_empty())
             .unwrap_or(SUB_SYSTEM_PROMPT);
-        let provider = role
-            .as_ref()
-            .map(|r| self.provider_for_role(r))
-            .unwrap_or_else(|| self.provider.clone());
+        let model = self
+            .model
+            .for_role(role.as_ref().and_then(|r| r.model.as_deref()))
+            .await;
         let max_turns = role
             .as_ref()
             .and_then(|r| r.max_turns)
@@ -428,25 +483,27 @@ impl AgentTool for SubagentTool {
             .max(1);
         let thinking = role.as_ref().and_then(|r| r.thinking);
 
-        // 嵌套 runtime：独立对话与预算；事件排空（不向父流转发）
-        let runtime = AgentRuntime::new(provider)
+        // 嵌套 runtime：独立对话与预算，不向父流转发事件。
+        let mut runtime = AgentRuntime::new(model.provider)
+            .with_telemetry(self.telemetry.clone())
             .with_tools(registry)
-            .with_limits(max_turns, 8192)
+            .with_limits(max_turns, model.max_tokens)
             .with_thinking(thinking);
+        runtime.policy = self.policy.clone();
+        runtime.set_context_budget(baiji_context::in_run_budget(
+            model.context_length,
+            model.max_tokens,
+        ));
         let mut messages = vec![Message::user(prompt)];
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let result = runtime
             .run(
                 system_prompt,
                 &mut messages,
-                &tx,
+                &crate::event::DiscardEvents,
                 &CancellationToken::new(),
                 &SteeringQueue::new(),
             )
             .await;
-        drop(tx);
-        let _ = drain.await;
 
         match result {
             Ok(answer) => {
@@ -567,6 +624,63 @@ mod tests {
 
     fn task_tool(provider: Arc<ScriptProvider>) -> SubagentTool {
         SubagentTool::new(provider, vec![Arc::new(LookupTool)])
+    }
+
+    #[tokio::test]
+    async fn task_uses_new_parent_and_discards_old_role_cache_on_swap() {
+        let runtime =
+            AgentRuntime::new(Arc::new(ScriptProvider::answering("first"))).with_max_tokens(5000);
+        let task = SubagentTool::from_model(runtime.model_handle(), vec![Arc::new(LookupTool)]);
+        let args = serde_json::json!({"prompt":"test"});
+        let mut limits = baiji_ai::model_limits("mock", None);
+        limits.max_output_tokens = Some(2048);
+        let config = baiji_ai::ProviderConfig::new(
+            Protocol::OpenAIChat,
+            "https://example.test",
+            "test",
+            "mock",
+        );
+        runtime.set_model(runtime.provider(), config.clone(), limits);
+        let role = task.model.for_role(Some("review")).await;
+        assert_eq!(role.max_tokens, 5000);
+        assert!(Arc::ptr_eq(
+            &role.provider,
+            &task.model.for_role(Some("review")).await.provider
+        ));
+        assert_eq!(task.model.for_role(None).await.max_tokens, 2048);
+        assert_eq!(task.execute(args.clone()).await.unwrap().content, "first");
+        runtime.set_model(
+            Arc::new(ScriptProvider::answering("second")),
+            config,
+            limits,
+        );
+        assert_eq!(task.execute(args).await.unwrap().content, "second");
+        assert!(!Arc::ptr_eq(
+            &role.provider,
+            &task.model.for_role(Some("review")).await.provider
+        ));
+    }
+
+    #[tokio::test]
+    async fn subagent_permits_are_shared_and_cancelled_waiters_release_the_queue() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = slots.acquire().await.unwrap();
+        let provider = Arc::new(ScriptProvider::answering("done"));
+        let task = task_tool(provider.clone()).with_slots(slots.clone());
+        let args = serde_json::json!({"prompt": "test"});
+        {
+            let blocked = task.execute(args.clone());
+            tokio::pin!(blocked);
+            assert!(futures::poll!(&mut blocked).is_pending());
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        }
+        drop(held);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), task.execute(args))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.content, "done");
+        assert_eq!(slots.available_permits(), 1);
     }
 
     #[tokio::test]

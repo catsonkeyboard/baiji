@@ -114,6 +114,7 @@ mod tests {
             content: String::new(),
             tool_calls: None,
             tool_results: Some(vec![ToolResult {
+                status: None,
                 tool_call_id: id.into(),
                 content: content.into(),
             }]),

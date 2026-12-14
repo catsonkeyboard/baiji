@@ -164,9 +164,50 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+/// 工具执行的结构化结论。协议适配器仍按各厂商规范发送工具 ID 和正文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Success,
+    Failed,
+    DeniedByUser,
+    DeniedByPolicy,
+    DeniedByHook,
+    Cancelled,
+    TimedOut,
+    Skipped,
+}
+
+impl ToolStatus {
+    pub fn is_error(self) -> bool {
+        self != Self::Success
+    }
+    pub fn is_denied(self) -> bool {
+        matches!(
+            self,
+            Self::DeniedByPolicy | Self::DeniedByHook | Self::DeniedByUser
+        )
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::DeniedByUser => "denied_by_user",
+            Self::DeniedByPolicy => "denied_by_policy",
+            Self::DeniedByHook => "denied_by_hook",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
 /// 工具执行结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResult {
+    /// 旧会话无此字段，仅在回放这些历史记录时回退到文本判断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ToolStatus>,
     pub tool_call_id: String,
     pub content: String,
 }
@@ -387,12 +428,30 @@ mod tests {
             content: String::new(),
             tool_calls: None,
             tool_results: Some(vec![ToolResult {
+                status: None,
                 tool_call_id: "t".into(),
                 content: "r".into(),
             }]),
             reasoning: None,
             images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn tool_result_status_is_optional_for_legacy_history() {
+        let legacy = serde_json::json!({"tool_call_id":"c1","content":"old message"});
+        let mut result: ToolResult = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(result.status, None);
+        assert_eq!(serde_json::to_value(&result).unwrap(), legacy);
+        result.status = Some(ToolStatus::DeniedByPolicy);
+        let encoded = serde_json::to_value(&result).unwrap();
+        assert_eq!(encoded["status"], "denied_by_policy");
+        assert_eq!(
+            serde_json::from_value::<ToolResult>(encoded)
+                .unwrap()
+                .status,
+            result.status
+        );
     }
 
     #[test]

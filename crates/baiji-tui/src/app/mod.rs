@@ -1264,6 +1264,11 @@ impl App {
                 id: spec.name.clone(),
                 name: spec.name.clone(),
                 output,
+                status: if is_error {
+                    baiji_agent::ToolStatus::Failed
+                } else {
+                    baiji_agent::ToolStatus::Success
+                },
                 is_error,
                 duration_ms: 0,
                 original_bytes: None,

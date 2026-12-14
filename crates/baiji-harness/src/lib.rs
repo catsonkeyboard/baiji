@@ -1752,6 +1752,7 @@ mod tests {
                 content: String::new(),
                 tool_calls: None,
                 tool_results: Some(vec![baiji_ai::ToolResult {
+                    status: None,
                     tool_call_id: format!("t{i}"),
                     content: "x".repeat(1200),
                 }]),

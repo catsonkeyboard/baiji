@@ -465,6 +465,7 @@ mod tests {
                 content: String::new(),
                 tool_calls: None,
                 tool_results: Some(vec![baiji_ai::ToolResult {
+                    status: None,
                     tool_call_id: "t1".into(),
                     content: "match".into(),
                 }]),
@@ -533,6 +534,7 @@ mod tests {
                 calls
                     .iter()
                     .map(|(name, path)| baiji_ai::ToolResult {
+                        status: None,
                         tool_call_id: format!("t-{name}-{path}"),
                         content: "ok".into(),
                     })

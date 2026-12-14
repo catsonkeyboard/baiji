@@ -1,10 +1,37 @@
 //! Agent 运行时事件
 //!
-//! Runtime 在运行过程中通过无界 mpsc 通道推送这些事件，
+//! Runtime 等待接收端就绪后交付事件。调用方可以使用有界队列或直接处理，
 //! UI / 持久化 / 扩展层消费它们以获得实时可观测性。
 
 use baiji_ai::Message;
 use serde_json::Value;
+
+/// 顺序交付事件，允许慢消费者向上传递背压。保留无界发送端供已有调用方使用。
+#[async_trait::async_trait]
+pub trait EventSink: Send + Sync {
+    async fn emit(&self, event: AgentEvent);
+}
+
+#[async_trait::async_trait]
+impl EventSink for tokio::sync::mpsc::UnboundedSender<AgentEvent> {
+    async fn emit(&self, event: AgentEvent) {
+        let _ = self.send(event);
+    }
+}
+
+#[async_trait::async_trait]
+impl EventSink for tokio::sync::mpsc::Sender<AgentEvent> {
+    async fn emit(&self, event: AgentEvent) {
+        let _ = self.send(event).await;
+    }
+}
+
+/// 子代理只向父级返回最终摘要，不需要创建事件队列。
+pub(crate) struct DiscardEvents;
+#[async_trait::async_trait]
+impl EventSink for DiscardEvents {
+    async fn emit(&self, _: AgentEvent) {}
+}
 
 /// 运行时事件
 #[derive(Debug, Clone)]
@@ -26,6 +53,7 @@ pub enum AgentEvent {
         id: String,
         name: String,
         output: String,
+        status: crate::ToolStatus,
         is_error: bool,
         duration_ms: u64,
         /// 压缩前的原始字节数（上下文节省台账）
@@ -36,7 +64,7 @@ pub enum AgentEvent {
     /// 一条新消息已进入对话历史（steering/assistant/tool）。
     /// 持久化层据此增量落盘，崩溃时不丢已完成的轮次
     MessageCommitted { message: Message },
-    /// 本轮 LLM 调用因瞬时错误重试：此前收到的 TextDelta 作废，UI 应清空流式缓冲
+    /// 清空当前回答的文本和思考增量。已确认的续写前缀随后通过 TextDelta 重放
     StreamRestarted,
     /// 厂商上报的真实 token 用量（一次 LLM 调用）
     UsageReported {
@@ -54,6 +82,13 @@ pub enum AgentEvent {
 }
 
 impl AgentEvent {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::RunCompleted { .. } | Self::RunFailed { .. } | Self::Interrupted
+        )
+    }
+
     /// 事件的简短名称（用于日志/遥测）
     pub fn kind(&self) -> &'static str {
         match self {

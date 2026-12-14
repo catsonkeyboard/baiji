@@ -27,7 +27,7 @@ pub use models::{
 pub use provider::{Protocol, Provider, ProviderConfig, build_provider};
 pub use types::{
     ChatRequest, ChatResponse, ImagePart, Message, ReasoningBlock, Role, StopReason, StreamChunk,
-    ThinkingLevel, TokenUsage, ToolCall, ToolDefinition, ToolResult,
+    ThinkingLevel, TokenUsage, ToolCall, ToolDefinition, ToolResult, ToolStatus,
     current_turn_start,
 };
 pub use vendors::{

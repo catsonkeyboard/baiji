@@ -7,6 +7,7 @@ license.workspace = true
 description = "Agent runtime: loop, AgentTool trait, events, hooks, queues"
 
 [dependencies]
+baiji-context = { workspace = true }
 baiji-ai = { workspace = true }
 baiji-telemetry = { workspace = true }
 tokio = { workspace = true }
@@ -20,5 +21,3 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# 仅测试用（spill 闭包的生产实现）：dev 依赖允许与 tools → agent 反向
-baiji-tools = { workspace = true }

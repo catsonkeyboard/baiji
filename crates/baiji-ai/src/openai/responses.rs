@@ -848,6 +848,7 @@ mod tests {
             content: String::new(),
             tool_calls: None,
             tool_results: Some(vec![ToolResult {
+                status: None,
                 tool_call_id: "call_1".to_string(),
                 content: "src/main.rs:1:foo".to_string(),
             }]),

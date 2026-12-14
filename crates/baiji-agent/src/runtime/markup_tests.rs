@@ -151,8 +151,10 @@ fn prose_explaining_the_formats_is_never_a_call() {
     assert!(parse_text_wrapped_tool_call(explained).is_none());
     // JSON 之后还有正文：不是泄漏的调用信封
     assert!(
-        parse_text_wrapped_tool_call("Call to=functions.bash {\"command\": \"ls\"} and then read it.")
-            .is_none()
+        parse_text_wrapped_tool_call(
+            "Call to=functions.bash {\"command\": \"ls\"} and then read it."
+        )
+        .is_none()
     );
     // JSON 不紧跟工具名
     assert!(parse_text_wrapped_tool_call("to=functions.bash then {\"command\": \"ls\"}").is_none());
