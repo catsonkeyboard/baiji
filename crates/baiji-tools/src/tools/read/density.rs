@@ -50,14 +50,14 @@ pub fn density_view(lines: &[&str], start_index: usize, keep_ratio: f32) -> (Str
         out.push(format!("{}\t{}", start_index + i + 1, lines[i]));
         prev = Some(i);
     }
-    if let Some(p) = prev {
-        if p + 1 < total {
-            out.push(format!(
-                "[L{}-L{} skipped]",
-                start_index + p + 2,
-                start_index + total
-            ));
-        }
+    if let Some(p) = prev
+        && p + 1 < total
+    {
+        out.push(format!(
+            "[L{}-L{} skipped]",
+            start_index + p + 2,
+            start_index + total
+        ));
     }
     (out.join("\n"), keep)
 }
@@ -90,11 +90,11 @@ mod tests {
     fn test_density_view_keeps_order_and_marks_skips() {
         // 熵：代码行（多样字符）> 混合行 > 单一字符重复行（熵 0）
         let lines: Vec<&str> = vec![
-            "xxxxxxxxxxxx",              // L1 熵 0 → 丢
-            "fn alpha() -> Config {",    // L2 高熵 → 保留
-            "yyyyyyyy",                  // L3 熵 0 → 丢
+            "xxxxxxxxxxxx",               // L1 熵 0 → 丢
+            "fn alpha() -> Config {",     // L2 高熵 → 保留
+            "yyyyyyyy",                   // L3 熵 0 → 丢
             "let v = compute(a, b, c)?;", // L4 高熵 → 保留
-            "zzzzzzzzzzzzzzzz",          // L5 熵 0 → 丢
+            "zzzzzzzzzzzzzzzz",           // L5 熵 0 → 丢
         ];
         // keep_ratio=0.4 → keep 2 行（L2 与 L4，熵最高）
         let (view, kept) = density_view(&lines, 0, 0.4);

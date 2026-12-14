@@ -10,6 +10,7 @@ use baiji_agent::{AgentTool, ToolOutput};
 use serde_json::Value;
 use std::sync::Arc;
 
+use super::text_io;
 use crate::env::ExecutionEnv;
 
 pub struct ExpandTool {
@@ -67,32 +68,43 @@ impl AgentTool for ExpandTool {
         let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
         let limit = args["limit"].as_u64().map(|l| l as usize);
 
-        let content = match self.env.retrieve(&Self::normalize_handle(raw)) {
-            Ok(content) => content,
-            Err(e) => return Ok(ToolOutput::err(format!("[Error] {e}"))),
-        };
-
-        let lines: Vec<&str> = content.lines().collect();
-        let start = (offset - 1).min(lines.len());
-        let end = limit
-            .map(|l| start.saturating_add(l).min(lines.len()))
-            .unwrap_or(lines.len());
-        let numbered = lines[start..end]
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{}\t{}", start + i + 1, line))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let (delivered, original, original_tokens) = self.env.truncate_with_meta(&numbered);
-        let mut output = ToolOutput::ok(delivered);
-        if let Some(bytes) = original {
-            output = output.with_original_bytes(bytes);
-        }
-        if let Some(tokens) = original_tokens {
-            output = output.with_original_tokens(tokens);
-        }
-        Ok(output)
+        let handle = Self::normalize_handle(raw);
+        let env = self.env.clone();
+        let result = text_io::blocking(move |cancel| {
+            let store = env
+                .ctx_store()
+                .ok_or_else(|| anyhow::anyhow!("ctx store not configured"))?;
+            let file = baiji_context::open_stored(store, &handle)?;
+            let mut preview = text_io::Preview::new(env.max_output_bytes);
+            let mut previous = None;
+            let mut pending_cr = false;
+            text_io::page(file, offset, limit, cancel, |number, part| {
+                if previous != Some(number) {
+                    if previous.is_some() {
+                        preview.push("\n");
+                    }
+                    preview.push(&format!("{number}\t"));
+                    previous = Some(number);
+                }
+                // CRLF 可能正好跨块。独立的 CR 与 str::lines 一样保留。
+                if pending_cr && !part.starts_with('\n') {
+                    preview.push("\r");
+                }
+                pending_cr = part.ends_with('\r');
+                let text = part
+                    .strip_suffix("\r\n")
+                    .or_else(|| part.strip_suffix(['\r', '\n']))
+                    .unwrap_or(part);
+                preview.push(text);
+            })?;
+            if pending_cr {
+                preview.push("\r");
+            }
+            // 源句柄已经包含全文，不把带行号的结果再次写成另一份文件。
+            Ok(preview.finish(Some(&handle)))
+        })
+        .await;
+        Ok(result.unwrap_or_else(|e| ToolOutput::err(format!("[Error] {e}"))))
     }
 }
 
@@ -124,6 +136,43 @@ mod tests {
         let lines: Vec<&str> = out.content.lines().collect();
         assert_eq!(lines[0], "5\tline-5");
         assert_eq!(lines[1], "6\tline-6");
+    }
+
+    #[tokio::test]
+    async fn repeated_large_expansion_keeps_original_handle_and_exact_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{}\r\n\n猫\r\nlast\r", "x".repeat(65535));
+        let env = Arc::new(
+            ExecutionEnv::new(".")
+                .with_max_output_bytes(64)
+                .with_ctx_store(dir.path()),
+        );
+        let id = env.spill(&text).unwrap();
+        let tool = ExpandTool::new(env);
+        for _ in 0..2 {
+            let out = tool
+                .execute(serde_json::json!({"handle":id}))
+                .await
+                .unwrap();
+            assert!(out.content.contains(&format!("ctx:{id}")));
+            let expected = text
+                .lines()
+                .enumerate()
+                .map(|(i, line)| format!("{}\t{line}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(out.original_bytes, Some(expected.len() as u64));
+            assert_eq!(
+                out.original_tokens,
+                Some(baiji_agent::estimate_text_tokens(&expected) as u64)
+            );
+        }
+        let out = tool
+            .execute(serde_json::json!({"handle":id,"offset":2}))
+            .await
+            .unwrap();
+        assert_eq!(out.content, "2\t\n3\t猫\n4\tlast\r");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]

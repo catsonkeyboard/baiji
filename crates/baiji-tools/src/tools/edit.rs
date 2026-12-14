@@ -108,7 +108,7 @@ impl AgentTool for EditTool {
 
         let resolved = match self.env.resolve_path(path) {
             Ok(p) => p,
-            Err(e) => return Ok(ToolOutput::err(format!("[Policy denied] {e}"))),
+            Err(e) => return Ok(ToolOutput::policy_denied(format!("[Policy denied] {e}"))),
         };
 
         let content = match fs::read_to_string(&resolved).await {

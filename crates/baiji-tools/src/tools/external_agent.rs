@@ -58,13 +58,27 @@ fn build_command(spec: &ExternalAgentSpec, prompt: &str) -> String {
     }
 }
 
-/// 执行外部 agent 并取回全部输出（工具与 TUI 斜杠命令共用）。
+/// 执行外部 agent 并取回全部输出。应用客户端通过运行时的审批与钩子入口调用。
 /// Ok = 进程跑完（含退出码信息）；Err = 启动失败或超时（含部分输出）
 pub async fn run_external(
     spec: &ExternalAgentSpec,
     prompt: &str,
     workdir: &Path,
 ) -> std::result::Result<String, String> {
+    let result = run_external_output(spec, prompt, workdir).await?;
+    if result.status == baiji_agent::ToolStatus::TimedOut {
+        Err(result.content)
+    } else {
+        Ok(result.content)
+    }
+}
+
+/// 从进程退出状态判定结果，输出中的普通文本不会改变判定。
+pub async fn run_external_output(
+    spec: &ExternalAgentSpec,
+    prompt: &str,
+    workdir: &Path,
+) -> std::result::Result<ToolOutput, String> {
     let command = build_command(spec, prompt);
     let secs = if spec.timeout_secs == 0 {
         DEFAULT_TIMEOUT_SECS
@@ -118,7 +132,7 @@ pub async fn run_external(
                     ));
                 }
             }
-            return Err(message);
+            return Ok(ToolOutput::timed_out(message));
         }
     };
     guard.disarm();
@@ -137,7 +151,11 @@ pub async fn run_external(
             status.code().unwrap_or(-1)
         );
     }
-    Ok(combined)
+    Ok(if status.success() {
+        ToolOutput::ok(combined)
+    } else {
+        ToolOutput::err(combined)
+    })
 }
 
 /// 外部 agent 工具：把任务委托给配置好的 CLI coding agent
@@ -168,6 +186,10 @@ impl ExternalAgentTool {
 
 #[async_trait]
 impl AgentTool for ExternalAgentTool {
+    fn is_external_agent(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         &self.spec.name
     }
@@ -195,28 +217,23 @@ impl AgentTool for ExternalAgentTool {
             return Ok(ToolOutput::err("[Error] requires a non-empty 'prompt'"));
         };
 
-        let output = match run_external(&self.spec, prompt, &self.env.workdir).await {
-            Ok(text) => text,
-            Err(text) => {
-                return Ok(ToolOutput::err(self.env.truncate_output(&text)));
-            }
-        };
+        let outcome = run_external_output(&self.spec, prompt, &self.env.workdir)
+            .await
+            .unwrap_or_else(ToolOutput::err);
+        let output = outcome.content;
         // 正文不做有损压缩：只截断（超限时 spill 由 truncate 管线负责可逆）
         let (delivered, truncated_at, truncated_tokens) = self.env.truncate_with_meta(&output);
         let original = truncated_at.unwrap_or(0);
         let original_tokens =
             truncated_tokens.unwrap_or(baiji_agent::estimate_text_tokens(&output) as u64);
-        let mut result = if (delivered.len() as u64) < original {
+        let result = if (delivered.len() as u64) < original {
             ToolOutput::ok(delivered)
                 .with_original_bytes(original)
                 .with_original_tokens(original_tokens)
         } else {
             ToolOutput::ok(delivered)
         };
-        if output.starts_with("[external agent exited with") || output.starts_with("[Timeout]") {
-            result.is_error = true;
-        }
-        Ok(result)
+        Ok(result.with_status(outcome.status))
     }
 }
 
@@ -302,6 +319,22 @@ mod tests {
         let out = run_external(&spec, "x", dir.path()).await.unwrap();
         assert!(out.contains("exited with 3"), "{out}");
         assert!(out.contains("boom"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn successful_external_output_is_not_parsed_as_a_status_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ExternalAgentSpec {
+            name: "fake".into(),
+            command: "printf '%s' {prompt}".into(),
+            description: String::new(),
+            timeout_secs: 5,
+        };
+        let result = run_external_output(&spec, "[Timeout] example", dir.path())
+            .await
+            .unwrap();
+        assert_eq!(result.status, baiji_agent::ToolStatus::Success);
+        assert!(!result.is_error);
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod ls;
 pub mod read;
 pub mod search;
+mod text_io;
 pub mod web;
 pub mod webfetch;
 pub mod websearch;

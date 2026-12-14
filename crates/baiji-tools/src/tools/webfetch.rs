@@ -133,7 +133,9 @@ impl AgentTool for WebFetchTool {
             }
         };
         if let Err(reason) = check_url(&url) {
-            return Ok(ToolOutput::err(format!("[Policy denied] {reason}")));
+            return Ok(ToolOutput::policy_denied(format!(
+                "[Policy denied] {reason}"
+            )));
         }
         let format = match args["format"].as_str() {
             None => Format::Markdown,
@@ -156,7 +158,10 @@ impl AgentTool for WebFetchTool {
         let fetched = match fetch(&self.client, &self.lookup, &url, timeout).await {
             Ok(f) => f,
             Err(FetchError::Policy(msg)) => {
-                return Ok(ToolOutput::err(format!("[Policy denied] {msg}")));
+                return Ok(ToolOutput::policy_denied(format!("[Policy denied] {msg}")));
+            }
+            Err(FetchError::Timeout(msg)) => {
+                return Ok(ToolOutput::timed_out(format!("[Error] {msg}")));
             }
             Err(FetchError::Other(msg)) => return Ok(ToolOutput::err(format!("[Error] {msg}"))),
         };
@@ -181,6 +186,7 @@ struct Fetched {
 }
 
 enum FetchError {
+    Timeout(String),
     Policy(String),
     Other(String),
 }
@@ -204,7 +210,7 @@ async fn fetch(
     let response = send_guarded(client, request, lookup)
         .await
         .map_err(|e| match e {
-            SendError::Refused(msg) if msg.contains("(blocked)") => FetchError::Policy(msg),
+            SendError::Policy(msg) => FetchError::Policy(msg),
             SendError::Refused(msg) => FetchError::Other(msg),
             SendError::Request(e) => request_error(&e, timeout),
         })?;
@@ -263,10 +269,10 @@ async fn fetch(
 
 fn request_error(e: &reqwest::Error, timeout: Duration) -> FetchError {
     if e.is_timeout() {
-        return FetchError::Other(format!("request timed out after {}s", timeout.as_secs()));
+        return FetchError::Timeout(format!("request timed out after {}s", timeout.as_secs()));
     }
     let msg = error_chain(e);
-    if msg.contains("(blocked)") {
+    if super::web::is_policy_error(e) {
         FetchError::Policy(msg)
     } else {
         FetchError::Other(format!("fetch failed: {msg}"))

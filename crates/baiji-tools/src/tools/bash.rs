@@ -164,10 +164,10 @@ fn is_noise_line(line: &str) -> bool {
         return true;
     }
     // spinner 帧行：以 braille 转轮字符开头 + 空格 + 文本
-    if let Some(rest) = t.strip_prefix(is_braille) {
-        if rest.starts_with(' ') {
-            return true;
-        }
+    if let Some(rest) = t.strip_prefix(is_braille)
+        && rest.starts_with(' ')
+    {
+        return true;
     }
     // npm 安装进度
     if t.starts_with("reify:") {
@@ -263,45 +263,24 @@ impl AgentTool for BashTool {
         let run_in_background = args["run_in_background"].as_bool().unwrap_or(false);
         // 后台运行被关掉：直接拒绝，什么都不启动
         if run_in_background && !self.env.background_jobs {
-            return Ok(ToolOutput::err(BACKGROUND_DISABLED_MESSAGE));
+            return Ok(ToolOutput::policy_denied(BACKGROUND_DISABLED_MESSAGE));
         }
         // 后台模式：登记任务、重定向输出到文件、spawn 后立即返回
         // （watchdog 收尸；无超时——stop 由 jobs 工具触发）
         if run_in_background {
-            let (job_id, output_file) = self.jobs.create(command);
-            let stdout_file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&output_file);
-            let stderr_file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&output_file);
-            let (Ok(stdout_file), Ok(stderr_file)) = (stdout_file, stderr_file) else {
-                return Ok(ToolOutput::err(format!(
-                    "[Error] opening background output file {}: io error",
-                    output_file.display()
-                )));
-            };
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
                 .arg(command)
                 .current_dir(&self.env.workdir)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::from(stdout_file))
-                .stderr(std::process::Stdio::from(stderr_file));
+                .stdin(std::process::Stdio::null());
             #[cfg(unix)]
             cmd.process_group(0);
             cmd.kill_on_drop(true);
-            return match cmd.spawn() {
-                Ok(child) => {
-                    self.jobs.attach(job_id, child.id().unwrap_or(0));
-                    crate::tools::jobs::spawn_watchdog(self.jobs.clone(), job_id, child);
-                    Ok(ToolOutput::ok(format!(
-                        "[Background] job #{job_id} started: {command} \
+            return match self.jobs.start(command, &mut cmd) {
+                Ok(job_id) => Ok(ToolOutput::ok(format!(
+                    "[Background] job #{job_id} started: {command} \
                          — use jobs list / jobs output {job_id} / jobs stop {job_id} to manage"
-                    )))
-                }
+                ))),
                 Err(e) => Ok(ToolOutput::err(format!("[Error] spawning command: {e}"))),
             };
         }
@@ -351,7 +330,7 @@ impl AgentTool for BashTool {
                         message.push_str(&format!("\n\n[partial {label}]\n{text}"));
                     }
                 }
-                return Ok(ToolOutput::err(self.env.truncate_output(&message)));
+                return Ok(ToolOutput::timed_out(self.env.truncate_output(&message)));
             }
         };
         // 后台任务开着：主进程正常退出后放开进程组，用户有意放到后台的进程不受影响。
@@ -405,7 +384,9 @@ impl AgentTool for BashTool {
         } else {
             ToolOutput::ok(delivered)
         };
-        result.is_error = !success;
+        if !success {
+            result = result.with_status(baiji_agent::ToolStatus::Failed);
+        }
         Ok(result)
     }
 }
@@ -452,6 +433,7 @@ mod tests {
             .await
             .unwrap();
         assert!(out.is_error);
+        assert_eq!(out.status, baiji_agent::ToolStatus::TimedOut);
         assert!(out.content.contains("[Timeout]"));
     }
 
@@ -469,6 +451,7 @@ mod tests {
             }))
             .await
             .unwrap();
+        assert_eq!(out.status, baiji_agent::ToolStatus::TimedOut);
         assert!(out.content.contains("[Timeout]"));
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(

@@ -9,7 +9,7 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use baiji_agent::{AgentTool, ToolOutput};
+use baiji_agent::{AgentTool, ToolOutput, ToolStatus};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -116,6 +116,7 @@ impl AgentTool for WebSearchTool {
             .clamp(1, MAX_RESULTS) as usize;
 
         let mut errors: Vec<String> = Vec::new();
+        let mut failure_status = ToolStatus::Failed;
         let mut attempted_ok = false;
         let mut ran_any = false;
         for engine in &self.engines {
@@ -143,7 +144,12 @@ impl AgentTool for WebSearchTool {
                     return Ok(out);
                 }
                 Ok(_) => attempted_ok = true,
-                Err(e) => errors.push(format!("{}: {e}", engine.as_str())),
+                Err(error) => {
+                    if !failure_status.is_denied() && error.status != ToolStatus::Failed {
+                        failure_status = error.status;
+                    }
+                    errors.push(format!("{}: {}", engine.as_str(), error.content));
+                }
             }
         }
 
@@ -157,7 +163,8 @@ impl AgentTool for WebSearchTool {
             return Ok(ToolOutput::err(format!(
                 "[Error] web search failed for \"{query}\" — {}",
                 errors.join("; ")
-            )));
+            ))
+            .with_status(failure_status));
         }
         let mut msg = format!("No results found for: {query}");
         if !errors.is_empty() {
@@ -193,7 +200,7 @@ impl WebSearchTool {
         &self,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<SearchResult>, String> {
+    ) -> Result<Vec<SearchResult>, ToolOutput> {
         // DuckDuckGo HTML 端点对普通 GET 返回 anti-bot "anomaly" 挑战页（HTTP 202、
         // 无结果）；像真实页面那样以 POST 表单提交仍能拿到标准结果页（200）
         let request = self
@@ -216,16 +223,16 @@ impl WebSearchTool {
         let status = response.status();
         let body = String::from_utf8_lossy(&read_body(response).await?).into_owned();
         if !status.is_success() {
-            return Err(match detect_anti_bot_page(&body) {
+            return Err(ToolOutput::err(match detect_anti_bot_page(&body) {
                 Some(reason) => blocked_message("DuckDuckGo", reason),
                 None => format!("HTTP {status}"),
-            });
+            }));
         }
         let results = parse_ddg_results(&body, limit);
         if results.is_empty()
             && let Some(reason) = detect_anti_bot_page(&body)
         {
-            return Err(blocked_message("DuckDuckGo", reason));
+            return Err(ToolOutput::err(blocked_message("DuckDuckGo", reason)));
         }
         Ok(results)
     }
@@ -237,10 +244,11 @@ impl WebSearchTool {
         base: &str,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<SearchResult>, String> {
-        let mut endpoint = reqwest::Url::parse(&format!("{}/search", base.trim_end_matches('/')))
-            .map_err(|e| format!("invalid web.searxng_url '{base}': {e}"))?;
-        check_url(&endpoint)?;
+    ) -> Result<Vec<SearchResult>, ToolOutput> {
+        let mut endpoint =
+            reqwest::Url::parse(&format!("{}/search", base.trim_end_matches('/')))
+                .map_err(|e| ToolOutput::err(format!("invalid web.searxng_url '{base}': {e}")))?;
+        check_url(&endpoint).map_err(ToolOutput::policy_denied)?;
         endpoint
             .query_pairs_mut()
             .append_pair("q", query)
@@ -258,44 +266,52 @@ impl WebSearchTool {
             .map_err(send_error)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(format!(
+            return Err(ToolOutput::err(format!(
                 "HTTP {status} from {base} — ensure the instance enables the json format \
                  (search.formats: [html, json])"
-            ));
+            )));
         }
         let body = read_body(response).await?;
         let parsed: SearxngResponse = serde_json::from_slice(&body).map_err(|e| {
-            format!(
+            ToolOutput::err(format!(
                 "non-JSON response from {base} ({e}); enable the json format in the instance settings"
-            )
+            ))
         })?;
         Ok(parse_searxng_results(parsed, limit))
     }
 }
 
-fn request_error(e: &reqwest::Error) -> String {
+fn request_error(e: &reqwest::Error) -> ToolOutput {
     if e.is_timeout() {
-        format!("request timed out after {}s", SEARCH_TIMEOUT.as_secs())
+        ToolOutput::timed_out(format!(
+            "request timed out after {}s",
+            SEARCH_TIMEOUT.as_secs()
+        ))
+    } else if super::web::is_policy_error(e) {
+        ToolOutput::policy_denied(error_chain(e))
     } else {
-        error_chain(e)
+        ToolOutput::err(error_chain(e))
     }
 }
 
-fn send_error(e: SendError) -> String {
+fn send_error(e: SendError) -> ToolOutput {
     match e {
-        SendError::Refused(msg) => msg,
+        SendError::Policy(msg) => ToolOutput::policy_denied(msg),
+        SendError::Refused(msg) => ToolOutput::err(msg),
         SendError::Request(e) => request_error(&e),
     }
 }
 
 /// 读取响应体，上限同 webfetch（[`MAX_BODY_BYTES`]）：结果页远小于此，
 /// 超限说明端点异常——报错，而不是把整个响应读进内存再解析半截
-async fn read_body(response: reqwest::Response) -> Result<Vec<u8>, String> {
+async fn read_body(response: reqwest::Response) -> Result<Vec<u8>, ToolOutput> {
     let (body, cut) = read_body_capped(response, MAX_BODY_BYTES)
         .await
         .map_err(|e| request_error(&e))?;
     if cut {
-        return Err(format!("response too large (over {MAX_BODY_BYTES} bytes)"));
+        return Err(ToolOutput::err(format!(
+            "response too large (over {MAX_BODY_BYTES} bytes)"
+        )));
     }
     Ok(body)
 }

@@ -7,15 +7,19 @@
 //!
 //! 截断的完整内容 spill 到 ctx store，可用 expand 工具取回。
 
+use super::text_io;
 use anyhow::Result;
 use async_trait::async_trait;
 use baiji_agent::{AgentTool, ToolOutput, estimate_text_tokens};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+#[cfg(test)]
 use tokio::fs;
+use tokio_util::sync::CancellationToken;
 
 use crate::env::ExecutionEnv;
 
@@ -23,8 +27,8 @@ mod density;
 mod outline_fallback;
 mod walk_map;
 
-pub use density::density_view;
 pub(crate) use density::MIN_DENSITY;
+pub use density::density_view;
 pub(crate) use outline_fallback::is_signature_line;
 pub(crate) use walk_map::{MAX_MAP_ENTRIES, walk_map};
 
@@ -36,6 +40,7 @@ const MIN_CACHE_BYTES: usize = 2048;
 const MAX_CACHE_ENTRIES: usize = 512;
 
 /// 一次已交付的读取：文件指纹 + 恢复句柄（重读命中时替换为短引用）
+#[derive(Clone)]
 struct CachedRead {
     mtime: SystemTime,
     size: u64,
@@ -45,19 +50,22 @@ struct CachedRead {
     delivered_tokens: u64,
 }
 
+type ReadCache = Arc<Mutex<HashMap<(PathBuf, String), CachedRead>>>;
+
+#[derive(Clone)]
 pub struct ReadTool {
     env: Arc<ExecutionEnv>,
     /// 缓存重读：(路径, 请求指纹) → 上次交付的指纹与恢复句柄。
     /// 进程内状态：TUI 长跑会话全程有效。同参数重读且 (mtime,size)
     /// 未变 → 返回 `[unchanged]` 短引用而非重发全文。
-    cache: Mutex<HashMap<(PathBuf, String), CachedRead>>,
+    cache: ReadCache,
 }
 
 impl ReadTool {
     pub fn new(env: Arc<ExecutionEnv>) -> Self {
         Self {
             env,
-            cache: Mutex::new(HashMap::new()),
+            cache: Default::default(),
         }
     }
 
@@ -71,12 +79,19 @@ impl ReadTool {
         size: u64,
     ) -> Option<ToolOutput> {
         // 无 ctx store 无法 spill → 不启用缓存（fail-open：正常重读）
-        self.env.ctx_store()?;
-        let cache = self.cache.lock().unwrap();
-        let entry = cache.get(&(resolved.to_path_buf(), key.to_string()))?;
+        let store = self.env.ctx_store()?;
+        let entry = self
+            .cache
+            .lock()
+            .unwrap()
+            .get(&(resolved.to_path_buf(), key.to_string()))?
+            .clone();
         if entry.mtime != mtime
             || entry.size != size
             || (entry.delivered_bytes as usize) < MIN_CACHE_BYTES
+            // 另一进程可能已淘汰该句柄，必须能实际取回再返回短引用。
+            || !store.join(&entry.handle).symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == entry.delivered_bytes)
         {
             return None;
         }
@@ -129,53 +144,89 @@ impl ReadTool {
         );
     }
 
-    async fn read_full(
+    fn read_file(
         &self,
-        resolved: &std::path::Path,
+        resolved: &Path,
+        mode: &str,
         offset: usize,
         limit: Option<usize>,
         density: Option<f32>,
-    ) -> ToolOutput {
-        let meta = match fs::metadata(resolved).await {
-            Ok(meta) if meta.len() > self.env.max_file_size => {
-                return ToolOutput::err(format!(
-                    "[Error] file '{}' is too large ({} bytes, max {}). \
-                     Try mode=signatures first, then read line ranges.",
-                    resolved.display(),
-                    meta.len(),
-                    self.env.max_file_size
-                ));
-            }
-            Ok(meta) => meta,
-            Err(e) => {
-                return ToolOutput::err(format!("[Error] reading '{}': {e}", resolved.display()));
-            }
-        };
-        // 文件指纹（mtime 不可得则不参与缓存）
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutput> {
+        let meta = std::fs::metadata(resolved)?;
+        if meta.is_dir() {
+            return Ok(if mode == "map" {
+                self.map_dir(resolved)
+            } else {
+                ToolOutput::err(format!(
+                    "[Error] '{}' is a directory; use mode=map",
+                    resolved.display()
+                ))
+            });
+        }
+        anyhow::ensure!(meta.is_file(), "expected a regular file");
+        if mode == "map" {
+            return self.read_map(resolved, cancel);
+        }
+        if meta.len() > self.env.max_file_size {
+            return Ok(ToolOutput::err(format!(
+                "[Error] file '{}' is too large ({} bytes, max {}).",
+                resolved.display(),
+                meta.len(),
+                self.env.max_file_size
+            )));
+        }
         let stamp = meta.modified().ok().map(|t| (t, meta.len()));
-        let key = format!("full:{offset}:{limit:?}:{density:?}");
+        let key = if mode == "signatures" {
+            "signatures".to_owned()
+        } else {
+            format!("full:{offset}:{limit:?}:{density:?}")
+        };
         if let Some((mtime, size)) = stamp
             && let Some(stub) = self.cache_stub(resolved, &key, mtime, size)
         {
-            return stub;
+            return Ok(stub);
         }
-
-        let content = match fs::read_to_string(resolved).await {
-            Ok(content) => content,
-            Err(e) => {
-                return ToolOutput::err(format!(
-                    "[Error] reading '{}' (binary or unreadable): {e}",
-                    resolved.display()
-                ));
+        let file = std::fs::File::open(resolved)?;
+        let len = file.metadata()?.len();
+        anyhow::ensure!(len <= self.env.max_file_size, "file too large");
+        let mut content = String::new();
+        // 限定这次读取的快照长度。即使文件正在增长，读取也不会越过预算。
+        let reader = file.take(len);
+        if mode == "signatures" || (offset == 1 && limit.is_none()) {
+            text_io::chunks(reader, cancel, |text| {
+                content.push_str(text);
+                true
+            })?;
+        } else {
+            text_io::page(reader, offset, limit, cancel, |_, part| {
+                content.push_str(part)
+            })?;
+        }
+        if mode == "signatures" {
+            let out = self.read_signatures(resolved, &content);
+            if let Some((mtime, size)) = stamp {
+                self.cache_store(resolved, &key, mtime, size, &out.content);
             }
-        };
+            return Ok(out);
+        }
+        let slice: Vec<&str> = content.lines().collect();
+        let out = self.render_full(resolved, &slice, offset - 1, density);
+        if let Some((mtime, size)) = stamp
+            && !slice.is_empty()
+        {
+            self.cache_store(resolved, &key, mtime, size, &out.content);
+        }
+        Ok(out)
+    }
 
-        let lines: Vec<&str> = content.lines().collect();
-        let start = (offset - 1).min(lines.len());
-        let end = limit
-            .map(|l| start.saturating_add(l).min(lines.len()))
-            .unwrap_or(lines.len());
-        let slice = &lines[start..end];
+    fn render_full(
+        &self,
+        resolved: &Path,
+        slice: &[&str],
+        start: usize,
+        density: Option<f32>,
+    ) -> ToolOutput {
         if slice.is_empty() {
             return ToolOutput::ok(format!(
                 "[Empty] '{}' has no content in the requested range",
@@ -193,7 +244,7 @@ impl ReadTool {
                 slice.len()
             );
             let body = format!("{header}\n{view}");
-            return self.deliver_cached(body, slice, resolved, &key, stamp);
+            return self.deliver(body, slice);
         }
 
         // 预算降级：预计超限且未显式指定 density → 自动按预算比例熵选行
@@ -211,35 +262,20 @@ impl ReadTool {
                 self.env.max_output_bytes
             );
             let body = format!("{header}\n{view}");
-            return self.deliver_cached(body, slice, resolved, &key, stamp);
+            return self.deliver(body, slice);
         }
 
-        let numbered = slice
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{}\t{}", start + i + 1, line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.deliver_cached(numbered, slice, resolved, &key, stamp)
-    }
-
-    /// 输出落账（截断保护 + 台账，字节与 token 双口径）+ 缓存记录
-    fn deliver_cached(
-        &self,
-        text: String,
-        slice: &[&str],
-        resolved: &Path,
-        key: &str,
-        stamp: Option<(SystemTime, u64)>,
-    ) -> ToolOutput {
-        let out = self.deliver(text, slice);
-        if let Some((mtime, size)) = stamp {
-            self.cache_store(resolved, key, mtime, size, &out.content);
+        use std::fmt::Write;
+        let mut numbered = String::with_capacity(estimated);
+        for (i, line) in slice.iter().enumerate() {
+            if i > 0 {
+                numbered.push('\n');
+            }
+            write!(numbered, "{}\t{}", start + i + 1, line).unwrap();
         }
-        out
+        self.deliver(numbered, slice)
     }
 
-    /// 输出落账（截断保护 + 台账，字节与 token 双口径）
     fn deliver(&self, text: String, slice: &[&str]) -> ToolOutput {
         let original_estimate: u64 = slice.iter().map(|l| l.len() + 8).sum::<usize>() as u64;
         let token_estimate: u64 = slice.iter().map(|l| estimate_text_tokens(l) as u64).sum();
@@ -301,16 +337,26 @@ impl ReadTool {
         ToolOutput::ok(out.join("\n"))
     }
 
-    /// 目录紧凑树
-    fn read_map(&self, root: &std::path::Path, content: &str) -> ToolOutput {
-        // map 作用对象是文件：返回单行摘要 + signatures 提示
-        let lines = content.lines().count();
-        ToolOutput::ok(format!(
+    /// 文件地图只需要字节和行数。逐块统计，不保留正文。
+    fn read_map(&self, root: &Path, cancel: &CancellationToken) -> Result<ToolOutput> {
+        let file = std::fs::File::open(root)?;
+        let len = file.metadata()?.len();
+        let mut bytes = 0;
+        let mut lines = 0;
+        let mut trailing = false;
+        text_io::chunks(file.take(len), cancel, |text| {
+            bytes += text.len();
+            lines += text.bytes().filter(|&b| b == b'\n').count();
+            trailing = !text.ends_with('\n');
+            true
+        })?;
+        lines += usize::from(trailing);
+        Ok(ToolOutput::ok(format!(
             "'{}' is a file ({} bytes, {} lines). Use mode=signatures for its outline.",
             root.display(),
-            content.len(),
+            bytes,
             lines
-        ))
+        )))
     }
 
     fn map_dir(&self, root: &std::path::Path) -> ToolOutput {
@@ -375,84 +421,22 @@ impl AgentTool for ReadTool {
         let Some(path) = args["path"].as_str() else {
             return Ok(ToolOutput::err("[Error] missing required argument 'path'"));
         };
-        let mode = args["mode"].as_str().unwrap_or("full");
+        let mode = args["mode"].as_str().unwrap_or("full").to_owned();
         let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
         let limit = args["limit"].as_u64().map(|l| l as usize);
         let density = args["density"].as_f64().map(|d| d.clamp(0.0, 1.0) as f32);
 
         let resolved = match self.env.resolve_path(path) {
             Ok(p) => p,
-            Err(e) => return Ok(ToolOutput::err(format!("[Policy denied] {e}"))),
+            Err(e) => return Ok(ToolOutput::policy_denied(format!("[Policy denied] {e}"))),
         };
 
-        let is_dir = resolved.is_dir();
-
-        match mode {
-            "map" => {
-                if is_dir {
-                    Ok(self.map_dir(&resolved))
-                } else {
-                    match fs::read_to_string(&resolved).await {
-                        Ok(content) => Ok(self.read_map(&resolved, &content)),
-                        Err(e) => Ok(ToolOutput::err(format!(
-                            "[Error] reading '{}': {e}",
-                            resolved.display()
-                        ))),
-                    }
-                }
-            }
-            "signatures" => {
-                if is_dir {
-                    return Ok(ToolOutput::err(format!(
-                        "[Error] '{}' is a directory; use mode=map for directories",
-                        resolved.display()
-                    )));
-                }
-                let meta = match fs::metadata(&resolved).await {
-                    Ok(meta) if meta.len() > self.env.max_file_size => {
-                        return Ok(ToolOutput::err(format!(
-                            "[Error] file too large ({} bytes) — use grep to locate regions",
-                            meta.len()
-                        )));
-                    }
-                    Ok(meta) => meta,
-                    Err(e) => {
-                        return Ok(ToolOutput::err(format!(
-                            "[Error] reading '{}': {e}",
-                            resolved.display()
-                        )));
-                    }
-                };
-                let stamp = meta.modified().ok().map(|t| (t, meta.len()));
-                if let Some((mtime, size)) = stamp
-                    && let Some(stub) = self.cache_stub(&resolved, "signatures", mtime, size)
-                {
-                    return Ok(stub);
-                }
-                match fs::read_to_string(&resolved).await {
-                    Ok(content) => {
-                        let out = self.read_signatures(&resolved, &content);
-                        if let Some((mtime, size)) = stamp {
-                            self.cache_store(&resolved, "signatures", mtime, size, &out.content);
-                        }
-                        Ok(out)
-                    }
-                    Err(e) => Ok(ToolOutput::err(format!(
-                        "[Error] reading '{}': {e}",
-                        resolved.display()
-                    ))),
-                }
-            }
-            _ => {
-                if is_dir {
-                    return Ok(ToolOutput::err(format!(
-                        "[Error] '{}' is a directory; use mode=map",
-                        resolved.display()
-                    )));
-                }
-                Ok(self.read_full(&resolved, offset, limit, density).await)
-            }
-        }
+        let tool = self.clone();
+        let result = text_io::blocking(move |cancel| {
+            tool.read_file(&resolved, &mode, offset, limit, density, cancel)
+        })
+        .await;
+        Ok(result.unwrap_or_else(|e| ToolOutput::err(format!("[Error] reading '{path}': {e}"))))
     }
 }
 

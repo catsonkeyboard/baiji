@@ -1,11 +1,11 @@
 //! web 工具共用设施：配置段、共享 HTTP 客户端、元数据地址防护、HTML 实体解码
 //!
 //! webfetch / websearch 共用一个 `reqwest::Client`（连接池复用），请求都经
-//! [`send_guarded`] 发出。对云元数据 / 链路本地地址设三道防线（抓取的网页可能
+//! `send_guarded` 发出。对云元数据 / 链路本地地址设三道防线（抓取的网页可能
 //! prompt-inject agent 去访问元数据端点窃取凭据）：
 //! 1. URL 校验：初始 URL 与每一跳重定向都校验字面 IP（含十进制/十六进制 IPv4
 //!    写法——`Url` 解析时已归一化为点分形式）与已知元数据主机名；
-//! 2. 预检 DNS（[`preflight_dns`]）：同样逐跳，主机名的任一解析结果被拦截即拒绝
+//! 2. 预检 DNS（`preflight_dns`）：同样逐跳，主机名的任一解析结果被拦截即拒绝
 //!    ——走系统代理时主机名由代理解析、第 3 道不会运行，靠它兜底；
 //! 3. 连接阶段的自定义 DNS 解析器过滤解析结果（无代理时防 rebinding）。
 //!
@@ -106,7 +106,7 @@ impl WebConfig {
 }
 
 /// 共享 HTTP 客户端：受防护的 DNS 解析器；不自动跟随重定向——请求一律经
-/// [`send_guarded`] 发出，由它逐跳校验后手动跟随
+/// `send_guarded` 发出，由它逐跳校验后手动跟随
 pub fn build_client() -> reqwest::Result<reqwest::Client> {
     client_builder().build()
 }
@@ -121,17 +121,18 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
         .connect_timeout(Duration::from_secs(15))
 }
 
-/// [`send_guarded`] 的失败
+/// `send_guarded` 的失败
 pub(crate) enum SendError {
-    /// 防护拒绝（元数据地址，消息以 `(blocked)` 结尾）或重定向无法跟随
-    /// （非 http(s) 目标、超过 [`MAX_REDIRECTS`] 跳）
+    /// 本地 URL 或 DNS 校验拒绝。
+    Policy(String),
+    /// 重定向超限等传输失败。
     Refused(String),
     /// 底层请求失败（超时、连接、TLS、连接阶段的 DNS 过滤…）
     Request(reqwest::Error),
 }
 
 /// 发送请求并手动跟随重定向：初始 URL 与每一跳都先过 [`check_url`]（字面 IP /
-/// 已知元数据主机名）与 [`preflight_dns`]（主机名的解析结果），通过后才发出。
+/// 已知元数据主机名）与 `preflight_dns`（主机名的解析结果），通过后才发出。
 ///
 /// 手动跟随是因为 reqwest 的重定向策略是同步回调，无法在其中做异步 DNS 预检。
 /// 语义对齐 reqwest 的自动跟随：最多 [`MAX_REDIRECTS`] 跳；301/302 把 POST 改为
@@ -148,7 +149,7 @@ pub(crate) async fn send_guarded(
     loop {
         let refused = |reason: String| {
             let prefix = if hops == 0 { "" } else { "redirect refused: " };
-            SendError::Refused(format!("{prefix}{reason}"))
+            SendError::Policy(format!("{prefix}{reason}"))
         };
         check_url(request.url()).map_err(refused)?;
         let dns_limit = remaining().map_or(PREFLIGHT_DNS_TIMEOUT, |left| {
@@ -226,12 +227,12 @@ fn redirect_request(
 }
 
 /// 预检 DNS 的时限（另受请求总预算约束）：超时按"解析失败"处理，即放行。
-/// 有代理时预检本就防不了 rebinding（见 [`preflight_dns`]），封顶只是避免本地
+/// 有代理时预检本就防不了 rebinding（见 `preflight_dns`），封顶只是避免本地
 /// DNS 不通的代理用户每次抓取都等满系统解析超时。
 const PREFLIGHT_DNS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 预检 DNS：目标是主机名时先用系统解析器解析，**任一**地址是链路本地 / 云元数据
-/// 地址即拒绝（字面 IP 由 [`check_url`] 负责）。[`send_guarded`] 对初始请求与每一跳
+/// 地址即拒绝（字面 IP 由 [`check_url`] 负责）。`send_guarded` 对初始请求与每一跳
 /// 重定向都执行一次。
 ///
 /// 为什么需要：走代理（`HTTP(S)_PROXY` 环境变量或 macOS 系统代理，如本机 Clash）
@@ -385,9 +386,41 @@ pub(crate) fn fake_lookup(table: &[(&str, &[&str])]) -> Lookup {
     )
 }
 
+/// 连接阶段的拒绝也保留类型，不能靠网络错误或响应的文字判定策略状态。
+#[derive(Debug)]
+struct DeniedHost(String);
+
+impl std::fmt::Display for DeniedHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "host '{}' resolves to a link-local / cloud-metadata address (blocked)",
+            self.0
+        )
+    }
+}
+impl std::error::Error for DeniedHost {}
+
+pub(crate) fn is_policy_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(cause) = current {
+        if cause.is::<DeniedHost>() {
+            return true;
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io.get_ref()
+            && inner.is::<DeniedHost>()
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
 /// DNS 解析器（连接阶段）：解析后剔除被拦截的地址；全部被拦截时报错。
 /// 走代理时 reqwest 不为目标主机调用它（主机名交给代理解析）——那条路径靠
-/// [`preflight_dns`] 预检兜底。
+/// `preflight_dns` 预检兜底。
 struct GuardedResolver {
     lookup: Lookup,
 }
@@ -405,10 +438,7 @@ impl reqwest::dns::Resolve for GuardedResolver {
                 .map(|ip| SocketAddr::new(*ip, 0))
                 .collect();
             if allowed.is_empty() && !resolved.is_empty() {
-                return Err(format!(
-                    "host '{host}' resolves to a link-local / cloud-metadata address (blocked)"
-                )
-                .into());
+                return Err(Box::new(DeniedHost(host)) as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
         })
@@ -705,6 +735,10 @@ mod tests {
         assert_eq!(addrs.len(), 2, "loopback stays reachable: {addrs:?}");
         let err = resolve("evil.test").await.err().expect("all blocked");
         assert!(err.to_string().contains("(blocked)"), "{err}");
+        assert!(is_policy_error(err.as_ref()));
+        assert!(!is_policy_error(&std::io::Error::other(
+            "not a policy failure (blocked)"
+        )));
         // 解析失败原样上报（连接阶段不放行未知结果）
         assert!(resolve("missing.test").await.is_err());
     }

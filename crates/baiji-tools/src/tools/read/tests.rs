@@ -384,3 +384,47 @@ async fn test_signatures_reread_cached() {
     assert!(second.content.contains("[unchanged:"), "{}", second.content);
     assert!(second.original_bytes.is_some());
 }
+
+#[tokio::test]
+async fn expired_or_incomplete_handle_falls_back_to_a_real_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = ReadTool::new(cached_env(&dir));
+    big_file(&dir, "again.rs").await;
+    let args = serde_json::json!({"path":"again.rs"});
+    let first = tool.execute(args.clone()).await.unwrap();
+    let stub = tool.execute(args.clone()).await.unwrap();
+    let handle = &stub.content.split_once("ctx:").unwrap().1[..16];
+    fs::write(tool.env.ctx_store().unwrap().join(handle), "partial")
+        .await
+        .unwrap();
+    let refreshed = tool.execute(args.clone()).await.unwrap();
+    assert_eq!(first.content, refreshed.content);
+    assert_eq!(tool.env.retrieve(handle).unwrap(), first.content);
+    assert!(
+        tool.execute(args)
+            .await
+            .unwrap()
+            .content
+            .contains("[unchanged:")
+    );
+}
+
+#[tokio::test]
+async fn streamed_page_and_map_preserve_lines_and_size_policy() {
+    let (dir, mut tool) = setup().await;
+    let text = format!("{}\r\n猫\r\n\nlast", "x".repeat(65535));
+    fs::write(dir.path().join("sample"), &text).await.unwrap();
+    let args = serde_json::json!({"path":"sample","offset":2,"limit":3});
+    let out = tool.execute(args.clone()).await.unwrap();
+    assert_eq!(out.content, "2\t猫\n3\t\n4\tlast");
+    Arc::get_mut(&mut tool.env).unwrap().max_file_size = 256;
+    assert!(tool.execute(args).await.unwrap().is_error);
+    let map = tool
+        .execute(serde_json::json!({"path":"sample","mode":"map"}))
+        .await
+        .unwrap();
+    assert!(
+        map.content
+            .contains(&format!("{} bytes, 4 lines", text.len()))
+    );
+}

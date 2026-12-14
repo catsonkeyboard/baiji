@@ -10,10 +10,12 @@
 //! 不留孤儿进程）。输出文件本身不设上限，但 `jobs output` 的交付
 //! 走 `truncate_with_meta`（预算截断 + ctx store spill，可经 expand 取回）。
 
+use super::text_io;
 use anyhow::Result;
 use async_trait::async_trait;
 use baiji_agent::{AgentTool, ToolOutput};
 use serde_json::Value;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -53,7 +55,6 @@ pub struct JobRecord {
 }
 
 /// 进程内共享的后台任务注册表（BashTool 产生、JobsTool 消费）
-#[derive(Default)]
 pub struct JobRegistry {
     inner: Mutex<RegistryInner>,
     /// 实例序号：输出文件名去重（同进程多个注册表互不干扰，如并行测试）
@@ -69,6 +70,12 @@ struct RegistryInner {
     jobs: Vec<JobRecord>,
 }
 
+impl Default for JobRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl JobRegistry {
     pub fn new() -> Self {
         Self {
@@ -79,24 +86,49 @@ impl JobRegistry {
 
     /// 登记一条任务，返回 (id, 输出文件路径)。调用方随后 spawn 并 attach watchdog。
     pub fn create(&self, command: &str) -> (u32, PathBuf) {
+        self.register(command, 0, None)
+    }
+
+    fn register(&self, command: &str, pgid: u32, path: Option<PathBuf>) -> (u32, PathBuf) {
         let mut inner = self.inner.lock().unwrap();
         inner.next_id += 1;
         let id = inner.next_id;
-        let output_file = std::env::temp_dir().join(format!(
-            "baiji-job-{}-{}-{id}.log",
-            std::process::id(),
-            self.instance
-        ));
-        // 占位记录（pgid 由 attach 补上；此间窗口极短，list 可见 RUNNING）
+        let output_file = path.unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "baiji-job-{}-{}-{id}.log",
+                std::process::id(),
+                self.instance
+            ))
+        });
         inner.jobs.push(JobRecord {
             id,
             command: command.to_string(),
             started: Instant::now(),
-            pgid: 0,
+            pgid,
             output_file: output_file.clone(),
             state: JobState::Running,
         });
         (id, output_file)
+    }
+
+    /// 先建立私有输出文件并启动子进程，再一次性发布可操作的记录。
+    /// 创建或启动失败时由临时文件守卫回收，不留下不存在的 RUNNING 任务。
+    pub(super) fn start(
+        self: &Arc<Self>,
+        command: &str,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<u32> {
+        let file = tempfile::Builder::new()
+            .prefix("baiji-job-")
+            .suffix(".log")
+            .tempfile()?;
+        cmd.stdout(file.as_file().try_clone()?)
+            .stderr(file.as_file().try_clone()?);
+        let child = cmd.spawn()?;
+        let path = file.into_temp_path().keep().map_err(|e| e.error)?;
+        let (id, _) = self.register(command, child.id().unwrap_or(0), Some(path));
+        spawn_watchdog(Arc::downgrade(self), id, child);
+        Ok(id)
     }
 
     /// 补记进程组 id（spawn 成功后调用）
@@ -189,14 +221,17 @@ fn format_elapsed(started: Instant) -> String {
 
 /// watchdog：等待子进程退出并落账（tokio::spawn 独立于工具 future——
 /// run 被取消/结束后台任务继续；进程退出时 registry Drop 负责击杀）
-pub(crate) fn spawn_watchdog(
-    registry: Arc<JobRegistry>,
+// 等待者不能成为注册表的最后一个所有者，否则 Drop 将一直等到后台任务自行退出。
+fn spawn_watchdog(
+    registry: std::sync::Weak<JobRegistry>,
     job_id: u32,
     mut child: tokio::process::Child,
 ) {
     tokio::spawn(async move {
         let status = child.wait().await;
-        registry.mark_finished(job_id, status.ok().and_then(|s| s.code()));
+        if let Some(registry) = registry.upgrade() {
+            registry.mark_finished(job_id, status.ok().and_then(|s| s.code()));
+        }
     });
 }
 
@@ -253,31 +288,53 @@ impl AgentTool for JobsTool {
                 Ok(ToolOutput::ok(lines.join("\n")))
             }
             "output" => {
-                let Some(id) = args["id"].as_u64() else {
+                let Some(id) = args["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
                     return Ok(ToolOutput::err("[Error] action=output requires an 'id'"));
                 };
-                let Some(path) = self.registry.output_file(id as u32) else {
+                let Some(path) = self.registry.output_file(id) else {
                     return Ok(ToolOutput::err(format!(
                         "[Error] no job with id {id} — use action=list to see ids"
                     )));
                 };
-                // 尚无输出（文件未创建/为空）时读作空串
-                let content = std::fs::read_to_string(&path).unwrap_or_default();
-                let (delivered, original, original_tokens) = self.env.truncate_with_meta(&content);
-                let mut out = ToolOutput::ok(delivered);
-                if let Some(bytes) = original {
-                    out = out.with_original_bytes(bytes);
-                }
-                if let Some(tokens) = original_tokens {
-                    out = out.with_original_tokens(tokens);
-                }
-                Ok(out)
+                let env = self.env.clone();
+                let output = text_io::blocking(move |cancel| {
+                    let file = match std::fs::File::open(&path) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(ToolOutput::ok(""));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    // 正在运行的任务可能持续追加。只处理打开时的快照，避免无限追尾。
+                    let len = file.metadata()?.len();
+                    let mut preview = text_io::Preview::new(env.max_output_bytes);
+                    let mut spill = env
+                        .ctx_store()
+                        .filter(|_| len > env.max_output_bytes as u64)
+                        .and_then(|dir| baiji_context::SpillWriter::new(dir).ok());
+                    text_io::chunks(file.take(len), cancel, |chunk| {
+                        preview.push(chunk);
+                        if spill
+                            .as_mut()
+                            .is_some_and(|writer| writer.push(chunk).is_err())
+                        {
+                            spill = None;
+                        }
+                        true
+                    })?;
+                    let handle = spill.and_then(|writer| writer.finish().ok());
+                    Ok(preview.finish(handle.as_deref()))
+                })
+                .await;
+                Ok(output.unwrap_or_else(|e| {
+                    ToolOutput::err(format!("[Error] reading output for job #{id}: {e}"))
+                }))
             }
             "stop" => {
-                let Some(id) = args["id"].as_u64() else {
+                let Some(id) = args["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
                     return Ok(ToolOutput::err("[Error] action=stop requires an 'id'"));
                 };
-                if self.registry.stop(id as u32) {
+                if self.registry.stop(id) {
                     Ok(ToolOutput::ok(format!("stopped job #{id}")))
                 } else {
                     Ok(ToolOutput::err(format!(
@@ -306,6 +363,75 @@ mod tests {
             JobsTool::new(env, registry.clone()),
             registry,
         )
+    }
+
+    #[tokio::test]
+    async fn failed_background_spawn_does_not_leave_a_running_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bash, _, registry) = kit(&dir.path().join("missing"));
+        let result = bash
+            .execute(serde_json::json!({"command":"echo unused","run_in_background":true}))
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(registry.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn watchdog_does_not_keep_the_registry_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bash, jobs, registry) = kit(dir.path());
+        let weak = Arc::downgrade(&registry);
+        let result = bash
+            .execute(serde_json::json!({"command":"sleep 1","run_in_background":true}))
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        drop((bash, jobs, registry));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_job_ids_do_not_alias_existing_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, jobs, registry) = kit(dir.path());
+        let (id, _) = registry.create("synthetic");
+        for action in ["output", "stop"] {
+            let out = jobs
+                .execute(serde_json::json!({"action":action,"id":(1u64<<32)+u64::from(id)}))
+                .await
+                .unwrap();
+            assert!(out.is_error);
+        }
+        assert_eq!(registry.snapshot()[0].3, JobState::Running);
+    }
+
+    #[tokio::test]
+    async fn large_output_has_the_same_handle_and_estimates_as_a_single_spill() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Arc::new(
+            ExecutionEnv::new(dir.path())
+                .with_ctx_store(dir.path())
+                .with_max_output_bytes(37),
+        );
+        let registry = Arc::new(JobRegistry::new());
+        let (id, path) = registry.create("synthetic");
+        let text = "x猫😺\n".repeat(100_000);
+        std::fs::write(&path, &text).unwrap();
+        registry.mark_finished(id, Some(0));
+        let jobs = JobsTool::new(env.clone(), registry);
+        let out = jobs
+            .execute(serde_json::json!({"action":"output","id":id}))
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        let handle = out.content.split_once("ctx:").unwrap().1.get(..16).unwrap();
+        assert_eq!(env.retrieve(handle).unwrap(), text);
+        let expected = env.truncate_with_meta(&text);
+        assert_eq!(
+            (out.content, out.original_bytes, out.original_tokens),
+            expected
+        );
     }
 
     #[tokio::test]

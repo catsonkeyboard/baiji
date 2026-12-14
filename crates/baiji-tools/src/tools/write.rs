@@ -46,23 +46,24 @@ impl AgentTool for WriteTool {
             return Ok(ToolOutput::err("[Error] missing required argument 'path'"));
         };
         let Some(content) = args["content"].as_str() else {
-            return Ok(ToolOutput::err("[Error] missing required argument 'content'"));
+            return Ok(ToolOutput::err(
+                "[Error] missing required argument 'content'",
+            ));
         };
 
         let resolved = match self.env.resolve_path(path) {
             Ok(p) => p,
-            Err(e) => return Ok(ToolOutput::err(format!("[Policy denied] {e}"))),
+            Err(e) => return Ok(ToolOutput::policy_denied(format!("[Policy denied] {e}"))),
         };
 
-        if let Some(parent) = resolved.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(e) = fs::create_dir_all(parent).await {
-                    return Ok(ToolOutput::err(format!(
-                        "[Error] creating directories for '{}': {e}",
-                        resolved.display()
-                    )));
-                }
-            }
+        if let Some(parent) = resolved.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = fs::create_dir_all(parent).await
+        {
+            return Ok(ToolOutput::err(format!(
+                "[Error] creating directories for '{}': {e}",
+                resolved.display()
+            )));
         }
 
         let bytes = content.len();
