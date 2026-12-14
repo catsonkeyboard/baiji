@@ -96,3 +96,7 @@ tracing-appender = { workspace = true }
 baiji-harness = { workspace = true }
 baiji-tools = { workspace = true }
 tempfile = { workspace = true }
+
+[[bench]]
+name = "agent_perf"
+harness = false
