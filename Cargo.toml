@@ -79,26 +79,20 @@ path = "src/main.rs"
 baiji-agent = { workspace = true }
 baiji-ai = { workspace = true }
 baiji-app = { workspace = true }
-baiji-extensions = { workspace = true }
-baiji-harness = { workspace = true }
-baiji-telemetry = { workspace = true }
-baiji-tools = { workspace = true }
 baiji-tui = { workspace = true }
 
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-regex = { workspace = true }
 dirs = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 
 [dev-dependencies]
+baiji-harness = { workspace = true }
+baiji-tools = { workspace = true }
 tempfile = { workspace = true }
-async-trait = { workspace = true }
-futures = { workspace = true }

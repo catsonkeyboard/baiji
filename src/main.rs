@@ -2,7 +2,7 @@
 //!
 //! 入口只做三件事：CLI 解析 / 日志 / 配置加载，选择确认策略（审批人），
 //! 然后分发到 TUI 或 headless 一次性执行。模型解析与整套运行时装配
-//! （执行环境、工具、插件、AgentRuntime、AgentHarness）都在 `assemble.rs`，
+//! （执行环境、工具、插件、AgentRuntime、AgentHarness）都在 `baiji-app`，
 //! 由 TUI、`baiji -e` 与常驻的 `baiji serve` 三种入口共用。
 //!
 //! CLI：
@@ -12,58 +12,64 @@
 //! - `baiji serve`           给桌面程序调用的常驻模式（标准输入输出，按行 JSON）
 //! - `baiji -V|--version`    打印版本
 
-mod assemble;
 mod cli;
-use baiji_app::config;
+use baiji_app::{AgentService, AppConfig, AssembleOptions};
 mod headless;
 mod serve;
 
 use anyhow::{Context, Result};
+use std::process::ExitCode;
 use std::sync::Arc;
 use tracing::{error, info};
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let options = cli::parse(&std::env::args().skip(1).collect::<Vec<_>>());
     if options.help {
         print!("{}", cli::USAGE);
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     if options.version {
         println!("baiji {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let baiji_dir = dirs::home_dir()
         .context("无法获取用户主目录")?
         .join(".baiji");
+    if options.trust_mcp {
+        let workdir = std::env::current_dir()?;
+        baiji_app::project::trust_mcp(&baiji_dir, &workdir)?;
+        println!("已信任当前配置 {}", workdir.join("mcporter.json").display());
+        return Ok(ExitCode::SUCCESS);
+    }
     // guard 持有到 main 返回，日志才会真正落盘
     let _log_guards = init_logging(&baiji_dir);
 
-    // --sessions：无需 Provider/密钥，直接读存储（不创建新会话）
     if options.list_sessions {
-        return headless::print_sessions(&baiji_dir.join("sessions"));
+        headless::print_sessions(&AgentService::new(baiji_dir))?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     // serve：常驻模式，配置每次运行时现读（不生成模板），标准输出只写协议消息
     if options.serve {
-        return serve::run(baiji_dir).await;
+        serve::run(baiji_dir).await?;
+        return Ok(ExitCode::SUCCESS);
     }
 
+    let service = AgentService::new(baiji_dir);
+
     // ---- 配置与 Provider ----
-    let app_config = match config::AppConfig::load() {
+    let (app_config, revision) = match AppConfig::load_for_editing() {
         Ok(config) => config,
         Err(e) => {
             eprintln!("配置加载失败: {e:#}");
-            let path = config::AppConfig::default_path()?;
+            let path = AppConfig::default_path()?;
             eprintln!("\n请编辑 {} 后重新启动。", path.display());
             return Err(e);
         }
     };
 
-    let model = assemble::resolve_model(&app_config).await?;
-
-    // ---- 执行环境与工具、Runtime、Harness（装配见 assemble.rs）----
     let workdir = std::env::current_dir().context("无法获取当前目录")?;
 
     // ---- HITL 确认策略（按模式选择）----
@@ -96,23 +102,22 @@ async fn main() -> Result<()> {
             Arc::new(baiji_tui::InteractiveApprover::new(tx))
         };
 
-    let assembled = assemble::assemble(
-        &app_config,
-        &model,
-        &baiji_dir,
-        approver,
-        assemble::AssembleOptions {
-            workdir,
-            extra_roots: vec![],
-            // TUI 一直忽略 --session：只有 headless 才续会话
-            session: options.session.clone().filter(|_| options.exec.is_some()),
-            plan: options.plan,
-            background_jobs: true,
-        },
-    )
-    .await?;
-    let mut harness = assembled.harness;
-    let job_registry = assembled.job_registry;
+    let assembled = service
+        .prepare(
+            &app_config,
+            approver,
+            AssembleOptions {
+                workdir,
+                extra_roots: vec![],
+                // TUI 一直忽略 --session：只有 headless 才续会话
+                session: options.session.clone().filter(|_| options.exec.is_some()),
+                plan: options.plan,
+                background_jobs: true,
+            },
+            false,
+        )
+        .await?;
+    let session = assembled.session.with_model_revision(revision);
 
     // ---- headless 一次性执行 ----
     if let Some(input) = options.exec.clone() {
@@ -134,7 +139,7 @@ async fn main() -> Result<()> {
                 app_config.policy.auto_continue_max_turns
             );
             headless::run_auto(
-                &mut harness,
+                &session,
                 &input,
                 false,
                 cancel,
@@ -142,16 +147,11 @@ async fn main() -> Result<()> {
             )
             .await?
         } else {
-            headless::run_once(&mut harness, &input, false, cancel).await?
+            headless::run_once(&session, &input, false, cancel).await?
         };
         info!("headless run completed (exit code {})", outcome.exit_code());
-        let code = outcome.exit_code();
-        if code != 0 {
-            // 先让日志 guard 析构落盘，再带退出码退出
-            drop(_log_guards);
-            std::process::exit(code);
-        }
-        return Ok(());
+        // 返回退出码，保证工具注册表、后台任务和日志守卫都按正常作用域析构。
+        return Ok(ExitCode::from(outcome.exit_code() as u8));
     }
 
     // ---- TUI ----
@@ -168,23 +168,9 @@ async fn main() -> Result<()> {
         .map(|u| u.language.clone())
         .and_then(|l| baiji_tui::Lang::parse(&l))
         .unwrap_or_default();
-    let tui_settings = baiji_tui::RuntimeSettings {
-        vendor: model.vendor.id.to_string(),
-        endpoint: app_config.endpoint.clone(),
-        base_url: app_config.base_url.clone(),
-        protocol: app_config.protocol.clone(),
-        model: Some(model.provider_config.model.clone()),
-        api_key: model.provider_config.api_key.clone(),
-        thinking: app_config
-            .thinking
-            .as_deref()
-            .and_then(baiji_ai::ThinkingLevel::parse),
-        external_agents: app_config.external_agents.clone().unwrap_or_default(),
-    };
-    let config_path = config::AppConfig::default_path()?;
+    let config_path = AppConfig::default_path()?;
 
-    let harness = Arc::new(tokio::sync::Mutex::new(harness));
-    let settings_summary = app_config.runtime_summary();
+    let settings_summary = app_config.startup_summary();
     let auto_continue = baiji_tui::AutoContinueConfig {
         enabled: app_config.policy.auto_continue,
         max_turns: app_config.policy.auto_continue_max_turns,
@@ -195,15 +181,15 @@ async fn main() -> Result<()> {
             app_config.policy.auto_continue_max_turns
         );
     }
-    if let Err(e) = baiji_tui::run(
-        harness,
+    if let Err(e) = baiji_tui::run_session(
+        session,
         theme,
         confirm_rx,
         config_path,
-        tui_settings,
+        assembled.settings,
         settings_summary,
         auto_continue,
-        Some(job_registry),
+        Some(assembled.jobs),
         ui_lang,
     )
     .await
@@ -212,7 +198,7 @@ async fn main() -> Result<()> {
         return Err(e);
     }
     info!("baiji exited normally");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// 日志：写入 `~/.baiji/logs/`（info.log + error.log），不落终端（stdout 归答案流）。

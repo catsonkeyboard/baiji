@@ -1,8 +1,10 @@
 //! headless 一次性执行：流式输出到 stdout，工具活动到 stderr
 
 use anyhow::Result;
-use baiji_agent::{AgentEvent, SteeringQueue};
-use baiji_harness::AgentHarness;
+use baiji_agent::AgentEvent;
+use baiji_app::{
+    AgentService, AutoContinueConfig, Continuation, RunControl, RunRequest, SessionManager,
+};
 use tokio_util::sync::CancellationToken;
 
 /// headless 运行结果
@@ -39,31 +41,25 @@ impl Outcome {
 /// - 工具开始/失败与运行错误打印到 stderr（不污染 stdout 的答案流）
 /// - `cancel`：Ctrl-C 触发后优雅收尾（终止正在跑的命令、落盘已完成的轮次）
 pub async fn run_once(
-    harness: &mut AgentHarness,
+    session: &SessionManager,
     input: &str,
     quiet: bool,
     cancel: CancellationToken,
 ) -> Result<Outcome> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    run_controlled(session, input, quiet, RunControl::with_cancel(cancel)).await
+}
 
-    let printer = tokio::spawn(async move {
-        use std::io::Write as _;
-        let mut denied = 0usize;
-        let mut by_user = 0usize;
-        let mut turns = 0u32;
-        while let Some(event) = rx.recv().await {
-            if let AgentEvent::ToolFinished { output, .. } = &event
-                && output.starts_with("[Denied")
-            {
-                denied += 1;
-                // HITL 拒绝（-y 可放行）与 hook/安全规则拦截（-y 也放不行）分开提示
-                by_user += usize::from(output.starts_with("[Denied by user]"));
-            }
-            if matches!(event, AgentEvent::TurnStarted { .. }) {
-                turns += 1;
-            }
+async fn run_controlled(
+    session: &SessionManager,
+    input: &str,
+    quiet: bool,
+    control: RunControl,
+) -> Result<Outcome> {
+    use std::io::Write as _;
+    let result = session
+        .run(RunRequest::text(input), &control, |event| {
             if quiet {
-                continue;
+                return;
             }
             match event {
                 AgentEvent::TextDelta { text } => {
@@ -85,26 +81,17 @@ pub async fn run_once(
                     let brief: String = output.chars().take(100).collect();
                     eprintln!("✗ {name}: {brief}");
                 }
-                AgentEvent::RunFailed { error } => {
-                    eprintln!("[error] {error}");
-                }
-                AgentEvent::Interrupted => {
-                    eprintln!("\n[interrupted]");
-                }
                 _ => {}
             }
-        }
-        (denied, by_user, turns)
-    });
-
-    let result = harness
-        .run(input, &tx, &cancel, &SteeringQueue::new())
+        })
         .await;
-    drop(tx);
-    let (denied_tools, denied_by_user, turns) = printer.await.unwrap_or((0, 0, 0));
-
-    if !quiet && result.is_ok() {
-        // 流式答案收尾换行
+    let summary = result?;
+    let denied_tools = summary.denied_tools;
+    let denied_by_user = summary.denied_by_user;
+    if !quiet {
+        if summary.cancelled {
+            eprintln!("\n[interrupted]");
+        }
         println!();
     }
     if !quiet && denied_by_user > 0 {
@@ -114,15 +101,15 @@ pub async fn run_once(
     }
     if !quiet && denied_tools > denied_by_user {
         eprintln!(
-            "[warning] {} tool call(s) were blocked by safety rules / hooks (not unlockable with -y)",
+            "[warning] {} tool call(s) were blocked by policy, plan mode or hooks (not unlockable with -y)",
             denied_tools - denied_by_user
         );
     }
     Ok(Outcome {
-        answer: result?,
-        cancelled: cancel.is_cancelled(),
+        answer: summary.answer,
+        cancelled: summary.cancelled,
         denied_tools,
-        turns,
+        turns: summary.turns,
     })
 }
 
@@ -130,76 +117,66 @@ pub async fn run_once(
 /// 且轮次未超上限，以固定输入继续，直到完成 / 触上限 / 被取消。
 /// Ctrl-C 一旦触发即停止接力（优雅收尾当前 run）。
 pub async fn run_auto(
-    harness: &mut AgentHarness,
+    session: &SessionManager,
     input: &str,
     quiet: bool,
     cancel: CancellationToken,
     max_turns: u32,
 ) -> Result<Outcome> {
+    let policy = AutoContinueConfig {
+        enabled: true,
+        max_turns,
+    };
     let mut turns_total = 0u32;
-    let mut current = input.to_string();
+    let mut denied_total = 0usize;
+    let mut current = input;
     let mut last;
     loop {
-        last = run_once(harness, &current, quiet, cancel.clone()).await?;
-        turns_total += last.turns;
-        if !baiji_harness::should_auto_continue(
-            true,
-            max_turns,
-            harness.has_open_todos(),
-            turns_total,
-            !last.cancelled,
-        ) {
+        let mut control = RunControl::with_cancel(cancel.clone());
+        control.turn_limit = session.remaining_turns(policy, turns_total);
+        last = run_controlled(session, current, quiet, control).await?;
+        turns_total = turns_total.saturating_add(last.turns);
+        denied_total += last.denied_tools;
+        let Continuation::Continue(next) =
+            session.continuation(policy, turns_total, last.cancelled || cancel.is_cancelled())
+        else {
             break;
-        }
+        };
         if !quiet {
             eprintln!("[auto-continue {turns_total}/{max_turns} turns] todo 仍有未完成项，继续");
         }
-        current = baiji_harness::AUTO_CONTINUE_PROMPT.to_string();
+        current = next;
     }
     last.turns = turns_total;
+    last.denied_tools = denied_total;
     Ok(last)
 }
 
 /// 打印会话列表（--sessions）。直接读存储，不创建新会话。
 /// 按项目分组：当前目录所属项目在最前，其余按最近活动排序，旧会话最后。
-pub fn print_sessions(sessions_dir: &std::path::Path) -> Result<()> {
-    let sessions = baiji_harness::JsonlStore::new(sessions_dir).list()?;
-    if sessions.is_empty() {
+pub fn print_sessions(service: &AgentService) -> Result<()> {
+    let groups = service.session_groups(std::env::current_dir().ok().as_deref())?;
+    if groups.is_empty() {
         println!("（暂无会话，位于 ~/.baiji/sessions/）");
-        return Ok(());
+    } else {
+        print!("{}", format_session_groups(&groups));
     }
-    let current_key = std::env::current_dir()
-        .ok()
-        .map(|dir| baiji_harness::project_key(&dir));
-    print!(
-        "{}",
-        format_session_groups(sessions, current_key.as_deref())
-    );
     Ok(())
 }
 
-/// 分组渲染（纯函数，测试用）：每组一段 = 头部 + 树形表
-pub fn format_session_groups(
-    sessions: Vec<baiji_harness::SessionMeta>,
-    current_project: Option<&str>,
-) -> String {
-    let mut groups = baiji_harness::group_by_project(sessions);
-    // 当前项目组提到最前（若存在）
-    if let Some(current) = current_project {
-        groups.sort_by_key(|(key, _)| *key != Some(current.to_string()));
-    }
-
+fn format_session_groups(groups: &[baiji_app::SessionGroup]) -> String {
     let mut out = String::new();
-    for (key, metas) in &groups {
-        let header = match key {
-            Some(key) if Some(key.as_str()) == current_project => format!("⌂ {key}（当前项目）"),
+    for group in groups {
+        let header = match &group.project {
+            Some(key) if group.current => format!("⌂ {key}（当前项目）"),
             Some(key) => format!("⌂ {key}"),
             None => "⌂ （未记录项目——旧版会话）".to_string(),
         };
         out.push_str(&format!("{header}\n"));
-        let tree = baiji_harness::SessionTree::from_metas(metas.clone());
-        for (depth, meta) in tree.flattened() {
-            let branch = if depth > 0 {
+        for (depth, meta) in &group.entries {
+            let branch = if *depth > 16 {
+                format!("…{depth} └ ")
+            } else if *depth > 0 {
                 format!("{}└ ", "  ".repeat(depth - 1))
             } else {
                 String::new()
@@ -207,7 +184,7 @@ pub fn format_session_groups(
             out.push_str(&format!(
                 "  {:<28} {:<20} {}{}\n",
                 meta.id,
-                &meta.created_at[..meta.created_at.len().min(19)],
+                meta.created_at.chars().take(19).collect::<String>(),
                 branch,
                 meta.title.as_deref().unwrap_or("(无标题)"),
             ));
@@ -223,6 +200,7 @@ mod tests {
     use async_trait::async_trait;
     use baiji_agent::{AgentRuntime, ToolRegistry};
     use baiji_ai::{ChatRequest, ChatResponse, Protocol, Provider, StreamChunk};
+    use baiji_harness::AgentHarness;
     use futures::StreamExt as _;
     use futures::stream::BoxStream;
     use std::sync::Arc;
@@ -263,11 +241,16 @@ mod tests {
         let session_id = {
             let runtime =
                 Arc::new(AgentRuntime::new(Arc::new(EchoProvider)).with_tools(ToolRegistry::new()));
-            let mut harness = AgentHarness::new(runtime, &sessions_dir).unwrap();
+            let harness = AgentHarness::new(runtime, &sessions_dir).unwrap();
             let id = harness.session().meta.id.clone();
-            let outcome = run_once(&mut harness, "你好", true, CancellationToken::new())
-                .await
-                .unwrap();
+            let outcome = run_once(
+                &SessionManager::from(harness),
+                "你好",
+                true,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
             assert_eq!(outcome.answer, "答案");
             assert_eq!(outcome.exit_code(), 0);
             id
@@ -297,7 +280,7 @@ mod tests {
     impl TodoScriptProvider {
         fn tool_calls(&self, n: u32) -> Vec<StreamChunk> {
             let (id, args) = if self.never_done || n > 1 {
-                let i = (n + 1) / 2;
+                let i = n.div_ceil(2);
                 (
                     format!("t{n}"),
                     format!("{{\"action\":\"add\",\"content\":\"task {i}\"}}"),
@@ -405,7 +388,7 @@ mod tests {
     fn todo_harness(
         provider: Arc<TodoScriptProvider>,
         sessions_dir: &std::path::Path,
-    ) -> (AgentHarness, std::sync::Arc<baiji_harness::TodoStore>) {
+    ) -> (SessionManager, std::sync::Arc<baiji_harness::TodoStore>) {
         let todos = std::sync::Arc::new(baiji_harness::TodoStore::new());
         let mut registry = ToolRegistry::new();
         registry.register(std::sync::Arc::new(baiji_harness::TodoTool::new(
@@ -414,13 +397,13 @@ mod tests {
         let runtime = Arc::new(AgentRuntime::new(provider).with_tools(registry));
         let mut harness = AgentHarness::new(runtime, sessions_dir).unwrap();
         harness.set_todos(todos.clone());
-        (harness, todos)
+        (harness.into(), todos)
     }
 
     #[tokio::test]
     async fn test_run_auto_completes_all_todos() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut harness, todos) = todo_harness(
+        let (session, todos) = todo_harness(
             std::sync::Arc::new(TodoScriptProvider {
                 never_done: false,
                 calls: std::sync::atomic::AtomicU32::new(0),
@@ -428,15 +411,9 @@ mod tests {
             dir.path(),
         );
 
-        let outcome = run_auto(
-            &mut harness,
-            "做个三步任务",
-            true,
-            CancellationToken::new(),
-            20,
-        )
-        .await
-        .unwrap();
+        let outcome = run_auto(&session, "做个三步任务", true, CancellationToken::new(), 20)
+            .await
+            .unwrap();
 
         // 4 次 run(初始 + 3 次接力)× 每次 2 轮 = 8 轮
         assert_eq!(outcome.turns, 8, "expected 4 runs x 2 turns");
@@ -452,9 +429,9 @@ mod tests {
                 .all(|t| t.status == baiji_harness::TodoStatus::Done)
         );
         // 接力输入进入历史（3 次）
-        let relay_count = harness
-            .session()
-            .messages
+        let relay_count = session
+            .history()
+            .await
             .iter()
             .filter(|m| m.content == baiji_harness::AUTO_CONTINUE_PROMPT)
             .count();
@@ -462,9 +439,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_continue_respects_plan_mode_even_with_unfinished_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, todos) = todo_harness(
+            Arc::new(TodoScriptProvider {
+                never_done: true,
+                calls: std::sync::atomic::AtomicU32::new(0),
+            }),
+            dir.path(),
+        );
+        session.set_plan_mode(true);
+        let outcome = run_auto(&session, "plan only", true, CancellationToken::new(), 10)
+            .await
+            .unwrap();
+        assert!(todos.has_open());
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(
+            session
+                .history()
+                .await
+                .iter()
+                .filter(|m| m.role == baiji_ai::Role::User)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_denial_survives_headless_execution_and_session_reload() {
+        struct Denied;
+        #[async_trait]
+        impl baiji_agent::AgentTool for Denied {
+            fn name(&self) -> &str {
+                "todo"
+            }
+            fn description(&self) -> &str {
+                "Denied by test policy"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(&self, _: serde_json::Value) -> Result<baiji_agent::ToolOutput> {
+                Ok(baiji_agent::ToolOutput::policy_denied("当前工作区只读"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(Denied));
+        let provider = Arc::new(TodoScriptProvider {
+            never_done: true,
+            calls: std::sync::atomic::AtomicU32::new(0),
+        });
+        let runtime = Arc::new(AgentRuntime::new(provider).with_tools(tools));
+        let harness = AgentHarness::new(runtime, dir.path()).unwrap();
+        let id = harness.session().meta.id.clone();
+        let outcome = run_once(&harness.into(), "add tasks", true, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!((outcome.exit_code(), outcome.denied_tools), (2, 3));
+        let saved = baiji_harness::JsonlStore::new(dir.path())
+            .load(&id)
+            .unwrap();
+        let statuses: Vec<_> = saved
+            .messages
+            .iter()
+            .filter_map(|message| message.tool_results.as_ref())
+            .flatten()
+            .map(|result| result.status)
+            .collect();
+        assert_eq!(statuses, [Some(baiji_agent::ToolStatus::DeniedByPolicy); 3]);
+    }
+
+    #[tokio::test]
+    async fn zero_auto_budget_does_not_record_input_or_contact_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(TodoScriptProvider {
+            never_done: true,
+            calls: std::sync::atomic::AtomicU32::new(0),
+        });
+        let (session, _) = todo_harness(provider.clone(), dir.path());
+        let error = run_auto(&session, "limited", true, CancellationToken::new(), 0)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("turn budget exhausted"));
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(session.history().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_budget_limits_the_final_run_to_remaining_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(TodoScriptProvider {
+            never_done: true,
+            calls: std::sync::atomic::AtomicU32::new(0),
+        });
+        let (session, _) = todo_harness(provider.clone(), dir.path());
+        // 代理即使在最后一轮仍请求工具，整个接力链也不能再调用第 4 次模型。
+        let error = run_auto(&session, "limited", true, CancellationToken::new(), 3)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("达到最大迭代次数 (1)"));
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
     async fn test_run_auto_stops_at_turn_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut harness, todos) = todo_harness(
+        let (session, todos) = todo_harness(
             std::sync::Arc::new(TodoScriptProvider {
                 never_done: true,
                 calls: std::sync::atomic::AtomicU32::new(0),
@@ -472,16 +553,16 @@ mod tests {
             dir.path(),
         );
 
-        let outcome = run_auto(&mut harness, "无限任务", true, CancellationToken::new(), 4)
+        let outcome = run_auto(&session, "无限任务", true, CancellationToken::new(), 4)
             .await
             .unwrap();
 
         // 2 次 run × 2 轮 = 4 轮触顶停止；todo 仍有未完成项
         assert_eq!(outcome.turns, 4);
         assert!(todos.has_open());
-        let relay_count = harness
-            .session()
-            .messages
+        let relay_count = session
+            .history()
+            .await
             .iter()
             .filter(|m| m.content == baiji_harness::AUTO_CONTINUE_PROMPT)
             .count();
@@ -502,7 +583,8 @@ mod tests {
             mk("b1", Some("beta-2222"), "2026-04-01T10:00:00+00:00"),
             mk("a1", Some("alpha-1111"), "2026-02-01T10:00:00+00:00"),
         ];
-        let out = format_session_groups(sessions, Some("alpha-1111"));
+        let groups = baiji_app::SessionGroup::from_sessions(sessions, Some("alpha-1111"));
+        let out = format_session_groups(&groups);
         // 当前项目组在最前，附标注；旧会话组殿后
         let alpha_pos = out.find("alpha-1111（当前项目）").unwrap();
         let beta_pos = out.find("beta-2222").unwrap();
