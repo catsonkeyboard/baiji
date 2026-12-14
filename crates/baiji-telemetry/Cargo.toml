@@ -7,4 +7,8 @@ license.workspace = true
 description = "Telemetry span/event contracts for baiji (noop default)"
 
 [dependencies]
+tokio = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

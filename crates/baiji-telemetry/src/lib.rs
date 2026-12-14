@@ -6,6 +6,11 @@
 
 use std::sync::{Arc, Mutex};
 
+mod jsonl;
+mod trace;
+pub use jsonl::JsonlTelemetry;
+pub use trace::TraceSpan;
+
 /// 属性值
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttrValue {
@@ -70,6 +75,10 @@ pub trait Span: Send + Sync {
 
 /// 遥测契约
 pub trait Telemetry: Send + Sync {
+    fn enabled(&self) -> bool {
+        true
+    }
+
     /// 开始一个 span
     fn span(&self, name: &str, attributes: Vec<(String, AttrValue)>) -> Box<dyn Span>;
     /// 记录一个瞬时事件
@@ -81,6 +90,10 @@ pub trait Telemetry: Send + Sync {
 pub struct NoopTelemetry;
 
 impl Telemetry for NoopTelemetry {
+    fn enabled(&self) -> bool {
+        false
+    }
+
     fn span(&self, _name: &str, _attributes: Vec<(String, AttrValue)>) -> Box<dyn Span> {
         Box::new(NoopSpan)
     }
@@ -202,178 +215,6 @@ impl Span for RecordingSpan {
     }
 }
 
-// ========== JSONL 文件后端 ==========
-//
-// 每条 span_start / span_end / event 追加一行 JSON（时间戳为 Unix 毫秒，
-// 零额外依赖）。用于离线分析 Agent 运行（BAIJI_TELEMETRY=file 启用）。
-//
-// 写入走 mpsc channel + 专用后台线程：调用线程只做序列化与入队
-// （持锁仅为 send，微秒级），文件 IO 不再阻塞 agent 主路径。
-// ts_ms 在入队时打点（事件发生时刻，保真度不低于旧同步实现）。
-// mpst Sender 为 !Sync，用 Mutex 包一层以满足 Telemetry: Sync。
-
-/// 后台写线程的消息
-enum WriterMsg {
-    /// 一行完整 JSON（已含 ts_ms）
-    Line(String),
-    /// 排空回执：写入方 flush 文件后 ack
-    Flush(std::sync::mpsc::SyncSender<()>),
-}
-
-/// JSONL 落盘后端
-pub struct JsonlTelemetry {
-    tx: Arc<Mutex<std::sync::mpsc::Sender<WriterMsg>>>,
-}
-
-impl JsonlTelemetry {
-    /// 打开（追加模式）一个轨迹文件；文件不存在时创建。
-    /// 同时启动后台写线程；所有发送端析构后线程自动排空退出。
-    pub fn open(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
-        use std::io::Write as _;
-        if let Some(parent) = path.as_ref().parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        let (tx, rx) = std::sync::mpsc::channel::<WriterMsg>();
-        std::thread::Builder::new()
-            .name("baiji-telemetry-jsonl".to_string())
-            .spawn(move || {
-                for msg in rx {
-                    match msg {
-                        WriterMsg::Line(line) => {
-                            let _ = writeln!(file, "{line}");
-                        }
-                        WriterMsg::Flush(ack) => {
-                            let _ = file.flush();
-                            let _ = ack.send(());
-                        }
-                    }
-                }
-                // 通道关闭（所有发送端析构）：收尾 flush
-                let _ = file.flush();
-            })?;
-        Ok(Self {
-            tx: Arc::new(Mutex::new(tx)),
-        })
-    }
-
-    /// 阻塞等待队列中已入队的记录全部写入并 flush 文件。
-    /// 后台线程已退出时静默返回。测试与进程退出前调用。
-    pub fn flush(&self) {
-        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(0);
-        let sent = {
-            let Ok(tx) = self.tx.lock() else { return };
-            tx.send(WriterMsg::Flush(ack_tx))
-        };
-        if sent.is_ok() {
-            let _ = ack_rx.recv();
-        }
-    }
-
-    /// 序列化并入队（调用线程不触碰文件）
-    fn enqueue(tx: &Arc<Mutex<std::sync::mpsc::Sender<WriterMsg>>>, mut record: serde_json::Value) {
-        record["ts_ms"] = serde_json::json!(now_ms());
-        let line = record.to_string();
-        let Ok(tx) = tx.lock() else { return };
-        let _ = tx.send(WriterMsg::Line(line));
-    }
-}
-
-fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
-
-fn attrs_to_json(attributes: &[(String, AttrValue)]) -> serde_json::Value {
-    serde_json::Map::from_iter(
-        attributes
-            .iter()
-            .map(|(k, v)| (k.clone(), attr_to_json(v))),
-    )
-    .into()
-}
-
-fn attr_to_json(value: &AttrValue) -> serde_json::Value {
-    match value {
-        AttrValue::Str(s) => serde_json::json!(s),
-        AttrValue::Int(i) => serde_json::json!(i),
-        AttrValue::Uint(u) => serde_json::json!(u),
-        AttrValue::Float(f) => serde_json::json!(f),
-        AttrValue::Bool(b) => serde_json::json!(b),
-    }
-}
-
-struct JsonlSpan {
-    tx: Arc<Mutex<std::sync::mpsc::Sender<WriterMsg>>>,
-    name: String,
-    started_ms: u128,
-    /// span 生命周期内追加的属性（end 时随结束记录一并落盘）
-    attrs: Mutex<Vec<(String, AttrValue)>>,
-}
-
-impl Span for JsonlSpan {
-    fn set_attribute(&self, key: &str, value: AttrValue) {
-        self.attrs
-            .lock()
-            .unwrap()
-            .push((key.to_string(), value));
-    }
-
-    fn end(self: Box<Self>) {
-        self.finish(None);
-    }
-
-    fn end_with_error(self: Box<Self>, message: &str) {
-        self.finish(Some(message));
-    }
-}
-
-impl JsonlSpan {
-    fn finish(self: Box<Self>, error: Option<&str>) {
-        let attrs = self.attrs.lock().unwrap().clone();
-        let record = serde_json::json!({
-            "kind": "span_end",
-            "name": self.name,
-            "duration_ms": now_ms().saturating_sub(self.started_ms),
-            "attrs": attrs_to_json(&attrs),
-            "error": error,
-        });
-        JsonlTelemetry::enqueue(&self.tx, record);
-    }
-}
-
-impl Telemetry for JsonlTelemetry {
-    fn span(&self, name: &str, attributes: Vec<(String, AttrValue)>) -> Box<dyn Span> {
-        // start 行携带构造属性；运行期追加属性在 span_end 行
-        let record = serde_json::json!({
-            "kind": "span_start",
-            "name": name,
-            "attrs": attrs_to_json(&attributes),
-        });
-        Self::enqueue(&self.tx, record);
-        Box::new(JsonlSpan {
-            tx: Arc::clone(&self.tx),
-            name: name.to_string(),
-            started_ms: now_ms(),
-            attrs: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn event(&self, name: &str, attributes: Vec<(String, AttrValue)>) {
-        let record = serde_json::json!({
-            "kind": "event",
-            "name": name,
-            "attrs": attrs_to_json(&attributes),
-        });
-        Self::enqueue(&self.tx, record);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,10 +321,7 @@ mod tests {
         let path = dir.join("trace.jsonl");
         {
             let tel = JsonlTelemetry::open(&path).expect("open");
-            let span = tel.span(
-                "agent.tool",
-                attrs(&[("name", AttrValue::from("bash"))]),
-            );
+            let span = tel.span("agent.tool", attrs(&[("name", AttrValue::from("bash"))]));
             span.set_attribute("duration_ms", AttrValue::Uint(42));
             span.set_attribute("is_error", AttrValue::Bool(false));
             span.end();
