@@ -14,6 +14,7 @@
 
 mod cli;
 use baiji_app::{AgentService, AppConfig, AssembleOptions};
+mod doctor;
 mod headless;
 mod serve;
 
@@ -37,6 +38,9 @@ async fn main() -> Result<ExitCode> {
     let baiji_dir = dirs::home_dir()
         .context("无法获取用户主目录")?
         .join(".baiji");
+    if let Some(json) = options.doctor {
+        return Ok(doctor::run(&baiji_dir, &std::env::current_dir()?, json));
+    }
     if options.trust_mcp {
         let workdir = std::env::current_dir()?;
         baiji_app::project::trust_mcp(&baiji_dir, &workdir)?;
