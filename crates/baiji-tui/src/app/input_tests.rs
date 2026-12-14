@@ -67,12 +67,14 @@ fn app_with_provider(dir: &std::path::Path, provider: Arc<dyn baiji_ai::Provider
     );
     let harness = AgentHarness::new(runtime, dir.join("sessions")).unwrap();
     App::new(
-        Arc::new(tokio::sync::Mutex::new(harness)),
+        harness.into(),
         Theme::dark(),
         None,
         dir.join("config.json"),
         RuntimeSettings {
             vendor: "glm".to_string(),
+            base_url: None,
+            protocol: None,
             endpoint: None,
             model: Some("glm-4.7".to_string()),
             api_key: "k".to_string(),
@@ -86,8 +88,294 @@ fn app_with_provider(dir: &std::path::Path, provider: Arc<dyn baiji_ai::Provider
     )
 }
 
-fn tx() -> UnboundedSender<UiEvent> {
-    mpsc::unbounded_channel().0
+fn tx() -> mpsc::Sender<UiEvent> {
+    mpsc::channel(UI_EVENT_CAPACITY).0
+}
+
+#[tokio::test]
+async fn wizard_key_is_masked_across_the_entire_terminal_and_separate_from_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.wizard = Some(ConfigWizard::new("glm", None));
+    app.wizard.as_mut().unwrap().step = WizardStep::Key;
+    app.handle_paste("sample-密钥-1234\n".into());
+    press(&mut app, K::Left, M::NONE).await;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(!screen.contains("sample-") && !screen.contains("密钥"));
+    assert!(screen.contains("•••▏•"));
+    assert!(app.input.is_empty());
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(app.wizard.as_ref().unwrap().api_key, "sample-密钥-1234");
+    press(&mut app, K::Esc, M::NONE).await;
+    assert!(app.input.is_empty());
+    assert!(!app.history.contains("sample-密钥-1234"));
+}
+
+#[tokio::test]
+async fn wizard_list_ignores_paste_and_preserves_chat_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.input.set("draft");
+    app.wizard = Some(ConfigWizard::new("glm", None));
+    app.handle_paste("wrong place".into());
+    press(&mut app, K::Esc, M::NONE).await;
+    assert_eq!(app.input(), "draft");
+}
+
+#[tokio::test]
+async fn closed_wizard_cannot_deliver_models_to_the_next_wizard() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    for key in [K::Esc, K::Enter] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut first = ConfigWizard::new("glm", None);
+        first.step = WizardStep::Model;
+        first.discovery = Some(Box::pin(async move { rx.await.unwrap() }));
+        app.wizard = Some(first);
+        {
+            let mut receive = Box::pin(ConfigWizard::receive_models(&mut app.wizard));
+            assert!(futures::poll!(&mut receive).is_pending());
+        }
+        press(&mut app, key, M::NONE).await;
+        if key == K::Enter {
+            assert_eq!(app.wizard.as_ref().unwrap().step, WizardStep::ModelManual);
+        }
+        assert!(tx.is_closed());
+        let mut second = ConfigWizard::new("openai", None);
+        second.step = WizardStep::Model;
+        second.discovery = Some(Box::pin(async {
+            Ok(vec![baiji_ai::ModelInfo {
+                id: "new".into(),
+                ..Default::default()
+            }])
+        }));
+        app.wizard = Some(second);
+        assert!(tx.send(Err("old request".into())).is_err());
+        ConfigWizard::receive_models(&mut app.wizard).await;
+        let current = app.wizard.as_ref().unwrap();
+        assert!(current.discovery.is_none() && current.models_error.is_none());
+        assert_eq!(current.models[0].id, "new");
+    }
+}
+
+#[tokio::test]
+async fn unresolved_wizard_key_never_replaces_the_saved_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    let raw = r#"{"vendor":"glm","api_key":"synthetic"}"#;
+    std::fs::write(&app.config_path, raw).unwrap();
+    let mut wizard = ConfigWizard::new("glm", None);
+    wizard.api_key = "$BAIJI_UNDEFINED_TUI_TEST_KEY".into();
+    wizard.model = Some("new".into());
+    app.wizard = Some(wizard);
+    app.apply_wizard().await;
+    assert_eq!(app.settings.model.as_deref(), Some("glm-4.7"));
+    assert_eq!(std::fs::read_to_string(&app.config_path).unwrap(), raw);
+}
+
+fn external_app(dir: &std::path::Path) -> App {
+    let spec = baiji_tools::ExternalAgentSpec {
+        name: "localprobe".into(),
+        command: "printf 'ran:%s' {prompt}".into(),
+        description: String::new(),
+        timeout_secs: 5,
+    };
+    let mut tools = baiji_agent::ToolRegistry::new();
+    let env = Arc::new(baiji_tools::ExecutionEnv::new(dir));
+    baiji_tools::register_external_agents(&mut tools, &env, std::slice::from_ref(&spec));
+    let gate = baiji_agent::ConfirmationGate::new(
+        vec![spec.name.clone()],
+        Arc::new(baiji_agent::DenyAllApprover),
+    );
+    let runtime = baiji_agent::AgentRuntime::new(Arc::new(Echo))
+        .with_tools(tools)
+        .with_confirmation(gate);
+    let mut harness = AgentHarness::new(Arc::new(runtime), dir.join("external-sessions")).unwrap();
+    harness.set_workdir(dir);
+    let mut settings = test_app(dir).settings;
+    settings.external_agents = vec![spec];
+    App::new(
+        harness.into(),
+        Theme::dark(),
+        None,
+        dir.join("config.json"),
+        settings,
+        String::new(),
+        AutoContinueConfig::default(),
+        None,
+        crate::i18n::Lang::En,
+    )
+}
+
+#[tokio::test]
+async fn slash_agent_honors_plan_and_confirmation_and_does_not_record_output() {
+    let dir = tempfile::tempdir().unwrap();
+    for (plan, expected) in [
+        (true, baiji_agent::ToolStatus::DeniedByPolicy),
+        (false, baiji_agent::ToolStatus::DeniedByUser),
+    ] {
+        let mut app = external_app(dir.path());
+        let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+        if plan {
+            app.handle_slash("plan", "on", &tx).await;
+        }
+        app.handle_slash("localprobe", "test", &tx).await;
+        let mut statuses = vec![];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while app.agent_running {
+                let UiEvent::Agent(event) = rx.recv().await.unwrap() else {
+                    continue;
+                };
+                if let AgentEvent::ToolFinished { status, .. } = &event {
+                    statuses.push(*status);
+                }
+                app.on_agent_event(event, &tx);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(statuses, [expected]);
+        assert!(app.session.history().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn busy_slash_agent_does_not_replace_the_active_cancel_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = external_app(dir.path());
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.agent_running = true;
+    let original = app.control.cancel.clone();
+    app.handle_slash("localprobe", "test", &tx).await;
+    app.handle_key(KeyEvent::new(K::Esc, M::NONE), &tx).await;
+    assert!(original.is_cancelled());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn tui_uses_the_sessions_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = external_app(dir.path());
+    assert_eq!(app.workdir, dir.path());
+}
+
+#[tokio::test]
+async fn chinese_spec_uses_a_readable_filename_in_its_own_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = external_app(dir.path());
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.handle_slash("spec", "优化会话管理", &tx).await;
+    while app.agent_running {
+        if let UiEvent::Agent(event) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            app.on_agent_event(event, &tx);
+        }
+    }
+    assert!(dir.path().join(".baiji/specs").is_dir());
+    assert_eq!(
+        app.session.info().unwrap().workflow,
+        "spec:优化会话管理:draft"
+    );
+    assert!(
+        app.lines
+            .iter()
+            .any(|l| matches!(l,ChatLine::System(s) if s.contains("优化会话管理.md")))
+    );
+}
+
+#[tokio::test]
+async fn changing_vendor_does_not_reuse_custom_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.settings.base_url = Some("https://custom.test".into());
+    let mut wizard = ConfigWizard::new("glm", None);
+    wizard.selected = baiji_ai::all_vendors()
+        .iter()
+        .position(|vendor| vendor.id != "glm")
+        .unwrap();
+    app.wizard = Some(wizard);
+    app.wizard_enter(&tx()).await;
+    assert!(app.wizard.is_none());
+    assert!(matches!(app.lines.last(), Some(ChatLine::System(line)) if line.contains("base_url")));
+    assert_eq!(app.settings.vendor, "glm");
+}
+
+#[tokio::test]
+async fn invalid_model_switch_preserves_saved_and_active_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    std::fs::write(&app.config_path, "{}").unwrap();
+    let mut wizard = ConfigWizard::new("glm", Some("unknown-endpoint"));
+    wizard.model = Some("bad".into());
+    app.wizard = Some(wizard);
+    app.apply_wizard().await;
+    assert_eq!(app.settings.model.as_deref(), Some("glm-4.7"));
+    assert_eq!(std::fs::read_to_string(&app.config_path).unwrap(), "{}");
+}
+
+#[tokio::test]
+async fn panicking_hook_does_not_leave_the_ui_running() {
+    struct BadHook;
+    #[async_trait::async_trait]
+    impl baiji_agent::Hook for BadHook {
+        fn name(&self) -> &str {
+            "bad"
+        }
+        async fn on_run_start(&self, _: &str) -> anyhow::Result<()> {
+            panic!("test-hook-private-message");
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut hooks = baiji_agent::HookRegistry::new();
+    hooks.register(Arc::new(BadHook));
+    let runtime = Arc::new(baiji_agent::AgentRuntime::new(Arc::new(Echo)).with_hooks(hooks));
+    let mut app = test_app(dir.path());
+    app.session = AgentHarness::new(runtime, dir.path().join("test"))
+        .unwrap()
+        .into();
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.spawn_run("hello".into(), tx.clone());
+    let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap();
+    let Some(UiEvent::Agent(event @ AgentEvent::RunFailed { .. })) = received else {
+        panic!("expected one failed event");
+    };
+    app.on_agent_event(event, &tx);
+    assert!(!app.agent_running);
+    assert!(app.session.info().is_some());
+    assert!(rx.try_recv().is_err());
+    assert!(
+        app.lines
+            .iter()
+            .any(|line| matches!(line, ChatLine::System(msg) if msg.contains("Internal error")))
+    );
+}
+
+#[tokio::test]
+async fn terminal_event_observes_released_harness() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.spawn_run("hello".into(), tx);
+    while let Some(event) = rx.recv().await {
+        if matches!(event, UiEvent::Agent(ref e) if e.is_terminal()) {
+            assert!(app.session.info().is_some());
+            return;
+        }
+    }
+    panic!("missing terminal event");
 }
 
 async fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
@@ -198,7 +486,10 @@ async fn test_paste_keeps_newlines_placeholder_and_guard() {
     // 粘贴守卫：紧随粘贴的 Enter 是粘贴内容的一部分 → 换行，不提交
     press(&mut app, K::Enter, M::NONE).await;
     assert_eq!(app.input(), "fn main() {\n    hi();\n}\n");
-    assert!(app.steering.is_empty(), "guarded Enter must not submit");
+    assert!(
+        app.control.steering.is_empty(),
+        "guarded Enter must not submit"
+    );
     app.input.clear();
 
     // ≥5 行：占位符显示，提交时展开回原文
@@ -212,7 +503,7 @@ async fn test_paste_keeps_newlines_placeholder_and_guard() {
     // 守卫过期（>150ms）后的 Enter 正常提交
     app.last_paste = Some(Instant::now() - Duration::from_secs(1));
     press(&mut app, K::Enter, M::NONE).await;
-    let submitted = app.steering.drain();
+    let submitted = app.control.steering.drain();
     assert_eq!(submitted, vec![format!("why? {trace}")]);
     assert!(app.input().is_empty());
     // 历史里存展开后的全文
@@ -225,7 +516,7 @@ async fn test_paste_keeps_newlines_placeholder_and_guard() {
     app.handle_paste("x".to_string());
     press(&mut app, K::Enter, M::NONE).await;
     press(&mut app, K::Enter, M::NONE).await;
-    assert_eq!(app.steering.drain(), vec!["x".to_string()]);
+    assert_eq!(app.control.steering.drain(), vec!["x".to_string()]);
 }
 
 #[tokio::test]
@@ -312,7 +603,7 @@ async fn test_esc_clears_draft_before_exit() {
     app.agent_running = true;
     type_str(&mut app, "keep me").await;
     assert!(!press(&mut app, K::Esc, M::NONE).await);
-    assert!(app.cancel.is_cancelled());
+    assert!(app.control.cancel.is_cancelled());
     assert_eq!(app.input(), "keep me");
 }
 
@@ -395,9 +686,9 @@ async fn test_leftover_steering_is_resubmitted() {
         let mut app = test_app(dir.path());
         app.agent_running = true;
         // 最终回答流式输出期间输入的两条 steering（runtime 已不会再消费）
-        app.steering.push("also update the docs");
-        app.steering.push("and the tests");
-        let old_queue = Arc::clone(&app.steering);
+        app.control.steering.push("also update the docs");
+        app.control.steering.push("and the tests");
+        let old_queue = Arc::clone(&app.control.steering);
         app.on_agent_event(end, &tx());
         assert!(app.agent_running, "a follow-up run starts");
         assert_eq!(
@@ -407,7 +698,7 @@ async fn test_leftover_steering_is_resubmitted() {
         );
         assert!(old_queue.is_empty());
         assert!(
-            !Arc::ptr_eq(&old_queue, &app.steering),
+            !Arc::ptr_eq(&old_queue, &app.control.steering),
             "the follow-up run has a fresh queue"
         );
     }
@@ -426,9 +717,9 @@ async fn test_leftover_steering_is_resubmitted() {
 
     // 新 run 紧接着开始（自动接力 / 计划批准等）时，遗留消息转入新队列
     let mut app = test_app(dir.path());
-    app.steering.push("carry me");
+    app.control.steering.push("carry me");
     app.spawn_run("next".to_string(), tx());
-    assert_eq!(app.steering.drain(), vec!["carry me".to_string()]);
+    assert_eq!(app.control.steering.drain(), vec!["carry me".to_string()]);
 }
 
 #[test]
@@ -512,6 +803,49 @@ fn test_multiline_input_render_and_cursor() {
     assert!(app.overlay_active());
 }
 
+#[tokio::test]
+async fn plan_and_thinking_are_live_while_stream_is_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_provider(dir.path(), Arc::new(Pending));
+    std::fs::write(&app.config_path, r#"{"vendor":"glm","model":"glm-4.7"}"#).unwrap();
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.spawn_run("task".into(), tx.clone());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert!(matches!(
+            rx.recv().await,
+            Some(UiEvent::Agent(AgentEvent::TurnStarted { .. }))
+        ));
+        assert!(app.session.info().is_none());
+        let duplicate = app
+            .session
+            .run(
+                RunRequest::text("duplicate"),
+                &RunControl::default(),
+                |_| {
+                    panic!("a rejected run should not emit progress");
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.to_string(), "session is busy");
+        app.handle_slash("plan", "on", &tx).await;
+        app.handle_slash("thinking", "low", &tx).await;
+        assert!(app.session.plan_mode());
+        assert_eq!(app.session.thinking(), Some(baiji_ai::ThinkingLevel::Low));
+        app.handle_key(KeyEvent::new(K::Esc, M::NONE), &tx).await;
+        while let Some(UiEvent::Agent(event)) = rx.recv().await {
+            if event.is_terminal() {
+                assert!(matches!(event, AgentEvent::Interrupted));
+                assert!(app.session.info().is_some());
+                return;
+            }
+        }
+        panic!("cancel did not deliver a terminal event");
+    })
+    .await
+    .expect("a command blocked approval/cancellation processing");
+}
+
 /// 「运行中输入纠正，再按 Esc」：旧 run 被取消，纠正作为新 run 补发。
 /// 旧 run 的收尾事件不能把新 run 标成已结束——否则界面显示 ready，
 /// 空输入 Esc 直接退出，回车再开一个并发 run（取消令牌被替换）。
@@ -520,7 +854,7 @@ async fn test_esc_redirect_keeps_the_follow_up_run_running() {
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_with_provider(dir.path(), Arc::new(Pending));
-    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+    let (ui_tx, mut ui_rx) = mpsc::channel::<UiEvent>(UI_EVENT_CAPACITY);
 
     app.spawn_run("first task".to_string(), ui_tx.clone());
     // 等旧 run 真正开跑（已发出请求、停在流上）
@@ -538,9 +872,9 @@ async fn test_esc_redirect_keeps_the_follow_up_run_running() {
         }
     }
 
-    app.steering.push("do this instead");
+    app.control.steering.push("do this instead");
     app.handle_key(KeyEvent::new(K::Esc, M::NONE), &ui_tx).await;
-    let first_cancel = app.cancel.clone();
+    let first_cancel = app.control.cancel.clone();
     assert!(first_cancel.is_cancelled());
 
     // 处理旧 run 的全部收尾事件，直到补发的新 run 开跑，再留一段静默期
@@ -585,10 +919,10 @@ async fn test_esc_redirect_keeps_the_follow_up_run_running() {
     );
     assert!(app.agent_running, "the follow-up run is still in flight");
     assert!(
-        !app.cancel.is_cancelled(),
+        !app.control.cancel.is_cancelled(),
         "Esc now targets the follow-up run, not the cancelled one"
     );
-    app.cancel.cancel();
+    app.control.cancel.cancel();
 }
 
 /// /config 输入 API key 时按 Esc：key 不能留在输入框里——否则下一次回车会把它
@@ -601,7 +935,8 @@ async fn test_esc_in_wizard_input_step_discards_the_typed_text() {
         app.wizard = Some(ConfigWizard::new("glm", None));
         app.wizard.as_mut().unwrap().step = step.clone();
         type_str(&mut app, "sk-secret-123").await;
-        assert_eq!(app.input.text(), "sk-secret-123");
+        assert_eq!(app.wizard.as_ref().unwrap().input.text(), "sk-secret-123");
+        assert!(app.input.is_empty());
 
         press(&mut app, K::Esc, M::NONE).await;
         assert!(app.wizard.is_none(), "{step:?}");

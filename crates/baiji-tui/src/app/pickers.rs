@@ -59,11 +59,8 @@ impl SessionPicker {
             .cloned()
             .collect();
         let tree = baiji_harness::SessionTree::from_metas(visible);
-        let (depths, items): (Vec<usize>, Vec<SessionMeta>) = tree
-            .flattened()
-            .into_iter()
-            .map(|(depth, meta)| (depth, meta.clone()))
-            .unzip();
+        let (depths, items): (Vec<usize>, Vec<SessionMeta>) =
+            tree.into_flattened().into_iter().unzip();
         self.selected = items
             .iter()
             .position(|m| m.id == self.current_id)
@@ -117,7 +114,9 @@ impl SessionPicker {
             .map(|(meta, depth)| {
                 let mark = if meta.id == current_id { "▸ " } else { "  " };
                 let title = meta.title.as_deref().unwrap_or(no_title);
-                let branch = if *depth > 0 {
+                let branch = if *depth > 16 {
+                    format!("…{depth} └ ")
+                } else if *depth > 0 {
                     format!("{}└ ", "  ".repeat(depth - 1))
                 } else {
                     String::new()
@@ -136,7 +135,6 @@ impl SessionPicker {
             .collect()
     }
 }
-
 
 /// 子代理角色面板状态（数据每帧从 harness 快照，热重载后即时刷新）
 pub struct SubagentsPanel {
@@ -202,4 +200,3 @@ impl PendingConfirm {
         }
     }
 }
-

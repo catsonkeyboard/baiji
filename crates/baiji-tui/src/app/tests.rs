@@ -22,6 +22,192 @@ fn test_sanitize_paste() {
     assert_eq!(sanitize_paste(""), "");
 }
 
+/// 上下文占用移到输入框顶边框：App 镜像 in-run 预算 → 百分比；状态栏不再含 ctx
+#[test]
+fn test_ctx_budget_percent_and_status_bar() {
+    use async_trait::async_trait;
+    use baiji_agent::{AgentRuntime, ToolRegistry};
+    use baiji_ai::{ChatRequest, ChatResponse, Protocol, Provider, StreamChunk};
+    use futures::StreamExt as _;
+    use futures::stream::BoxStream;
+
+    struct Echo;
+    #[async_trait]
+    impl Provider for Echo {
+        async fn chat(&self, _: ChatRequest) -> anyhow::Result<ChatResponse> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            _: ChatRequest,
+        ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamChunk>>> {
+            Ok(futures::stream::iter(vec![Ok(StreamChunk::Done)]).boxed())
+        }
+        fn protocol(&self) -> Protocol {
+            Protocol::OpenAIChat
+        }
+        fn model(&self) -> &str {
+            "mock"
+        }
+        fn provider_name(&self) -> &str {
+            "mock"
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(AgentRuntime::new(Arc::new(Echo)).with_tools(ToolRegistry::new()));
+    let mut harness = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+    harness.set_context_window(50_000);
+    let budget = harness.context_budget() as u64;
+    let mut app = App::new(
+        harness.into(),
+        Theme::dark(),
+        None,
+        dir.path().join("config.json"),
+        RuntimeSettings {
+            vendor: "glm".to_string(),
+            base_url: None,
+            protocol: None,
+            endpoint: None,
+            model: Some("glm-4.7".to_string()),
+            api_key: "k".to_string(),
+            thinking: None,
+            external_agents: Vec::new(),
+        },
+        String::new(),
+        AutoContinueConfig::default(),
+        None,
+        crate::i18n::Lang::En,
+    );
+    assert_eq!(app.context_budget(), budget, "App 镜像启动时的 in-run 预算");
+    assert_eq!(app.context_percent(), None, "尚无 usage 数据时不显示");
+
+    let (ui_tx, _rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.handle_agent_event(
+        AgentEvent::UsageReported {
+            input_tokens: budget as u32,
+            output_tokens: 0,
+        },
+        &ui_tx,
+    );
+    assert_eq!(app.context_percent(), Some(100), "占用 = 预算 → 100%");
+    // 状态栏不再携带 ctx（移到输入框顶边框），会话号仍在
+    assert!(
+        !app.status_right().contains("ctx"),
+        "{}",
+        app.status_right()
+    );
+    assert!(app.status_right().contains("session"));
+    assert_eq!(app.git_dirty(), None, "未刷新前无数据");
+}
+
+/// Codex 风格布局渲染（TestBackend）：无顶栏；输入框顶边框挂 ctx 百分比与预算；
+/// 框内底部 footer 行挂模型·目录·分支与发送提示
+#[test]
+fn test_codex_style_layout_render() {
+    use async_trait::async_trait;
+    use baiji_agent::{AgentRuntime, ToolRegistry};
+    use baiji_ai::{ChatRequest, ChatResponse, Protocol, Provider, StreamChunk};
+    use futures::StreamExt as _;
+    use futures::stream::BoxStream;
+
+    struct Echo;
+    #[async_trait]
+    impl Provider for Echo {
+        async fn chat(&self, _: ChatRequest) -> anyhow::Result<ChatResponse> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            _: ChatRequest,
+        ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamChunk>>> {
+            Ok(futures::stream::iter(vec![Ok(StreamChunk::Done)]).boxed())
+        }
+        fn protocol(&self) -> Protocol {
+            Protocol::OpenAIChat
+        }
+        fn model(&self) -> &str {
+            "glm-4.7"
+        }
+        fn provider_name(&self) -> &str {
+            "mock"
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(AgentRuntime::new(Arc::new(Echo)).with_tools(ToolRegistry::new()));
+    let mut harness = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+    harness.set_context_window(50_000);
+    let budget = harness.context_budget() as u64;
+    let mut app = App::new(
+        harness.into(),
+        Theme::dark(),
+        None,
+        dir.path().join("config.json"),
+        RuntimeSettings {
+            vendor: "glm".to_string(),
+            base_url: None,
+            protocol: None,
+            endpoint: None,
+            model: Some("glm-4.7".to_string()),
+            api_key: "k".to_string(),
+            thinking: None,
+            external_agents: Vec::new(),
+        },
+        String::new(),
+        AutoContinueConfig::default(),
+        None,
+        crate::i18n::Lang::En,
+    );
+    let (ui_tx, _rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    // tokens = 预算的一半 → 顶边框精确 "50%"
+    app.handle_agent_event(
+        AgentEvent::UsageReported {
+            input_tokens: (budget / 2) as u32,
+            output_tokens: 0,
+        },
+        &ui_tx,
+    );
+    app.lines.push(ChatLine::Assistant("hello".to_string()));
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.clear().unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect();
+    let plain = |s: &str| s.replace(' ', "");
+
+    // 无顶栏：首行是聊天区，不再有品牌行
+    assert!(!rows[0].contains("baiji"), "no top header: {}", rows[0]);
+    assert!(
+        !rows.iter().any(|r| r.contains("██████╗")),
+        "welcome not drawn"
+    );
+    // 顶边框：ctx 百分比（左）+ 预算（右）
+    assert!(
+        rows.iter().any(|r| r.contains("50%")),
+        "ctx percent on input border"
+    );
+    assert!(
+        rows.iter().any(|r| plain(r).contains(&plain(
+            &crate::ui::budget_label(app.context_budget()).unwrap()
+        ))),
+        "budget label on input border"
+    );
+    // footer 行：模型 + 发送提示（测试目录非本仓库时分支可能为 None，不做断言）
+    assert!(
+        rows.iter()
+            .any(|r| plain(r).contains(&plain("glm-4.7")) && r.contains("⏎ send")),
+        "footer line with model and send hint"
+    );
+}
+
 /// 全布局渲染冒烟（TestBackend）：修复过 chunks 越界 panic 的回归测试；
 /// 含向导输入步骤的按键/粘贴路径（回归：字符曾被吞掉）
 #[tokio::test]
@@ -56,28 +242,37 @@ async fn test_render_all_layouts_no_panic() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(AgentRuntime::new(Arc::new(Echo)).with_tools(ToolRegistry::new()));
+    let fake = baiji_tools::ExternalAgentSpec {
+        name: "fakeagent".into(),
+        command: "printf 'ans:%s' {prompt}".into(),
+        description: String::new(),
+        timeout_secs: 10,
+    };
+    let mut tools = ToolRegistry::new();
+    baiji_tools::register_external_agents(
+        &mut tools,
+        &Arc::new(baiji_tools::ExecutionEnv::new(dir.path())),
+        std::slice::from_ref(&fake),
+    );
+    let runtime = Arc::new(AgentRuntime::new(Arc::new(Echo)).with_tools(tools));
     let mut harness = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+    harness.set_workdir(dir.path());
     let todo_store = Arc::new(baiji_harness::TodoStore::new());
     harness.set_todos(todo_store.clone());
     let mut app = App::new(
-        Arc::new(tokio::sync::Mutex::new(harness)),
+        harness.into(),
         Theme::dark(),
         None,
         dir.path().join("config.json"),
         RuntimeSettings {
             vendor: "glm".to_string(),
+            base_url: None,
+            protocol: None,
             endpoint: None,
             model: Some("glm-4.7".to_string()),
             api_key: "k".to_string(),
             thinking: None,
-            // 假外部 agent：验证动态命令 ghost 与分发（printf 立即返回）
-            external_agents: vec![baiji_tools::tools::external_agent::ExternalAgentSpec {
-                name: "fakeagent".to_string(),
-                command: "printf 'ans:%s' {prompt}".to_string(),
-                description: String::new(),
-                timeout_secs: 10,
-            }],
+            external_agents: vec![fake],
         },
         "max_turns: 24 · compaction: on (auto)".to_string(),
         AutoContinueConfig::default(),
@@ -85,8 +280,7 @@ async fn test_render_all_layouts_no_panic() {
         // 冒烟测试验证中文包（默认英文包另有单测）
         crate::i18n::Lang::Zh,
     );
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     let screen = |t: &ratatui::Terminal<ratatui::backend::TestBackend>| -> Vec<String> {
         let buffer = t.backend().buffer();
         (0..buffer.area.height)
@@ -128,7 +322,8 @@ async fn test_render_all_layouts_no_panic() {
     );
     // 思考流同样贴底滚动（回归：旧 400 字符尾部窗口呈"前沿收缩"而非滚动）
     // 保留一行历史：空会话画的是欢迎屏而非聊天区
-    app.lines = vec![ChatLine::user("go")];
+    app.lines.clear();
+    app.lines.push(ChatLine::user("go"));
     app.thinking = format!("{}思考尾部标记", "推理".repeat(400));
     app.scroll_to_bottom();
     terminal.clear().unwrap(); // TestBackend 宽字符差分残留：断言前全量重绘
@@ -141,11 +336,14 @@ async fn test_render_all_layouts_no_panic() {
     );
     app.thinking.clear();
     // 恢复后续断言用的代码块消息
-    app.lines = vec![
+    app.lines.clear();
+    for line in [
         ChatLine::Assistant("fn main() {\n    hi();\n}".to_string()),
         ChatLine::Assistant(format!("{}终点标记", "中文".repeat(400))),
-    ];
-    app.scroll = 0;
+    ] {
+        app.lines.push(line);
+    }
+    app.scroll_to_top();
     terminal.clear().unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     let rows = screen(&terminal);
@@ -207,7 +405,15 @@ async fn test_render_all_layouts_no_panic() {
     let rows = screen(&terminal);
     // 宽字符的跳过格在 TestBackend 里呈现为空格：比对前去掉
     let plain = |s: &str| s.replace(' ', "");
-    assert!(rows.iter().any(|r| r.contains("Todo")), "todo panel title");
+    // 标题跟随语言包（该测试 App 用 zh）：标题 + 完成计数上边框
+    assert!(
+        rows.iter().any(|r| plain(r).contains(&plain("任务清单"))),
+        "todo panel title"
+    );
+    assert!(
+        rows.iter().any(|r| plain(r).contains("1/3")),
+        "todo panel done/total count"
+    );
     assert!(
         rows.iter()
             .any(|r| plain(r).contains(&plain("实现悬浮面板")))
@@ -217,7 +423,9 @@ async fn test_render_all_layouts_no_panic() {
     terminal.clear().unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     assert!(
-        !screen(&terminal).iter().any(|r| r.contains("Todo")),
+        !screen(&terminal)
+            .iter()
+            .any(|r| plain(r).contains(&plain("任务清单"))),
         "panel hidden when list empty"
     );
 
@@ -238,7 +446,7 @@ async fn test_render_all_layouts_no_panic() {
     app.tool_calls = 0;
 
     // /thinking <level>：热切换 + 落盘（save 读文件，先写入基线配置）
-    let ui_tx = tokio::sync::mpsc::unbounded_channel().0;
+    let ui_tx = tokio::sync::mpsc::channel(UI_EVENT_CAPACITY).0;
     std::fs::write(
         dir.path().join("config.json"),
         r#"{"vendor":"glm","api_key":"k"}"#,
@@ -253,7 +461,7 @@ async fn test_render_all_layouts_no_panic() {
         "persisted to the config file"
     );
     assert_eq!(
-        app.harness.try_lock().unwrap().thinking_level(),
+        app.session.thinking(),
         Some(baiji_ai::ThinkingLevel::High),
         "runtime hot-swapped"
     );
@@ -271,10 +479,7 @@ async fn test_render_all_layouts_no_panic() {
     // /plan 计划模式：镜像切换 + runtime 门控生效 + 状态栏与输入框指示
     app.handle_slash("plan", "", &ui_tx).await;
     assert!(app.plan_mode(), "slash toggles the display mirror");
-    assert!(
-        app.harness.try_lock().unwrap().plan_mode(),
-        "runtime gate hot-swapped"
-    );
+    assert!(app.session.plan_mode(), "runtime gate hot-swapped");
     assert!(app.status_right().contains("计划·只读"));
     terminal.clear().unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
@@ -286,7 +491,7 @@ async fn test_render_all_layouts_no_panic() {
     );
     app.handle_slash("plan", "off", &ui_tx).await;
     assert!(!app.plan_mode());
-    assert!(!app.harness.try_lock().unwrap().plan_mode());
+    assert!(!app.session.plan_mode());
 
     // 批准流：开启 → 模拟计划回答完成 → awaiting → 空回车批准执行
     app.handle_slash("plan", "on", &ui_tx).await;
@@ -322,7 +527,7 @@ async fn test_render_all_layouts_no_panic() {
     .unwrap();
     let registry = Arc::new(baiji_agent::SubagentRegistry::new(vec![agents_dir]));
     registry.load();
-    app.harness.lock().await.set_subagents(registry);
+    app.session.set_subagents(registry).await;
     app.handle_slash("subagents", "", &ui_tx).await;
     assert!(app.subagents_rows().is_some(), "panel opens");
     terminal.clear().unwrap();
@@ -359,7 +564,7 @@ async fn test_render_all_layouts_no_panic() {
         "Tab completes the dynamic command"
     );
     // 分发：独立通道收事件（ToolStarted / ToolFinished / RunCompleted）
-    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(UI_EVENT_CAPACITY);
     app.handle_slash("fakeagent", "hello", &tx2).await;
     assert!(app.agent_running, "external run marks the running state");
     let mut finished = String::new();
@@ -384,11 +589,11 @@ async fn test_render_all_layouts_no_panic() {
     app.agent_running = false; // RunCompleted 由事件循环处理，这里手动复位
 
     // 工作流模式命令：spec / goal / experts
-    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+    let (tx3, mut rx3) = tokio::sync::mpsc::channel(UI_EVENT_CAPACITY);
     // 等待此前后台 run（计划批准/Echo）释放 harness 锁，保证断言确定性
     async fn wait_lock(app: &App) {
         for _ in 0..200 {
-            if app.harness.try_lock().is_ok() {
+            if app.session.info().is_some() {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -396,14 +601,11 @@ async fn test_render_all_layouts_no_panic() {
     }
     wait_lock(&app).await;
     app.handle_slash("experts", "", &tx3).await;
-    assert!(
-        app.harness.try_lock().unwrap().experts_active(),
-        "experts toggled on"
-    );
+    assert!(app.session.info().unwrap().experts, "experts toggled on");
     app.handle_slash("goal", "ship the release", &tx3).await;
     wait_lock(&app).await;
     assert_eq!(
-        app.harness.try_lock().unwrap().goal_objective(),
+        app.session.info().unwrap().goal.as_deref(),
         Some("ship the release".to_string()).as_deref()
     );
     assert!(app.agent_running, "goal starts a run");
@@ -411,7 +613,7 @@ async fn test_render_all_layouts_no_panic() {
     // spec：无任务清单时 approve 提示补稿；show/list 不 panic
     app.handle_slash("spec", "add dark mode toggle", &tx3).await;
     wait_lock(&app).await;
-    assert!(app.harness.try_lock().unwrap().spec_active().is_some());
+    assert!(app.session.info().unwrap().has_spec);
     app.agent_running = false;
     app.handle_slash("spec", "approve", &tx3).await;
     // 该冒烟测试用中文包运行（见 App::new 的 Lang::Zh）；
@@ -423,14 +625,14 @@ async fn test_render_all_layouts_no_panic() {
     );
     app.handle_slash("spec", "list", &tx3).await;
     app.handle_slash("spec", "off", &tx3).await;
-    assert!(app.harness.try_lock().unwrap().spec_active().is_none());
+    assert!(!app.session.info().unwrap().has_spec);
     app.handle_slash("goal", "off", &tx3).await;
     app.handle_slash("experts", "off", &tx3).await;
-    assert!(!app.harness.try_lock().unwrap().experts_active());
+    assert!(!app.session.info().unwrap().experts);
     let _ = rx3.try_recv(); // 排空（后台 run 事件，不参与断言）
 
     // /todos 与 /quit 命令分发（Enter 路径）
-    let ui_tx = tokio::sync::mpsc::unbounded_channel().0;
+    let ui_tx = tokio::sync::mpsc::channel(UI_EVENT_CAPACITY).0;
     todo_store.replace(vec![baiji_harness::TodoItem {
         id: 1,
         content: "分析依赖".to_string(),
@@ -476,7 +678,7 @@ async fn test_render_all_layouts_no_panic() {
             .any(|r| r.replace(' ', "").contains(&"切换模型".to_string())),
         "status bar shows the ghost command's usage"
     );
-    let ui_tx = tokio::sync::mpsc::unbounded_channel().0;
+    let ui_tx = tokio::sync::mpsc::channel(UI_EVENT_CAPACITY).0;
     app.handle_key(KeyEvent::new(K::Tab, M::NONE), &ui_tx).await;
     assert_eq!(app.input(), "/model ", "Tab accepts the ghost completion");
     // 参数区不再出补全；未知前缀也没有
@@ -535,7 +737,6 @@ async fn test_render_all_layouts_no_panic() {
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     if let Some(w) = app.wizard.as_mut() {
         w.step = WizardStep::Model;
-        w.fetching = false;
         w.models_error = Some("401".to_string());
     }
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
@@ -547,22 +748,26 @@ async fn test_render_all_layouts_no_panic() {
 
     // 输入步骤按键路径：字符/退格/粘贴必须进输入框（回归：曾被吞掉）
     use crossterm::event::{KeyCode as K, KeyModifiers as M};
-    let ui_tx = tokio::sync::mpsc::unbounded_channel().0;
+    let ui_tx = tokio::sync::mpsc::channel(UI_EVENT_CAPACITY).0;
     app.handle_key(KeyEvent::new(K::Char('s'), M::NONE), &ui_tx)
         .await;
-    assert_eq!(app.input(), "s", "after 's'");
+    assert_eq!(app.wizard.as_ref().unwrap().input.text(), "s", "after 's'");
     app.handle_key(KeyEvent::new(K::Char('k'), M::NONE), &ui_tx)
         .await;
-    assert_eq!(app.input(), "sk", "after 'k'");
+    assert_eq!(app.wizard.as_ref().unwrap().input.text(), "sk", "after 'k'");
     app.handle_key(KeyEvent::new(K::Backspace, M::NONE), &ui_tx)
         .await;
-    assert_eq!(app.input(), "s", "after backspace");
+    assert_eq!(
+        app.wizard.as_ref().unwrap().input.text(),
+        "s",
+        "after backspace"
+    );
     app.handle_key(KeyEvent::new(K::Char('-'), M::NONE), &ui_tx)
         .await;
-    assert_eq!(app.input(), "s-", "after '-'");
+    assert_eq!(app.wizard.as_ref().unwrap().input.text(), "s-", "after '-'");
     // 粘贴同样进输入框（含尾随换行被净化）
     app.handle_paste("live-key\n".to_string());
-    assert_eq!(app.input(), "s-live-key");
+    assert_eq!(app.wizard.as_ref().unwrap().input.text(), "s-live-key");
     // Esc 关闭向导
     app.handle_key(KeyEvent::new(K::Esc, M::NONE), &ui_tx).await;
     assert!(!app.wizard_active());

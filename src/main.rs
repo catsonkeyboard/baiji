@@ -171,6 +171,8 @@ async fn main() -> Result<()> {
     let tui_settings = baiji_tui::RuntimeSettings {
         vendor: model.vendor.id.to_string(),
         endpoint: app_config.endpoint.clone(),
+        base_url: app_config.base_url.clone(),
+        protocol: app_config.protocol.clone(),
         model: Some(model.provider_config.model.clone()),
         api_key: model.provider_config.api_key.clone(),
         thinking: app_config

@@ -14,7 +14,7 @@ mod confirm;
 mod diff;
 mod i18n;
 mod markdown;
-mod settings;
+use baiji_app::settings;
 mod theme;
 mod tool_display;
 mod ui;
@@ -36,6 +36,7 @@ pub use theme::Theme;
 /// - `settings`：当前生效设置镜像（/model、向导、状态栏使用）
 /// - `jobs`：后台任务注册表（/tasks、/kill；未启用时传 None）
 /// - `lang`：界面语言（ui.language；默认英文）
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     harness: Arc<tokio::sync::Mutex<AgentHarness>>,
     theme: Theme,
@@ -44,7 +45,35 @@ pub async fn run(
     settings: RuntimeSettings,
     settings_summary: String,
     auto_continue: AutoContinueConfig,
-    jobs: Option<Arc<baiji_tools::tools::jobs::JobRegistry>>,
+    jobs: Option<Arc<baiji_app::JobRegistry>>,
+    lang: Lang,
+) -> Result<()> {
+    let session = baiji_app::SessionManager::from_shared(harness).await;
+    run_session(
+        session,
+        theme,
+        confirm_rx,
+        config_path,
+        settings,
+        settings_summary,
+        auto_continue,
+        jobs,
+        lang,
+    )
+    .await
+}
+
+/// 使用应用层准备好的会话进入 TUI。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session(
+    session: baiji_app::SessionManager,
+    theme: Theme,
+    confirm_rx: Option<UnboundedReceiver<ConfirmDialog>>,
+    config_path: std::path::PathBuf,
+    settings: RuntimeSettings,
+    settings_summary: String,
+    auto_continue: AutoContinueConfig,
+    jobs: Option<Arc<baiji_app::JobRegistry>>,
     lang: Lang,
 ) -> Result<()> {
     // 提示词历史与全局配置同目录：~/.baiji/prompt-history.jsonl
@@ -52,7 +81,7 @@ pub async fn run(
         .parent()
         .map(|dir| dir.join("prompt-history.jsonl"));
     let mut app = app::App::new(
-        harness,
+        session,
         theme,
         confirm_rx,
         config_path,

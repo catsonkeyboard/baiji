@@ -41,12 +41,14 @@ fn test_app(dir: &std::path::Path) -> App {
 
 fn app_with_harness(dir: &std::path::Path, harness: AgentHarness) -> App {
     App::new(
-        Arc::new(tokio::sync::Mutex::new(harness)),
+        harness.into(),
         Theme::dark(),
         None,
         dir.join("config.json"),
         RuntimeSettings {
             vendor: "glm".to_string(),
+            base_url: None,
+            protocol: None,
             endpoint: None,
             model: Some("glm-4.7".to_string()),
             api_key: "k".to_string(),
@@ -193,7 +195,7 @@ async fn test_todo_panel_updates_during_run_and_follows_sessions() {
     let mut app = app_with_harness(dir.path(), harness);
     let session_id = app.session_id.clone();
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+    let (ui_tx, mut ui_rx) = mpsc::channel(UI_EVENT_CAPACITY);
 
     app.spawn_run("Build a feature".into(), ui_tx.clone());
     assert_eq!(
@@ -224,10 +226,7 @@ async fn test_todo_panel_updates_during_run_and_follows_sessions() {
             app.on_agent_event(event, &ui_tx);
         }
         assert!(app.agent_running);
-        assert!(
-            app.harness.try_lock().is_err(),
-            "run must still hold the lock"
-        );
+        assert!(app.session.info().is_none(), "run must still hold the lock");
         let rows = draw(&mut app, &mut terminal);
         assert!(rows.iter().any(|r| r.contains("Todo")), "{rows:?}");
         assert!(
@@ -274,7 +273,7 @@ async fn test_todo_panel_updates_during_run_and_follows_sessions() {
 async fn test_tool_events_render_summary_diff_and_failure() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = test_app(dir.path());
-    let ui_tx = mpsc::unbounded_channel().0;
+    let ui_tx = mpsc::channel(UI_EVENT_CAPACITY).0;
 
     // bash：`$ 命令` 摘要 + 结果首行
     app.handle_agent_event(started("b1", "bash", json!({"command": "ls -la"})), &ui_tx);
@@ -340,7 +339,7 @@ async fn test_tool_events_render_summary_diff_and_failure() {
 async fn test_parallel_results_pair_by_id_not_arrival_order() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = test_app(dir.path());
-    let ui_tx = mpsc::unbounded_channel().0;
+    let ui_tx = mpsc::channel(UI_EVENT_CAPACITY).0;
 
     app.handle_agent_event(started("r1", "read", json!({"path": "a.rs"})), &ui_tx);
     app.handle_agent_event(started("r2", "grep", json!({"pattern": "todo"})), &ui_tx);
@@ -351,7 +350,7 @@ async fn test_parallel_results_pair_by_id_not_arrival_order() {
     app.handle_agent_event(finished("r2", "grep", "c.rs:1: todo", false), &ui_tx);
     app.handle_agent_event(finished("r1", "read", "fn a() {}", false), &ui_tx);
 
-    assert_eq!(app.lines.len(), 7, "{:#?}", app.lines);
+    assert_eq!(app.lines.len(), 7, "{:#?}", &app.lines[..]);
     assert_eq!(app.lines[0], call("r1", "● read(a.rs)"));
     assert_eq!(app.lines[1], result("⎿ fn a() {}"));
     assert_eq!(app.lines[2], call("r2", "● grep(\"todo\")"));
@@ -381,7 +380,7 @@ async fn test_parallel_results_pair_by_id_not_arrival_order() {
 async fn test_streamed_text_flushes_before_tool_calls() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = test_app(dir.path());
-    let ui_tx = mpsc::unbounded_channel().0;
+    let ui_tx = mpsc::channel(UI_EVENT_CAPACITY).0;
 
     app.handle_agent_event(
         AgentEvent::TextDelta {
@@ -404,8 +403,8 @@ async fn test_streamed_text_flushes_before_tool_calls() {
         &ui_tx,
     );
     assert_eq!(
-        app.lines,
-        vec![
+        &app.lines[..],
+        &[
             ChatLine::assistant("Let me look."),
             call("r1", "● read(a.rs)"),
             result("⎿ fn a() {}"),
@@ -479,6 +478,93 @@ async fn test_rebuild_lines_replays_summaries_and_diffs() {
     assert!(rows.iter().any(|r| r.trim() == "Done"), "{rows:#?}");
     assert!(!rows.iter().any(|r| r.contains("**Done**")));
     assert!(rows.iter().any(|r| r.contains("│ ⋯")), "edits separator");
+}
+
+/// 纯内存终端上的同机对照。只校验显示内容，不给机器速度设门槛。
+#[test]
+fn long_chat_viewport_redraw() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    let mut terminal = Terminal::new(TestBackend::new(112, 36)).unwrap();
+    let turns = if cfg!(debug_assertions) { 300 } else { 6_000 };
+    let samples = if cfg!(debug_assertions) { 3 } else { 21 };
+    for i in 0..turns {
+        app.lines
+            .push(ChatLine::user(format!("question-{i} review data handling")));
+        app.lines.push(ChatLine::assistant(format!(
+            "**answer-{i}** for `src/lib.rs` with a test\n\n- first step\n- second step"
+        )));
+    }
+    fn sample(app: &mut App, terminal: &mut Terminal<TestBackend>, name: &str, count: usize) {
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..count {
+            let start = Instant::now();
+            terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        println!(
+            "{name} median {:?}, p95 {:?}",
+            times[count / 2],
+            times[count * 95 / 100]
+        );
+    }
+    app.jump_to_bottom();
+    sample(&mut app, &mut terminal, "history", samples);
+    assert!(
+        screen(&terminal)
+            .join("\n")
+            .contains(&format!("answer-{}", turns - 1))
+    );
+    app.streaming = "## Stream\n\n- pending **item**\n\n".repeat(100);
+    app.streaming.push_str("tail-marker");
+    app.jump_to_bottom();
+    sample(
+        &mut app,
+        &mut terminal,
+        "history + unchanged stream",
+        samples,
+    );
+    assert!(screen(&terminal).join("\n").contains("tail-marker"));
+    app.scroll_to_top();
+    assert!(
+        draw(&mut app, &mut terminal)
+            .join("\n")
+            .contains("question-0")
+    );
+}
+
+#[test]
+fn resizing_tracks_the_real_bottom_and_preserves_manual_scroll() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    for i in 0..75 {
+        app.lines.push(ChatLine::assistant(format!(
+            "message {i} with enough text to wrap on narrow screens"
+        )));
+    }
+    app.lines.push(ChatLine::assistant("last-marker"));
+    let mut wide = Terminal::new(TestBackend::new(110, 28)).unwrap();
+    let mut narrow = Terminal::new(TestBackend::new(36, 18)).unwrap();
+    assert!(draw(&mut app, &mut wide).join("\n").contains("last-marker"));
+    let old_bottom = app.chat_bottom;
+    assert!(
+        draw(&mut app, &mut narrow)
+            .join("\n")
+            .contains("last-marker")
+    );
+    assert!(app.chat_bottom > old_bottom);
+    app.scroll_up(1);
+    assert!(!app.follow_bottom);
+    app.scroll_down(1);
+    draw(&mut app, &mut narrow);
+    assert!(app.follow_bottom);
+    app.scroll_to_top();
+    draw(&mut app, &mut wide);
+    assert_eq!(app.scroll, 0);
+    assert!(!app.follow_bottom);
+    assert_eq!(app.chat_bottom, old_bottom);
 }
 
 #[tokio::test]
@@ -626,9 +712,55 @@ async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
     });
     app.pending = Some(pending);
     let rows = draw(&mut app, &mut terminal);
-    let reason_row = rows.iter().position(|r| r.contains("Irreversible")).expect("reason title");
-    let command_row = rows.iter().position(|r| r.contains("git reset --hard HEAD~1")).unwrap();
+    let reason_row = rows
+        .iter()
+        .position(|r| r.contains("Irreversible"))
+        .expect("reason title");
+    let command_row = rows
+        .iter()
+        .position(|r| r.contains("git reset --hard HEAD~1"))
+        .unwrap();
     assert!(reason_row < command_row, "reason sits above the command");
-    assert!(rows.iter().any(|r| r.contains("discards uncommitted changes")));
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("discards uncommitted changes"))
+    );
     assert!(rows.iter().any(|r| r.contains("justification: user asked")));
+}
+
+#[tokio::test]
+async fn foreign_preview_never_dispatches_input_or_changes_the_bound_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let runtime = Arc::new(AgentRuntime::new(Arc::new(Echo)));
+    let h = AgentHarness::new_with_project(runtime.clone(), &sessions, Some("A".into())).unwrap();
+    let other = AgentHarness::new_with_project(runtime, &sessions, Some("B".into())).unwrap();
+    let id = &other.session().meta.id;
+    baiji_harness::JsonlStore::new(&sessions)
+        .append(
+            id,
+            &baiji_harness::Record::Message {
+                message: baiji_ai::Message::user("from B"),
+            },
+        )
+        .unwrap();
+    let mut app = app_with_harness(dir.path(), h);
+    let original = app.session_id.clone();
+    app.input.set("draft");
+    app.lines.push(ChatLine::user("from A"));
+    app.switch_session(id).await;
+    assert_eq!(app.preview_project(), Some("B"));
+    let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    let text = draw(&mut app, &mut terminal).join("\n");
+    assert!(text.contains("Read-only history") && text.contains("from B"));
+    let (tx, _rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.handle_paste("ignore".into());
+    for code in [KeyCode::Enter, KeyCode::Esc] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx)
+            .await;
+    }
+    assert_eq!(app.session.id().await, original);
+    assert_eq!(app.input(), "draft");
+    assert_eq!(&app.lines[..], &[ChatLine::user("from A")]);
+    assert!(!app.agent_running);
 }

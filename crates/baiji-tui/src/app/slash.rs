@@ -5,16 +5,22 @@ use super::helpers::{format_bytes, slash_commands};
 use super::pickers::SubagentsPanel;
 use super::wizard::{ConfigWizard, WizardStep};
 use super::{App, ChatLine, UiEvent};
-use crate::settings;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc;
 
 impl App {
     pub(crate) async fn handle_slash(
         &mut self,
         cmd: &str,
         args: &str,
-        ui_tx: &UnboundedSender<UiEvent>,
+        ui_tx: &mpsc::Sender<UiEvent>,
     ) -> bool {
+        // 运行中不能在事件循环里排队等待会话写锁，否则审批和 Esc 都收不到。
+        if self.agent_running && matches!(cmd, "goal" | "experts" | "spec") {
+            self.lines.push(ChatLine::System(
+                self.strings.cmd_blocked_running.to_string(),
+            ));
+            return false;
+        }
         match cmd {
             "quit" => return true,
             "help" => {
@@ -23,7 +29,7 @@ impl App {
                     .map(|(name, _)| format!("/{name}"))
                     .collect();
                 self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.cmd_help_tpl,
+                    self.strings.cmd_help_tpl,
                     &[&list.join(" · ")],
                 )));
                 self.lines
@@ -41,7 +47,7 @@ impl App {
                         })
                         .collect();
                     self.lines.push(ChatLine::System(crate::i18n::fill(
-                        &self.strings.cmd_templates_tpl,
+                        self.strings.cmd_templates_tpl,
                         &[&list.join(" · ")],
                     )));
                 }
@@ -67,9 +73,9 @@ impl App {
                 let s = &self.settings;
                 let workflow = {
                     let w = self
-                        .harness
-                        .try_lock()
-                        .map(|h| h.workflow_summary())
+                        .session
+                        .info()
+                        .map(|info| info.workflow)
                         .unwrap_or_default();
                     if w.is_empty() {
                         String::new()
@@ -77,14 +83,14 @@ impl App {
                         format!("\nworkflow: {w}")
                     }
                 };
-                let external = if s.external_agents.is_empty() {
+                let external = if self.external_commands.is_empty() {
                     String::new()
                 } else {
                     format!(
                         "\nexternal agents: {}",
-                        s.external_agents
+                        self.external_commands
                             .iter()
-                            .map(|a| format!("/{}", a.name))
+                            .map(|name| format!("/{name}"))
                             .collect::<Vec<_>>()
                             .join(" ")
                     )
@@ -122,25 +128,14 @@ impl App {
                     let s = &self.settings;
                     let mut wizard = ConfigWizard::new(&s.vendor, s.endpoint.as_deref());
                     wizard.step = WizardStep::Model;
-                    wizard.fetching = true;
                     self.wizard = Some(wizard);
-                    self.spawn_model_discovery();
+                    self.start_model_discovery();
                 } else {
-                    let mut new_settings = self.settings.clone();
-                    new_settings.model = Some(args.to_string());
-                    // 复用向导生效路径
-                    self.wizard = Some(ConfigWizard {
-                        step: WizardStep::ModelManual,
-                        vendor: new_settings.vendor.clone(),
-                        endpoint: new_settings.endpoint.clone(),
-                        api_key: String::new(),
-                        model: new_settings.model.clone(),
-                        models: Vec::new(),
-                        models_error: None,
-                        fetching: false,
-                        selected: 0,
-                    });
-                    // 直接应用
+                    let mut wizard =
+                        ConfigWizard::new(&self.settings.vendor, self.settings.endpoint.as_deref());
+                    wizard.step = WizardStep::ModelManual;
+                    wizard.model = Some(args.to_string());
+                    self.wizard = Some(wizard);
                     self.apply_wizard().await;
                 }
             }
@@ -158,87 +153,84 @@ impl App {
                         self.strings.cmd_blocked_running.to_string(),
                     ));
                 } else {
-                    let result = self.harness.lock().await.start_new_session();
+                    let result = self.session.new_session().await;
                     match result {
                         Ok(id) => {
                             self.session_id = id.clone();
                             self.rebuild_lines(&[]);
-                            // 会话级台账归零
-                            self.context_tokens = 0;
-                            self.bytes_saved = 0;
-                            self.tokens_saved = 0;
-                            self.tools_total = 0;
+                            self.reset_session_state();
                             self.lines.push(ChatLine::System(crate::i18n::fill(
-                                &self.strings.cmd_new_done_tpl,
+                                self.strings.cmd_new_done_tpl,
                                 &[&id],
                             )));
                         }
                         Err(e) => {
                             self.lines.push(ChatLine::System(crate::i18n::fill(
-                                &self.strings.cmd_new_fail_tpl,
+                                self.strings.cmd_new_fail_tpl,
                                 &[&e],
                             )));
                         }
                     }
                 }
             }
-            "session" => {
-                let info = self.harness.try_lock().ok().map(|h| {
-                    let meta = &h.session().meta;
-                    (
-                        meta.id.clone(),
-                        meta.parent_id.clone(),
-                        meta.created_at.clone(),
-                        meta.title.clone(),
-                        meta.project.clone(),
-                        h.session().messages.len(),
-                        h.todos_snapshot().len(),
-                    )
-                });
-                match info {
-                    Some((id, parent, created, title, project, msgs, todos)) => {
-                        self.lines.push(ChatLine::System(crate::i18n::fill(
-                            &self.strings.cmd_session_info_tpl,
-                            &[
-                                &id,
-                                &created,
-                                &title.unwrap_or_else(|| "-".into()),
-                                &project.unwrap_or_else(|| "-".into()),
-                                &parent.unwrap_or_else(|| "-".into()),
-                                &msgs.to_string(),
-                                &todos.to_string(),
-                            ],
-                        )));
-                    }
-                    None => self
-                        .lines
-                        .push(ChatLine::System(self.strings.cmd_busy.to_string())),
+            "session" => match self.session.info() {
+                Some(info) => {
+                    let baiji_harness::SessionMeta {
+                        id,
+                        parent_id: parent,
+                        created_at: created,
+                        title,
+                        project,
+                    } = info.meta;
+                    let msgs = info.message_count;
+                    let todos = info.todo_count;
+                    self.lines.push(ChatLine::System(crate::i18n::fill(
+                        self.strings.cmd_session_info_tpl,
+                        &[
+                            &id,
+                            &created,
+                            &title.unwrap_or_else(|| "-".into()),
+                            &project.unwrap_or_else(|| "-".into()),
+                            &parent.unwrap_or_else(|| "-".into()),
+                            &msgs.to_string(),
+                            &todos.to_string(),
+                        ],
+                    )));
                 }
-            }
+                None => self
+                    .lines
+                    .push(ChatLine::System(self.strings.cmd_busy.to_string())),
+            },
             "compact" => {
                 if self.agent_running {
                     self.lines.push(ChatLine::System(
                         self.strings.cmd_blocked_running.to_string(),
                     ));
                 } else {
-                    let mut harness = self.harness.lock().await;
-                    let (stubbed, summary) = harness.compact_now().await;
-                    let messages = harness.session().messages.clone();
-                    drop(harness);
+                    let (stubbed, summary, messages) = match self.session.compact().await {
+                        Ok(result) => result,
+                        Err(error) => {
+                            self.lines.push(ChatLine::System(crate::i18n::fill(
+                                self.strings.cmd_compact_fail_tpl,
+                                &[&error],
+                            )));
+                            return false;
+                        }
+                    };
                     self.rebuild_lines(&messages);
                     match summary {
                         Some(s) => {
                             let chars = s.chars().count().to_string();
                             let stubbed = stubbed.to_string();
                             self.lines.push(ChatLine::System(crate::i18n::fill(
-                                &self.strings.cmd_compact_done_tpl,
+                                self.strings.cmd_compact_done_tpl,
                                 &[&chars, &stubbed],
                             )))
                         }
                         None if stubbed > 0 => {
                             let stubbed = stubbed.to_string();
                             self.lines.push(ChatLine::System(crate::i18n::fill(
-                                &self.strings.cmd_compact_stubbed_tpl,
+                                self.strings.cmd_compact_stubbed_tpl,
                                 &[&stubbed],
                             )))
                         }
@@ -259,16 +251,16 @@ impl App {
                         .map(|t| format!("{} {}", t.status.marker(), t.content))
                         .collect();
                     self.lines.push(ChatLine::System(crate::i18n::fill(
-                        &self.strings.cmd_todos_tpl,
+                        self.strings.cmd_todos_tpl,
                         &[&rows.join("\n")],
                     )));
                 }
             }
             "usage" => {
                 let messages = self
-                    .harness
-                    .try_lock()
-                    .map(|h| h.session().messages.len())
+                    .session
+                    .info()
+                    .map(|info| info.message_count)
                     .unwrap_or(0);
                 let saved = if self.bytes_saved > 0 {
                     format!(
@@ -286,7 +278,7 @@ impl App {
                 };
                 let model = self.settings.model.clone().unwrap_or_else(|| "auto".into());
                 self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.cmd_usage_tpl,
+                    self.strings.cmd_usage_tpl,
                     &[
                         &ctx,
                         &self.tools_total.to_string(),
@@ -315,7 +307,7 @@ impl App {
                             })
                             .collect();
                         self.lines.push(ChatLine::System(crate::i18n::fill(
-                            &self.strings.cmd_tasks_tpl,
+                            self.strings.cmd_tasks_tpl,
                             &[&rows.join("\n")],
                         )));
                     }
@@ -333,12 +325,12 @@ impl App {
                         let id_s = id.to_string();
                         if registry.stop(id) {
                             self.lines.push(ChatLine::System(crate::i18n::fill(
-                                &self.strings.cmd_kill_done_tpl,
+                                self.strings.cmd_kill_done_tpl,
                                 &[&id_s],
                             )));
                         } else {
                             self.lines.push(ChatLine::System(crate::i18n::fill(
-                                &self.strings.cmd_kill_missing_tpl,
+                                self.strings.cmd_kill_missing_tpl,
                                 &[&id_s],
                             )));
                         }
@@ -359,7 +351,7 @@ impl App {
                         .map(|l| l.effort().to_string())
                         .unwrap_or_else(|| "off".to_string());
                     self.lines.push(ChatLine::System(crate::i18n::fill(
-                        &self.strings.cmd_thinking_status_tpl,
+                        self.strings.cmd_thinking_status_tpl,
                         &[&current],
                     )));
                 } else {
@@ -376,21 +368,18 @@ impl App {
                             }
                         }
                     };
-                    self.settings.thinking = level;
-                    if let Err(e) =
-                        settings::save(&self.config_path, &self.settings, settings::KeyUpdate::Keep)
-                    {
+                    if let Err(e) = self.session.update_thinking(&self.config_path, level) {
                         self.lines.push(ChatLine::System(crate::i18n::fill(
-                            &self.strings.cmd_config_save_fail_tpl,
-                            &[&e],
+                            self.strings.cmd_config_save_fail_tpl,
+                            &[&self.settings_error(&e)],
                         )));
                     } else {
                         let shown = level
                             .map(|l| l.effort().to_string())
                             .unwrap_or_else(|| "off".to_string());
-                        self.harness.lock().await.set_thinking(level);
+                        self.settings.thinking = level;
                         self.lines.push(ChatLine::System(crate::i18n::fill(
-                            &self.strings.cmd_thinking_set_tpl,
+                            self.strings.cmd_thinking_set_tpl,
                             &[&shown],
                         )));
                     }
@@ -411,9 +400,9 @@ impl App {
                         if self.agent_running {
                             // 运行中：目标作为 steering 注入当前 run
                             // （写工具立即被计划模式门控拒绝，本轮即可转入规划）
-                            self.steering.push(goal);
+                            self.control.steering.push(goal);
                             self.lines.push(ChatLine::System(crate::i18n::fill(
-                                &self.strings.plan_steering_tpl,
+                                self.strings.plan_steering_tpl,
                                 &[&goal],
                             )));
                         } else {
@@ -437,59 +426,50 @@ impl App {
             "spec" => {
                 let arg = args.trim();
                 match arg.to_ascii_lowercase().as_str() {
-                    "" => self.lines.push(ChatLine::System(
-                        self.strings.cmd_spec_usage.to_string(),
-                    )),
-                    "approve" => {
-                        let mut harness = self.harness.lock().await;
-                        match harness.spec_approve() {
-                            Ok(true) => {
-                                let slug = harness
-                                    .spec_active()
-                                    .map(|s| s.slug.clone())
-                                    .unwrap_or_default();
-                                drop(harness);
-                                self.lines.push(ChatLine::System(crate::i18n::fill(
-                                    &self.strings.cmd_spec_approved_tpl,
-                                    &[&slug],
-                                )));
-                                self.auto_turns = 0;
-                                self.spawn_run(
-                                    "Implement the active spec following its task list.".to_string(),
-                                    ui_tx.clone(),
-                                );
-                            }
-                            Ok(false) => self
-                                .lines
-                                .push(ChatLine::System(self.strings.cmd_spec_no_tasks.to_string())),
-                            Err(e) => self.lines.push(ChatLine::System(crate::i18n::fill(
-                                &self.strings.cmd_spec_approve_fail_tpl,
-                                &[&e.to_string()],
-                            ))),
+                    "" => self
+                        .lines
+                        .push(ChatLine::System(self.strings.cmd_spec_usage.to_string())),
+                    "approve" => match self.session.approve_spec_status().await {
+                        Ok(baiji_harness::SpecApproval::Approved(slug)) => {
+                            self.lines.push(ChatLine::System(crate::i18n::fill(
+                                self.strings.cmd_spec_approved_tpl,
+                                &[&slug],
+                            )));
+                            self.auto_turns = 0;
+                            self.spawn_run(
+                                "Implement the active spec following its task list.".to_string(),
+                                ui_tx.clone(),
+                            );
                         }
-                    }
-                    "show" => {
-                        let harness = self.harness.lock().await;
-                        match harness
-                            .spec_active()
-                            .map(|s| std::fs::read_to_string(&s.path).ok())
-                            .flatten()
-                        {
-                            Some(content) => {
-                                let head: String =
-                                    content.lines().take(60).collect::<Vec<_>>().join("\n");
-                                self.lines.push(ChatLine::System(crate::i18n::fill(
-                                    &self.strings.cmd_spec_show_tpl,
-                                    &[&head],
-                                )));
-                            }
-                            None => self.lines.push(ChatLine::System(
-                                self.strings.cmd_spec_none.to_string(),
-                            )),
+                        Ok(baiji_harness::SpecApproval::NoTasks) => self
+                            .lines
+                            .push(ChatLine::System(self.strings.cmd_spec_no_tasks.into())),
+                        Ok(baiji_harness::SpecApproval::NoDraft) => self
+                            .lines
+                            .push(ChatLine::System(self.strings.cmd_spec_none.into())),
+                        Ok(baiji_harness::SpecApproval::AlreadyApproved) => self.lines.push(
+                            ChatLine::System(self.strings.cmd_spec_already_approved.into()),
+                        ),
+                        Err(e) => self.lines.push(ChatLine::System(crate::i18n::fill(
+                            self.strings.cmd_spec_approve_fail_tpl,
+                            &[&e.to_string()],
+                        ))),
+                    },
+                    "show" => match self.session.spec_content().await {
+                        Some(content) => {
+                            let head: String =
+                                content.lines().take(60).collect::<Vec<_>>().join("\n");
+                            self.lines.push(ChatLine::System(crate::i18n::fill(
+                                self.strings.cmd_spec_show_tpl,
+                                &[&head],
+                            )));
                         }
-                    }
+                        None => self
+                            .lines
+                            .push(ChatLine::System(self.strings.cmd_spec_none.to_string())),
+                    },
                     "list" => {
-                        let list = self.harness.lock().await.spec_list();
+                        let list = self.session.list_specs().await;
                         self.lines.push(ChatLine::System(if list.is_empty() {
                             self.strings.cmd_spec_list_empty.to_string()
                         } else {
@@ -497,62 +477,39 @@ impl App {
                         }));
                     }
                     "done" | "off" => {
-                        self.harness.lock().await.spec_end();
+                        self.session.end_spec().await;
                         self.lines
                             .push(ChatLine::System(self.strings.cmd_spec_cleared.to_string()));
                     }
-                    description => {
-                        // slug：前三个词 kebab-case
-                        let slug: String = description
-                            .split_whitespace()
-                            .take(3)
-                            .collect::<Vec<_>>()
-                            .join("-")
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || c == '-' {
-                                    c.to_ascii_lowercase()
-                                } else {
-                                    '-'
-                                }
-                            })
-                            .collect();
-                        let slug = slug.trim_matches('-').to_string();
-                        let result = self.harness.lock().await.spec_start(&slug, description);
-                        match result {
-                            Ok(_) => {
-                                self.lines
-                                    .push(ChatLine::user(format!("/spec {description}")));
-                                self.lines.push(ChatLine::System(crate::i18n::fill(
-                                    &self.strings.cmd_spec_drafting_tpl,
-                                    &[&slug, &slug],
-                                )));
-                                self.auto_turns = 0;
-                                self.spawn_run(
-                                    format!("Draft the specification for: {description}"),
-                                    ui_tx.clone(),
-                                );
-                            }
-                            Err(e) => self.lines.push(ChatLine::System(crate::i18n::fill(
-                                &self.strings.cmd_spec_start_fail_tpl,
-                                &[&e.to_string()],
-                            ))),
+                    description => match self.session.draft_spec(description).await {
+                        Ok(slug) => {
+                            self.lines
+                                .push(ChatLine::user(format!("/spec {description}")));
+                            self.lines.push(ChatLine::System(crate::i18n::fill(
+                                self.strings.cmd_spec_drafting_tpl,
+                                &[&slug, &slug],
+                            )));
+                            self.auto_turns = 0;
+                            self.spawn_run(
+                                format!("Draft the specification for: {description}"),
+                                ui_tx.clone(),
+                            );
                         }
-                    }
+                        Err(e) => self.lines.push(ChatLine::System(crate::i18n::fill(
+                            self.strings.cmd_spec_start_fail_tpl,
+                            &[&e.to_string()],
+                        ))),
+                    },
                 }
             }
             // goal 驱动：<目标> 自主推进（todo + 自动接力直到完成）
             "goal" => {
                 let arg = args.trim();
                 if arg.is_empty() {
-                    let active = self
-                        .harness
-                        .try_lock()
-                        .ok()
-                        .and_then(|h| h.goal_objective().map(str::to_string));
+                    let active = self.session.info().and_then(|info| info.goal);
                     match active {
                         Some(goal) => self.lines.push(ChatLine::System(crate::i18n::fill(
-                            &self.strings.cmd_goal_active_tpl,
+                            self.strings.cmd_goal_active_tpl,
                             &[&goal],
                         ))),
                         None => self
@@ -560,11 +517,11 @@ impl App {
                             .push(ChatLine::System(self.strings.cmd_goal_usage.to_string())),
                     }
                 } else if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("done") {
-                    self.harness.lock().await.goal_end();
+                    self.session.set_goal(None).await;
                     self.lines
                         .push(ChatLine::System(self.strings.cmd_goal_cleared.to_string()));
                 } else {
-                    self.harness.lock().await.goal_set(arg);
+                    self.session.set_goal(Some(arg)).await;
                     self.lines.push(ChatLine::user(format!("/goal {arg}")));
                     self.auto_turns = 0;
                     self.spawn_run(format!("Pursue this goal: {arg}"), ui_tx.clone());
@@ -575,13 +532,9 @@ impl App {
                 let on = match args.trim().to_ascii_lowercase().as_str() {
                     "on" => true,
                     "off" => false,
-                    _ => !self
-                        .harness
-                        .try_lock()
-                        .map(|h| h.experts_active())
-                        .unwrap_or(false),
+                    _ => !self.session.info().is_some_and(|info| info.experts),
                 };
-                self.harness.lock().await.experts_set(on);
+                self.session.set_experts(on).await;
                 self.lines.push(ChatLine::System(
                     if on {
                         self.strings.cmd_experts_on
@@ -596,23 +549,26 @@ impl App {
                 .push(ChatLine::System(self.strings.cmd_btw_stub.to_string())),
             other => {
                 // 外部 coding agent 动态命令：/codex <任务> /claude <任务> …
-                if let Some(spec) = self
-                    .settings
-                    .external_agents
-                    .iter()
-                    .find(|a| a.name == other)
-                    .cloned()
-                {
+                if self.external_commands.iter().any(|name| name == other) {
                     let prompt = args.trim().to_string();
-                    if prompt.is_empty() {
+                    if self.agent_running {
+                        self.lines
+                            .push(ChatLine::System(self.strings.cmd_blocked_running.into()));
+                    } else if prompt.is_empty() {
                         self.lines.push(ChatLine::System(crate::i18n::fill(
-                            &self.strings.cmd_external_usage_tpl,
-                            &[&spec.name, &spec.name],
+                            self.strings.cmd_external_usage_tpl,
+                            &[&other, &other],
                         )));
                     } else {
                         self.lines
-                            .push(ChatLine::user(format!("/{} {prompt}", spec.name)));
-                        self.spawn_external_agent(spec, prompt, ui_tx.clone());
+                            .push(ChatLine::user(format!("/{other} {prompt}")));
+                        self.spawn_action(
+                            baiji_app::SessionAction::ExternalAgent {
+                                name: other.to_string(),
+                                prompt,
+                            },
+                            ui_tx.clone(),
+                        );
                     }
                     return false;
                 }
@@ -620,16 +576,15 @@ impl App {
                     .iter()
                     .map(|(name, _)| format!("/{name}"))
                     .collect();
-                for agent in &self.settings.external_agents {
-                    list.push(format!("/{}", agent.name));
+                for name in &self.external_commands {
+                    list.push(format!("/{name}"));
                 }
                 self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.cmd_unknown_tpl,
+                    self.strings.cmd_unknown_tpl,
                     &[&other.to_string(), &list.join(" ")],
                 )));
             }
         }
         false
     }
-
 }

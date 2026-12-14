@@ -36,6 +36,8 @@ pub struct Strings {
     pub input_plan_await_title: &'static str,
     /// "[pasted {lines} lines]" — ≥5 行粘贴在输入框内的占位符（提交时展开）
     pub input_paste_placeholder_tpl: &'static str,
+    /// 输入框 footer 行右端的发送提示（"⏎ send"）
+    pub input_send_hint: &'static str,
     /// run 结束时补发未被消费的 steering 的提示行
     pub steering_resubmit: &'static str,
     /// /help 末尾的按键速查
@@ -55,6 +57,8 @@ pub struct Strings {
     pub welcome_hint1: &'static str,
     pub welcome_hint2: &'static str,
     // ---- todo 悬浮面板 ----
+    /// 面板边框标题（"Todos" / "任务清单"）；右侧另有 完成数/总数 计数
+    pub todo_title: &'static str,
     /// "… +{extra} more"
     pub todo_overflow_tpl: &'static str,
     // ---- HITL 确认弹窗 ----
@@ -95,6 +99,7 @@ pub struct Strings {
     pub subagents_prompt_preview_tpl: &'static str,
     // ---- 运行事件 ----
     pub run_cancelled: &'static str,
+    pub run_internal_error: &'static str,
     /// "✗ error: {error}"
     pub run_error_tpl: &'static str,
     pub run_cancel_requested: &'static str,
@@ -125,7 +130,7 @@ pub struct Strings {
     pub cmd_unknown_tpl: &'static str,
     pub cmd_blocked_config: &'static str,
     pub cmd_blocked_running: &'static str,
-    /// "usage: /fork or /fork <turns-to-rewind>"
+    /// "usage: /fork or /fork `<turns-to-rewind>`"
     pub cmd_fork_usage: &'static str,
     /// "branched → {id} (rewound {turns} turns; original kept, switch back via the picker)"
     pub cmd_fork_done_tpl: &'static str,
@@ -135,6 +140,7 @@ pub struct Strings {
     pub cmd_session_switched_tpl: &'static str,
     /// "✗ switch failed: {err}"
     pub cmd_session_fail_tpl: &'static str,
+    pub preview_hint: &'static str,
     /// "branched → {id} (history inherited)"
     pub cmd_branch_done_tpl: &'static str,
     /// "new session {id} started (original kept; Ctrl+O to switch back)"
@@ -143,6 +149,7 @@ pub struct Strings {
     pub cmd_new_fail_tpl: &'static str,
     /// "compacted: {chars}-char summary · {stubbed} old tool result(s) stubbed (recover via expand)"
     pub cmd_compact_done_tpl: &'static str,
+    pub cmd_compact_fail_tpl: &'static str,
     /// "compacted: {stubbed} old tool result(s) stubbed (no summary needed)"
     pub cmd_compact_stubbed_tpl: &'static str,
     pub cmd_compact_nothing: &'static str,
@@ -164,7 +171,7 @@ pub struct Strings {
     pub cmd_kill_done_tpl: &'static str,
     /// "no running job #{id} (see /tasks)"
     pub cmd_kill_missing_tpl: &'static str,
-    /// "usage: /kill <id> (see /tasks)"
+    /// "usage: /kill `<id>` (see /tasks)"
     pub cmd_kill_usage: &'static str,
     /// "current thinking level: {level}\nusage: /thinking <minimal|low|medium|high> or /thinking off\nAnthropic maps to thinking.budget_tokens; OpenAI to reasoning_effort / reasoning.effort"
     pub cmd_thinking_status_tpl: &'static str,
@@ -173,17 +180,20 @@ pub struct Strings {
     pub cmd_thinking_usage: &'static str,
     /// "✗ failed to save config: {err}"
     pub cmd_config_save_fail_tpl: &'static str,
+    pub cmd_config_busy: &'static str,
+    pub cmd_config_changed: &'static str,
     /// spec 驱动：用法
     pub cmd_spec_usage: &'static str,
     /// "spec '{slug}' approved — tasks seeded into the todo list, implementing (the run chain auto-continues)"
     pub cmd_spec_approved_tpl: &'static str,
+    pub cmd_spec_already_approved: &'static str,
     /// "the spec has no '- [ ] task' lines yet — draft them first (/spec show)"
     pub cmd_spec_no_tasks: &'static str,
     /// "✗ spec approve failed: {err}"
     pub cmd_spec_approve_fail_tpl: &'static str,
     /// "spec:\n{head}"
     pub cmd_spec_show_tpl: &'static str,
-    /// "no active spec (/spec <feature> to start)"
+    /// "no active spec (/spec `<feature>` to start)"
     pub cmd_spec_none: &'static str,
     pub cmd_spec_list_empty: &'static str,
     pub cmd_spec_cleared: &'static str,
@@ -194,21 +204,22 @@ pub struct Strings {
     /// goal 驱动
     /// "active goal: {goal}"
     pub cmd_goal_active_tpl: &'static str,
-    /// "usage: /goal <objective> | /goal off"
+    /// "usage: /goal `<objective>` | /goal off"
     pub cmd_goal_usage: &'static str,
     pub cmd_goal_cleared: &'static str,
     /// experts 编排
     pub cmd_experts_on: &'static str,
     pub cmd_experts_off: &'static str,
-    /// "✗ switch failed (config saved; restart to apply): {err}"
+    /// "✗ switch failed: {err}"
     pub cmd_swap_fail_tpl: &'static str,
+    pub cmd_custom_url_vendor: &'static str,
     /// "✓ config applied: {vendor} · endpoint={endpoint} · model={model} (written to config)"
     pub cmd_applied_tpl: &'static str,
-    /// "usage: /{name} <task> (delegate to the external {name} agent CLI)"
+    /// "usage: /{name} `<task>` (delegate to the external {name} agent CLI)"
     pub cmd_external_usage_tpl: &'static str,
     pub cmd_btw_stub: &'static str,
     // ---- 外部 agent ----
-    /// "Delegate a task to the external {name} agent: /{name} <task>"
+    /// "Delegate a task to the external {name} agent: /{name} `<task>`"
     pub external_usage_tpl: &'static str,
     pub external_interrupted: &'static str,
     // ---- 运行中不可用 ----
@@ -221,6 +232,7 @@ pub struct Strings {
     /// "Enter the API key ({hint}; empty keeps the current one) · confirm in the input box"
     pub wizard_key_title_tpl: &'static str,
     pub wizard_model_title: &'static str,
+    pub wizard_fetching: &'static str,
     pub wizard_model_manual_title: &'static str,
     /// "API key (recommended env var {env}; paste & Enter, empty keeps the current)"
     pub wizard_key_prompt_tpl: &'static str,
@@ -262,6 +274,7 @@ impl Strings {
             input_plan_title: " ⏸ Plan mode (read-only) · /plan off exits ",
             input_plan_await_title: " ⏸ Plan ready: Enter executes · typing refines ",
             input_paste_placeholder_tpl: "[pasted {} lines]",
+            input_send_hint: "⏎ send",
             steering_resubmit: "↻ sending the messages typed during the run as the next prompt",
             cmd_help_keys: "Keys: Enter send · Shift+Enter / Alt+Enter / Ctrl+J / trailing \\ newline · ←→ Home/End Ctrl+A/E/U/K/W edit · ↑↓ history (Alt+↑ keeps the draft) · Shift+↑↓ PgUp/PgDn scroll · Ctrl+End bottom · Esc cancel run / clear draft / quit",
             status_ready: "ready",
@@ -273,7 +286,8 @@ impl Strings {
             welcome_tagline: "terminal AI coding agent",
             welcome_hint1: "Enter send · Shift+Enter newline · typing during a run steers · Esc cancel",
             welcome_hint2: "↑↓ history · PgUp/PgDn scroll · Ctrl+O sessions · /help · Ctrl+C quit",
-            todo_overflow_tpl: "… +{extra} more",
+            todo_title: "Todos",
+            todo_overflow_tpl: "… +{} more",
             confirm_title: " Confirm execution? ",
             confirm_warn_tpl: "⚠ Run tool {}",
             confirm_hidden_tpl: "… {} more lines hidden (window too small); press n if unsure",
@@ -297,6 +311,7 @@ impl Strings {
             subagents_busy: "harness busy, try later (cannot reload while running)",
             subagents_prompt_preview_tpl: "    prompt: {}…",
             run_cancelled: "cancelled",
+            run_internal_error: "Internal error during the run.",
             run_error_tpl: "✗ error: {}",
             run_cancel_requested: "cancelling…",
             steering_prefix_tpl: "(steering) {}",
@@ -319,12 +334,14 @@ impl Strings {
             cmd_fork_done_tpl: "branched → {} (rewound {} turns; original kept, switch back via the picker)",
             cmd_fork_fail_tpl: "✗ fork failed: {}",
             cmd_session_switched_tpl: "switched session {} · {}",
+            preview_hint: "Read-only history · Esc to return · Resume from the original directory",
             cmd_session_fail_tpl: "✗ switch failed: {}",
             cmd_branch_done_tpl: "branched → {} (history inherited)",
             cmd_new_done_tpl: "new session {} started (original kept; Ctrl+O switches back)",
             cmd_new_fail_tpl: "✗ failed to start a new session: {}",
             cmd_compact_done_tpl: "compacted: {}-char summary · {} old tool result(s) stubbed (recover via expand)",
             cmd_compact_stubbed_tpl: "compacted: {} old tool result(s) stubbed (no summary needed)",
+            cmd_compact_fail_tpl: "✗ compaction failed: {}",
             cmd_compact_nothing: "history too short, nothing to compact",
             cmd_busy: "session busy (running), try again later",
             cmd_session_info_tpl: "session {}\ncreated: {}\ntitle: {}\nproject: {}\nforked from: {}\nmessages: {} · todos: {}",
@@ -343,7 +360,8 @@ impl Strings {
             cmd_thinking_usage: "usage: /thinking <minimal|low|medium|high|off>",
             cmd_config_save_fail_tpl: "✗ failed to save config: {}",
             cmd_spec_usage: "usage: /spec <feature> | /spec approve | /spec show | /spec list | /spec done | /spec off",
-            cmd_spec_approved_tpl: "spec '{}' approved — tasks seeded into the todo list, implementing (the run chain auto-continues)",
+            cmd_spec_approved_tpl: "Spec '{}' approved. Tasks added to the todo list. Starting implementation.",
+            cmd_spec_already_approved: "This spec has already been approved. Task progress is unchanged.",
             cmd_spec_no_tasks: "the spec has no '- [ ] task' lines yet — draft them first (/spec show)",
             cmd_spec_approve_fail_tpl: "✗ spec approve failed: {}",
             cmd_spec_show_tpl: "spec:\n{}",
@@ -357,7 +375,8 @@ impl Strings {
             cmd_goal_cleared: "goal cleared",
             cmd_experts_on: "Experts mode ON — work is orchestrated via expert subagents (see ## Experts mode in the system prompt)",
             cmd_experts_off: "Experts mode OFF",
-            cmd_swap_fail_tpl: "✗ switch failed (config saved; restart to apply): {}",
+            cmd_swap_fail_tpl: "✗ switch failed: {}",
+            cmd_custom_url_vendor: "Custom base_url in use. Change vendor and base_url together in ~/.baiji/config.json.",
             cmd_applied_tpl: "✓ config applied: {} · endpoint={} · model={} (written to config)",
             cmd_external_usage_tpl: "usage: /{} <task> (delegates to the external {} agent CLI)",
             cmd_btw_stub: "side-channel questions are not implemented yet (planned: one-off Q&A outside session history)",
@@ -368,6 +387,9 @@ impl Strings {
             wizard_vendor_title: " Choose a vendor (Enter=select Esc=cancel) ",
             wizard_endpoint_title_tpl: " Choose an endpoint · {} (Enter=select Esc=back) ",
             wizard_key_title_tpl: " Enter the API key ({} hint; empty keeps the current) · confirm in the input box ",
+            cmd_config_busy: "Another client is saving settings. Try again.",
+            cmd_config_changed: "Model settings changed on disk. Restart baiji before switching models.",
+            wizard_fetching: "Fetching models…",
             wizard_model_title: " Choose a model (Enter=use last=manual input Esc=back) ",
             wizard_model_manual_title: " Type a model name (confirm with Enter in the input box) ",
             wizard_key_prompt_tpl: "API key (recommended env var {}; paste and Enter, empty keeps the current)",
@@ -387,6 +409,7 @@ impl Strings {
             input_plan_title: " ⏸ 计划模式（只读） · /plan off 退出 ",
             input_plan_await_title: " ⏸ 计划待批准：空回车=开始执行 · 输入=继续改计划 ",
             input_paste_placeholder_tpl: "[已粘贴 {} 行]",
+            input_send_hint: "⏎ 发送",
             steering_resubmit: "↻ 运行期间输入的消息作为下一条提问发送",
             cmd_help_keys: "按键：Enter 发送 · Shift+Enter / Alt+Enter / Ctrl+J / 行尾 \\ 换行 · ←→ Home/End Ctrl+A/E/U/K/W 编辑 · ↑↓ 历史（Alt+↑ 保留草稿） · Shift+↑↓ PgUp/PgDn 滚动 · Ctrl+End 回底 · Esc 取消运行/清空草稿/退出",
             status_ready: "就绪",
@@ -398,7 +421,8 @@ impl Strings {
             welcome_tagline: "terminal AI coding agent · 终端 AI 编程助手",
             welcome_hint1: "Enter 发送 · Shift+Enter 换行 · 运行中输入为 steering · Esc 取消",
             welcome_hint2: "↑↓ 历史 · PgUp/PgDn 滚动 · Ctrl+O 会话 · /help 帮助 · Ctrl+C 退出",
-            todo_overflow_tpl: "… 还有 {extra} 项",
+            todo_title: "任务清单",
+            todo_overflow_tpl: "… 还有 {} 项",
             confirm_title: " 确认执行? ",
             confirm_warn_tpl: "⚠ 执行工具 {}",
             confirm_hidden_tpl: "… 还有 {} 行未显示（窗口太小）；不确定请按 n 拒绝",
@@ -422,6 +446,7 @@ impl Strings {
             subagents_busy: "harness 忙，稍后再试（运行中不可重载）",
             subagents_prompt_preview_tpl: "    提示词: {}…",
             run_cancelled: "已取消",
+            run_internal_error: "运行期间发生内部错误。",
             run_error_tpl: "✗ 出错: {}",
             run_cancel_requested: "已请求取消…",
             steering_prefix_tpl: "（steering）{}",
@@ -444,12 +469,14 @@ impl Strings {
             cmd_fork_done_tpl: "已分叉 → {}（回退 {} 轮；原会话保留，可用会话选择器切回）",
             cmd_fork_fail_tpl: "✗ 分叉失败: {}",
             cmd_session_switched_tpl: "已切换会话 {} · {}",
+            preview_hint: "只读历史 · Esc 返回 · 请在原项目目录中继续会话",
             cmd_session_fail_tpl: "✗ 切换会话失败: {}",
             cmd_branch_done_tpl: "已从当前会话分叉 → {}（历史已继承）",
             cmd_new_done_tpl: "已开新会话 {}（原会话保留，Ctrl+O 可切回）",
             cmd_new_fail_tpl: "✗ 开新会话失败: {}",
             cmd_compact_done_tpl: "压缩完成：摘要 {} 字符 · stub 化 {} 条旧工具结果（可用 expand 取回）",
             cmd_compact_stubbed_tpl: "压缩完成：stub 化 {} 条旧工具结果（无需摘要）",
+            cmd_compact_fail_tpl: "✗ 压缩失败: {}",
             cmd_compact_nothing: "历史太短，没有可压缩的内容",
             cmd_busy: "会话忙（运行中），稍后再试",
             cmd_session_info_tpl: "session {}\n创建: {}\n标题: {}\n项目: {}\n分叉自: {}\n消息: {} 条 · todo: {} 条",
@@ -468,7 +495,8 @@ impl Strings {
             cmd_thinking_usage: "用法：/thinking <minimal|low|medium|high|off>",
             cmd_config_save_fail_tpl: "✗ 配置保存失败: {}",
             cmd_spec_usage: "用法：/spec <特性描述> | /spec approve | /spec show | /spec list | /spec done | /spec off",
-            cmd_spec_approved_tpl: "spec '{}' 已批准 — 任务已写入 todo 清单，开始实施（运行链自动接力）",
+            cmd_spec_approved_tpl: "规格「{}」已批准，任务已加入待办清单，开始实施。",
+            cmd_spec_already_approved: "该规格已批准，原有任务进度保持不变。",
             cmd_spec_no_tasks: "spec 中还没有 '- [ ] task' 任务行 — 请先起草（/spec show 查看）",
             cmd_spec_approve_fail_tpl: "✗ spec 批准失败: {}",
             cmd_spec_show_tpl: "spec 内容：\n{}",
@@ -482,7 +510,8 @@ impl Strings {
             cmd_goal_cleared: "目标已清除",
             cmd_experts_on: "专家模式已开启 — 工作经专家子代理编排（见系统提示中的 ## Experts mode）",
             cmd_experts_off: "专家模式已关闭",
-            cmd_swap_fail_tpl: "✗ 切换失败（配置已保存，重启后生效）: {}",
+            cmd_swap_fail_tpl: "✗ 切换失败: {}",
+            cmd_custom_url_vendor: "正在使用自定义地址，请在 ~/.baiji/config.json 中一起调整 vendor 和 base_url。",
             cmd_applied_tpl: "✓ 配置已生效：{} · endpoint={} · model={}（已写入配置文件）",
             cmd_external_usage_tpl: "用法：/{} <任务描述>（委托给外部 {} agent CLI）",
             cmd_btw_stub: "旁路提问尚未实现（规划中：不写入当前会话历史的一次性问答）",
@@ -493,6 +522,9 @@ impl Strings {
             wizard_vendor_title: " 选择厂商 (Enter=选择 Esc=取消) ",
             wizard_endpoint_title_tpl: " 选择端点 · {} (Enter=选择 Esc=返回) ",
             wizard_key_title_tpl: " 输入 API Key（{} 提示；留空沿用现有）· 输入框回车确认 ",
+            cmd_config_busy: "其他客户端正在保存配置，请稍后重试。",
+            cmd_config_changed: "磁盘上的模型配置已变更，请重启 baiji 再切换模型。",
+            wizard_fetching: "正在获取模型列表…",
             wizard_model_title: " 选择模型 (Enter=使用 末项=手动输入 Esc=返回) ",
             wizard_model_manual_title: " 手动输入模型名（输入框回车确认） ",
             wizard_key_prompt_tpl: "API Key（推荐环境变量 {}；直接粘贴回车，留空沿用现有）",
@@ -532,5 +564,17 @@ mod tests {
         assert_ne!(en.input_placeholder, zh.input_placeholder);
         assert!(en.cmd_help_tpl.contains("Commands"));
         assert!(zh.cmd_help_tpl.contains("命令"));
+    }
+
+    #[test]
+    fn test_todo_panel_and_send_hint_strings() {
+        // todo 面板标题与输入框 footer 的发送提示（en/zh 各一套，语义一致）
+        let en = Strings::en();
+        let zh = Strings::zh();
+        assert_eq!(en.todo_title, "Todos");
+        assert_eq!(zh.todo_title, "任务清单");
+        assert_ne!(en.input_send_hint, zh.input_send_hint);
+        assert!(en.input_send_hint.contains("send"));
+        assert!(zh.input_send_hint.contains("发送"));
     }
 }

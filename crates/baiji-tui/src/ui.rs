@@ -1,10 +1,12 @@
-//! Ratatui 渲染：顶栏 / 聊天区（无框）/ 斜杠提示 / 圆角输入框 / 状态栏，
-//! 聊天区右上角悬浮 todo 面板；会话选择器 / 配置向导 / 确认弹窗为 overlay。
+//! Ratatui 渲染：聊天区（无框）/ 圆角输入框（顶边框挂 ctx 占用与预算、框内底部
+//! footer 行挂 模型·目录·分支）/ 状态栏，聊天区右上角悬浮 todo 面板；
+//! 会话选择器 / 配置向导 / 确认弹窗为 overlay。
 //!
-//! 视觉语言对齐 Claude Code / OpenCode / Grok CLI：
-//! - 无边框聊天区，消息靠前缀符号区分（`> ` 用户、`●` 工具、`⎿` 结果、暗色系统行）
-//! - 信息全部退到边缘一行（顶栏）与半行（状态栏），正文区零装饰
-//! - todo 清单悬浮在聊天区右上角，有任务时才出现
+//! 视觉语言对齐 Claude Code / OpenCode / Codex CLI：
+//! - 无顶栏、无边框聊天区，消息靠前缀符号区分（`> ` 用户、`●` 工具、`⎿` 结果、暗色系统行）
+//! - 元信息退到边缘：上下文占用在输入框顶边框（左 百分比 / 右 预算），
+//!   模型·目录·分支在输入框 footer 行，运行台账在状态栏半行
+//! - todo 清单悬浮在聊天区右上角（标题 + 完成计数），有任务时才出现
 
 use crate::app::{App, ChatLine, ConfirmBody};
 use crate::i18n::{Lang, Strings};
@@ -35,28 +37,38 @@ const LOGO: &[&str] = &[
 /// 渲染一帧。消耗 &mut App：滚动哨兵值在每帧渲染后钳制，帧计数驱动指示器动画。
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.bump_frame();
-    // [顶栏, 聊天区, 输入框, 状态栏]；斜杠补全在输入框内以灰色 ghost 呈现。
-    // 输入框随内容增高（1..=8 行可见 + 上下边框），聊天区让出空间
-    let input_height = input_box_height(app, frame.area().width);
+    // [聊天区, 输入框, 状态栏]；无顶栏（Codex 风格：品牌/目录/分支并入输入框 footer 行），
+    // 斜杠补全在输入框内以灰色 ghost 呈现。输入框随内容增高（1..=8 行可见 + footer + 边框）
+    let input_height = if app.preview_project().is_some() {
+        4
+    } else {
+        input_box_height(app.input(), frame.area().width)
+    };
     let chunks = Layout::vertical([
-        Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(input_height),
         Constraint::Length(1),
     ])
     .split(frame.area());
 
-    draw_header(frame, app, chunks[0]);
-    let chat = chunks[1];
+    let chat = chunks[0];
     app.set_chat_viewport(chat.height); // PageUp/PageDown 翻页步长
     if app.is_fresh() {
         draw_welcome(frame, app, chat);
     } else {
         draw_chat(frame, app, chat);
     }
+    if let Some(project) = app.preview_project() {
+        let banner = Paragraph::new(app.strings().preview_hint)
+            .block(Block::bordered().title(project))
+            .style(Style::default().fg(app.theme().accent))
+            .wrap(ratatui::widgets::Wrap { trim: true });
+        frame.render_widget(banner, chunks[1]);
+        return;
+    }
     draw_todo_panel(frame, app, chat);
-    draw_input(frame, app, chunks[2]);
-    draw_status(frame, app, chunks[3]);
+    draw_input(frame, app, chunks[1]);
+    draw_status(frame, app, chunks[2]);
 
     if let Some(rows) = app.picker_rows() {
         draw_picker(frame, app, rows);
@@ -73,60 +85,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// 顶栏一行：左侧品牌 + git 分支 + 工作目录（无仓库时回退项目名）；
-/// 右侧运行指示（或厂商·模型提示）
-fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
-    let theme = app.theme();
-    let dim = Style::default().fg(theme.system);
-
-    let mut left = vec![Span::styled(
-        "baiji",
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
-    )];
-    if let Some(branch) = app.git_branch() {
-        left.push(Span::styled(format!("  {branch}"), dim));
-        left.push(Span::styled(format!("  {}", app.workdir_display()), dim));
-    } else if let Some(project) = app.project() {
-        left.push(Span::styled(format!(" ⌂{project}"), dim));
-    }
-
-    let (right_text, right_style) = if app.agent_running() {
-        (
-            format!("{} {}", spinner(app.frame()), app.status_left()),
-            Style::default().fg(theme.accent),
-        )
-    } else {
-        (app.hint().to_string(), dim)
-    };
-    let right_width = display_width(&right_text) as u16;
-    // 左侧过长时从尾部整段收缩（先去路径、再去分支），右侧始终完整
-    let max_left = area.width.saturating_sub(right_width + 4);
-    while left.len() > 1
-        && left
-            .iter()
-            .map(|s| display_width(&s.content) as u16)
-            .sum::<u16>()
-            > max_left
-    {
-        left.pop();
-    }
-    let left_width: u16 = left.iter().map(|s| display_width(&s.content) as u16).sum();
-    let cols = Layout::horizontal([
-        Constraint::Length(left_width),
-        Constraint::Fill(1),
-        Constraint::Length(right_width),
-    ])
-    .split(area);
-
-    frame.render_widget(Paragraph::new(Line::from(left)), cols[0]);
-    frame.render_widget(
-        Paragraph::new(Line::styled(right_text, right_style)).right_aligned(),
-        cols[2],
-    );
-}
-
 fn spinner(frame: u64) -> char {
     SPINNER[(frame % SPINNER.len() as u64) as usize]
 }
@@ -141,83 +99,167 @@ fn kind_of(line: &ChatLine) -> u8 {
     }
 }
 
-/// 聊天区渲染缓存：每个已落定的聊天行缓存其可视行（Markdown 解析、折行、diff 只做一次）。
-///
-/// 失效规则：
-/// - (宽度, 主题, 语言) 变化 → 整体清空（终端缩放 / 换肤）
-/// - 逐条比较源内容（字符串 memcmp 级开销）：行被替换、清空重建（会话切换/分叉）、
-///   原地修改（diff 被标记失败）都只重渲染变化的那几条
-/// - 进行中的思考与流式回答不入缓存，每帧重渲染
+/// 历史与行索引一起切换。只暴露不可变切片，所有写入都由这里维护缓存失效边界。
 #[derive(Default)]
-pub(crate) struct ChatCache {
+pub(crate) struct ChatHistory {
+    items: Vec<ChatLine>,
     key: Option<(usize, Theme, Lang)>,
     entries: Vec<CachedEntry>,
-    /// 全部缓存行数（含组间空行）
-    total_rows: usize,
-    blank: Line<'static>,
+    tail: LiveRows,
 }
 
 struct CachedEntry {
-    source: ChatLine,
     kind: u8,
+    /// 累计行号（不含自身末尾），包含不同消息组之间的空行。
+    end: usize,
     rows: Vec<Line<'static>>,
 }
 
-impl ChatCache {
-    /// 与当前聊天行对齐：只重渲染新增或变化的条目
+#[derive(Default)]
+struct LiveRows {
+    has_history: bool,
+    thinking: String,
+    streaming: String,
+    rows: Vec<Line<'static>>,
+}
+
+impl std::ops::Deref for ChatHistory {
+    type Target = [ChatLine];
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl ChatHistory {
+    pub(crate) fn push(&mut self, line: ChatLine) {
+        self.items.push(line);
+    }
+
+    pub(crate) fn insert(&mut self, at: usize, line: ChatLine) {
+        self.entries.truncate(at);
+        self.items.insert(at, line);
+    }
+
+    pub(crate) fn get_mut(&mut self, at: usize) -> Option<&mut ChatLine> {
+        self.entries.truncate(at);
+        self.items.get_mut(at)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     pub(crate) fn sync(
         &mut self,
-        lines: &[ChatLine],
         width: usize,
         theme: &Theme,
         strings: &Strings,
+        thinking: &str,
+        streaming: &str,
     ) {
         let key = (width, *theme, strings.lang);
         if self.key != Some(key) {
             self.entries.clear();
+            self.tail = LiveRows::default();
             self.key = Some(key);
         }
-        self.entries.truncate(lines.len());
-        for (i, line) in lines.iter().enumerate() {
-            if self.entries.get(i).is_some_and(|e| e.source == *line) {
-                continue;
-            }
-            let entry = CachedEntry {
-                source: line.clone(),
-                kind: kind_of(line),
-                rows: entry_rows(line, width, theme, strings),
-            };
-            if i < self.entries.len() {
-                self.entries[i] = entry;
-            } else {
-                self.entries.push(entry);
-            }
+        for line in &self.items[self.entries.len()..] {
+            let kind = kind_of(line);
+            let rows = entry_rows(line, width, theme, strings);
+            let start = self
+                .entries
+                .last()
+                .map_or(0, |prev| prev.end + usize::from(prev.kind != kind));
+            self.entries.push(CachedEntry {
+                kind,
+                end: start + rows.len(),
+                rows,
+            });
         }
-        let mut total = 0;
-        let mut prev: Option<u8> = None;
-        for entry in &self.entries {
-            if prev.is_some_and(|p| p != entry.kind) {
-                total += 1;
-            }
-            prev = Some(entry.kind);
-            total += entry.rows.len();
-        }
-        self.total_rows = total;
+        self.tail
+            .sync(!self.items.is_empty(), thinking, streaming, width, theme);
     }
 
     pub(crate) fn total_rows(&self) -> usize {
-        self.total_rows
+        self.entries.last().map_or(0, |entry| entry.end) + self.tail.rows.len()
     }
 
-    /// 全部缓存行（不同类的条目之间插空行）；调用方只克隆可见窗口
-    pub(crate) fn rows(&self) -> impl Iterator<Item = &Line<'static>> + '_ {
-        let mut prev: Option<u8> = None;
-        let blank = &self.blank;
-        self.entries.iter().flat_map(move |entry| {
-            let sep = prev.is_some_and(|p| p != entry.kind);
-            prev = Some(entry.kind);
-            sep.then_some(blank).into_iter().chain(entry.rows.iter())
-        })
+    /// 二分找到首个可见条目。条目可能是上万行的代码块，内部同样直接按行切片。
+    fn window(&self, top: usize, height: usize) -> Vec<Line<'static>> {
+        let mut window = Vec::with_capacity(height);
+        let first = self.entries.partition_point(|entry| entry.end <= top);
+        for entry in &self.entries[first..] {
+            if window.len() == height {
+                break;
+            }
+            let start = entry.end - entry.rows.len();
+            if top + window.len() < start {
+                window.push(Line::default());
+            }
+            let offset = top.saturating_sub(start);
+            let count = (height - window.len()).min(entry.rows.len() - offset);
+            window.extend_from_slice(&entry.rows[offset..offset + count]);
+        }
+        if window.len() < height {
+            let history = self.entries.last().map_or(0, |entry| entry.end);
+            let offset = top.saturating_sub(history).min(self.tail.rows.len());
+            window.extend(
+                self.tail.rows[offset..]
+                    .iter()
+                    .take(height - window.len())
+                    .cloned(),
+            );
+        }
+        window
+    }
+}
+
+impl LiveRows {
+    fn sync(
+        &mut self,
+        has_history: bool,
+        thinking: &str,
+        streaming: &str,
+        width: usize,
+        theme: &Theme,
+    ) {
+        if self.has_history == has_history
+            && self.thinking == thinking
+            && self.streaming == streaming
+        {
+            return;
+        }
+        if thinking.is_empty() && streaming.is_empty() {
+            *self = Self {
+                has_history,
+                ..Self::default()
+            };
+            return;
+        }
+        self.has_history = has_history;
+        thinking.clone_into(&mut self.thinking);
+        streaming.clone_into(&mut self.streaming);
+        self.rows.clear();
+        if !thinking.trim().is_empty() {
+            if has_history {
+                self.rows.push(Line::default());
+            }
+            let style = Style::default()
+                .fg(theme.system)
+                .add_modifier(Modifier::ITALIC);
+            self.rows.extend(
+                wrap_by_width(&format!("✻ {thinking}"), width)
+                    .into_iter()
+                    .map(|row| Line::styled(row, style)),
+            );
+        }
+        if !streaming.is_empty() {
+            if has_history || !self.rows.is_empty() {
+                self.rows.push(Line::default());
+            }
+            self.rows
+                .extend(crate::markdown::render(streaming, width, theme));
+        }
     }
 }
 
@@ -356,64 +398,13 @@ fn pad_to_width(s: &str, target: usize) -> String {
 /// 用户 `❯ ` 加粗 + 整行底色条 / 助手正文 Markdown（基色灰）/ 工具 `● Name(摘要)`
 /// 点亮名粗、edit/write 内联 diff、`⎿` 结果缩进暗色 / 系统行暗斜体
 fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
-    let theme = app.theme();
-    let strings = *app.strings();
-    let dim = Style::default().fg(theme.system);
     let block = Block::new().padding(Padding::horizontal(2));
     let inner = block.inner(area);
     let width = inner.width.max(1) as usize;
-
-    // 自行按显示宽度折行成「可视行」：
-    // - 消息里的换行得以保留（Line 不能含 '\n'，否则代码块会被压成一行）
-    // - CJK 按 2 列计宽，行数精确 → 滚动范围精确，长中文回复能滚到底
-    // 已落定的历史走渲染缓存；进行中的思考与流式回答（尾部）每帧重渲染
-    let mut tail: Vec<Line<'static>> = Vec::new();
-    let has_history = !app.lines().is_empty();
-    // 进行中的思考（暗色斜体）：全文进入行流，与回答正文共用贴底滚动——
-    // 旧实现是 400 字符固定尾部窗口，前沿不断消失像"收缩"而非滚动
-    let thinking = app.thinking();
-    if !thinking.trim().is_empty() {
-        if has_history {
-            tail.push(Line::from(""));
-        }
-        let style = dim.add_modifier(Modifier::ITALIC);
-        tail.extend(
-            wrap_by_width(&format!("✻ {thinking}"), width)
-                .into_iter()
-                .map(|row| Line::styled(row, style)),
-        );
-    }
-    // 流式中的部分回答（Markdown；未闭合的围栏按代码块渲染）
-    if !app.streaming().is_empty() {
-        if has_history || !tail.is_empty() {
-            tail.push(Line::from(""));
-        }
-        tail.extend(crate::markdown::render(app.streaming(), width, &theme));
-    }
-
-    let history_rows = {
-        let (lines, cache) = app.chat_view();
-        cache.sync(lines, width, &theme, &strings);
-        cache.total_rows()
-    };
     let visible = inner.height as usize;
-    let max_scroll = (history_rows + tail.len()).saturating_sub(visible);
-
-    // 哨兵 usize::MAX = 贴底
-    if app.scroll() > max_scroll {
-        app.set_scroll(max_scroll);
-    }
-    let scroll = app.scroll().min(max_scroll);
-
-    // 只克隆可见窗口（Paragraph::scroll 是 u16，长会话会溢出；也省去整段重排）
-    let (_, cache) = app.chat_view();
-    let window: Vec<Line> = cache
-        .rows()
-        .chain(tail.iter())
-        .skip(scroll)
-        .take(visible)
-        .cloned()
-        .collect();
+    let max_scroll = app.sync_chat(width).saturating_sub(visible);
+    let scroll = app.clamp_chat_scroll(max_scroll);
+    let window = app.chat_history().window(scroll, visible);
     frame.render_widget(Paragraph::new(Text::from(window)).block(block), area);
 
     if max_scroll > 0 {
@@ -462,7 +453,8 @@ fn draw_welcome(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// 聊天区右上角悬浮 todo 面板：会话有任务清单时才出现。
+/// 聊天区右上角悬浮 todo 面板：会话有任务清单时才出现（j-ui 风格：标题 +
+/// 右侧 完成数/总数 计数；条目 radio 标记、长条目折行悬挂缩进）。
 /// 只覆盖聊天区的旧行（跟随底部时是历史内容），不遮挡输入与状态栏；
 /// 窄终端（<50 列）不悬浮，避免大面积遮挡正文
 fn draw_todo_panel(frame: &mut Frame, app: &App, chat: Rect) {
@@ -474,53 +466,39 @@ fn draw_todo_panel(frame: &mut Frame, app: &App, chat: Rect) {
     let dim = Style::default().fg(theme.system);
 
     let width = ((chat.width as u32 * 45 / 100).clamp(30, 44)) as u16;
-    // 至多占聊天区高度一半，且 3..=10 行
+    // 至多占聊天区高度一半，且 3..=10 行（按可视行计：长条目折行消耗多行）
     let max_rows = ((chat.height / 2).saturating_sub(2) as usize).clamp(3, 10);
-    let shown = items.len().min(max_rows);
-    let extra = items.len() - shown;
-    let height = (shown + usize::from(extra > 0) + 2) as u16; // +2 行边框
+    let lines = todo_panel_lines(
+        &theme,
+        &items,
+        width.saturating_sub(2).max(1) as usize,
+        max_rows,
+        app.strings(),
+    );
+    let height = (lines.len() + 2) as u16; // +2 行边框
     let area = Rect {
         x: chat.right().saturating_sub(width + 1),
         y: chat.y + 1,
         width: width.min(chat.width),
         height: height.min(chat.height),
     };
-    let inner_width = area.width.saturating_sub(2).max(1) as usize;
 
-    let mut lines: Vec<Line> = Vec::new();
-    for item in &items[..shown] {
-        let (mark, style, content_style) = match item.status {
-            TodoStatus::Pending => ("○", dim, Style::default().fg(theme.assistant)),
-            TodoStatus::InProgress => (
-                "◉",
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-                Style::default().fg(theme.user),
-            ),
-            TodoStatus::Done => ("✓", dim, dim.add_modifier(Modifier::CROSSED_OUT)),
-        };
-        // 预算 = 行宽 - 标记 2 列 - 边距
-        let text = truncate_to_width(&item.content, inner_width.saturating_sub(4));
-        lines.push(Line::from(vec![
-            Span::styled(format!("{mark} "), style),
-            Span::styled(text, content_style),
-        ]));
-    }
-    if extra > 0 {
-        lines.push(Line::styled(
-            crate::i18n::fill(app.strings().todo_overflow_tpl, &[&extra]),
-            dim,
-        ));
-    }
-
+    let done = items
+        .iter()
+        .filter(|i| matches!(i.status, TodoStatus::Done))
+        .count();
+    let title = Style::default().fg(theme.user).add_modifier(Modifier::BOLD);
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines).block(
             Block::new()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .title(" Todo ")
+                .title(Line::styled(
+                    format!(" {} ", app.strings().todo_title),
+                    title,
+                ))
+                .title(Line::styled(format!(" {}/{} ", done, items.len()), dim).right_aligned())
                 .border_style(dim),
         ),
         area,
@@ -532,47 +510,205 @@ fn input_text_width(total_width: u16) -> usize {
     total_width.saturating_sub(4).max(1) as usize
 }
 
-/// 输入框总高度：可视行数（1..=MAX_INPUT_ROWS）+ 上下边框
-fn input_box_height(app: &App, total_width: u16) -> u16 {
-    let rows = crate::app::input_layout(app.input(), input_text_width(total_width)).len();
-    rows.clamp(1, crate::app::MAX_INPUT_ROWS) as u16 + 2
+/// 输入框总高度：可视行数（1..=MAX_INPUT_ROWS）+ footer 行 + 上下边框
+fn input_box_height(input: &str, total_width: u16) -> u16 {
+    let rows = crate::app::input_layout(input, input_text_width(total_width)).len();
+    rows.clamp(1, crate::app::MAX_INPUT_ROWS) as u16 + 3
 }
 
-/// 输入框：圆角边框 + `> ` 提示符（续行 2 列缩进对齐）；厂商·模型退到右下角边框标题。
+/// 输入框顶边框右侧的上下文预算标签（`✦ 48K`）；0 = 未知 → 不显示
+pub(crate) fn budget_label(budget: u64) -> Option<String> {
+    (budget > 0).then(|| format!("✦ {}K", (budget / 1000).max(1)))
+}
+
+/// 顶边框左侧的上下文占用百分比（无 usage 数据 → 不显示）
+fn percent_label(percent: Option<u16>) -> Option<String> {
+    percent.map(|p| format!("{p}%"))
+}
+
+struct Footer<'a> {
+    hint: &'a str,
+    spinner: Option<char>,
+    workdir: &'a str,
+    branch: Option<&'a str>,
+    dirty: Option<usize>,
+    send_hint: &'a str,
+}
+
+/// 输入框内底部 footer 行（Codex 风格）：
+/// `● 模型  ~/目录  ⎇ 分支 *N` + 右对齐的发送提示。
+/// 空闲圆点 / 运行中旋转指示器；超宽时依次丢目录 → 分支 → 截断模型文本
+fn footer_line(theme: &Theme, footer: Footer<'_>, width: usize) -> Line<'static> {
+    let Footer {
+        hint,
+        spinner,
+        workdir,
+        branch,
+        dirty,
+        send_hint,
+    } = footer;
+    let dim = Style::default().fg(theme.system);
+    let accent = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let branch_style = Style::default().fg(theme.tool);
+
+    let send = format!(" {send_hint}");
+    let send_w = display_width(&send);
+    let dot = spinner.unwrap_or('●');
+    let model = format!("{dot} {hint}");
+    let model_w = display_width(&model);
+    let wd_seg = (!workdir.is_empty()).then(|| format!("  {workdir}"));
+    let br_seg = branch.map(|b| {
+        let tail = dirty.map(|n| format!(" *{n}")).unwrap_or_default();
+        format!("  ⎇ {b}{tail}")
+    });
+    let seg_w = |seg: &Option<String>| seg.as_deref().map(display_width).unwrap_or(0);
+
+    // 逐级降级：全量 → 去目录 → 去分支 → 截断模型
+    let full = model_w + send_w + seg_w(&wd_seg) + seg_w(&br_seg);
+    let no_wd = model_w + send_w + seg_w(&br_seg);
+    let (keep_wd, keep_br, mut used) = if full <= width {
+        (true, true, full)
+    } else if no_wd <= width {
+        (false, true, no_wd)
+    } else {
+        (false, false, model_w + send_w)
+    };
+
+    let mut model = model;
+    if used > width {
+        // 发送提示占位后放不下：模型文本截断（… 结尾）
+        let budget = width.saturating_sub(send_w);
+        if budget > 1 {
+            model = format!("{}…", truncate_to_width(&model, budget - 1));
+            used = display_width(&model) + send_w;
+        } else {
+            // 连发送提示都放不下：只画截断后的模型
+            return Line::from(vec![Span::styled(truncate_to_width(&model, width), accent)]);
+        }
+    }
+
+    let mut spans = vec![Span::styled(model, accent)];
+    if keep_wd && let Some(segment) = wd_seg {
+        spans.push(Span::styled(segment, dim));
+    }
+    if keep_br && let Some(segment) = br_seg {
+        spans.push(Span::styled(segment, branch_style));
+    }
+    // 右对齐发送提示：中间补空格
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    spans.push(Span::styled(send, dim));
+    Line::from(spans)
+}
+
+/// todo 面板内容行：条目带 ◉/○/✓ 标记，长条目折行并 2 列悬挂缩进；
+/// 超出 max_rows 预算时放不下的条目截断为首行 + …，溢出行给出剩余计数
+fn todo_panel_lines(
+    theme: &Theme,
+    items: &[baiji_harness::TodoItem],
+    inner_width: usize,
+    max_rows: usize,
+    strings: &Strings,
+) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(theme.system);
+    // 文本预算：标记 2 列 + 边距
+    let text_budget = inner_width.saturating_sub(4).max(1);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut rows_used = 0usize;
+    let mut shown = 0usize;
+    for (i, item) in items.iter().enumerate() {
+        let (mark, style, content_style) = match item.status {
+            TodoStatus::Pending => ("○", dim, Style::default().fg(theme.assistant)),
+            TodoStatus::InProgress => (
+                "◉",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.user),
+            ),
+            TodoStatus::Done => ("✓", dim, dim.add_modifier(Modifier::CROSSED_OUT)),
+        };
+        let wrapped = wrap_by_width_indented(&item.content, text_budget, "  ");
+        let need = wrapped.len();
+        // 后面还有条目时预留 1 行给溢出提示
+        let reserve = usize::from(i + 1 < items.len());
+        if rows_used + need + reserve > max_rows {
+            // 放不下整条：恰剩 1 行余地时截断为首行 + …
+            if rows_used + 1 + reserve <= max_rows && need > 0 {
+                let first = format!(
+                    "{}…",
+                    truncate_to_width(&wrapped[0], text_budget.saturating_sub(1))
+                );
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{mark} "), style),
+                    Span::styled(first, content_style),
+                ]));
+                rows_used += 1;
+            }
+            break;
+        }
+        for (r, row) in wrapped.into_iter().enumerate() {
+            if r == 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{mark} "), style),
+                    Span::styled(row, content_style),
+                ]));
+            } else {
+                // 续行已带 2 列悬挂缩进，无标记样式
+                lines.push(Line::from(Span::raw(row)));
+            }
+        }
+        rows_used += need;
+        shown += 1;
+    }
+    if shown < items.len() && rows_used < max_rows {
+        lines.push(Line::styled(
+            crate::i18n::fill(strings.todo_overflow_tpl, &[&(items.len() - shown)]),
+            dim,
+        ));
+    }
+    lines
+}
+
+/// 输入框：圆角边框 + `> ` 提示符（续行 2 列缩进对齐）。
+/// 顶边框左侧挂 ctx 占用百分比（运行/计划通知跟在其后），右侧挂上下文预算；
+/// 框内底部 footer 行挂 模型·目录·分支（Codex 风格）。
 /// 多行内容按显示宽度折行，超过 8 行时滚动并保持光标可见；真实终端光标落在编辑位置。
 /// 单行 `/` 命令输入态在文本后以灰色 ghost 展示首个匹配命令的余下部分（Tab 接受）；
-/// ≥5 行粘贴的占位符高亮显示；运行中边框转强调色，顶边提示 steering 语义
+/// ≥5 行粘贴的占位符高亮显示；运行中边框转强调色
 fn draw_input(frame: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme();
     let dim = Style::default().fg(theme.system);
+    let accent = Style::default().fg(theme.accent);
     let running = app.agent_running();
 
     let mut block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(if running {
-            Style::default().fg(theme.accent)
-        } else {
-            dim
-        })
-        .title_bottom(Line::styled(format!(" {} ", app.hint()), dim).right_aligned());
+        .border_style(if running { accent } else { dim });
+    // 顶边框：左 ctx 百分比 + 运行/计划通知，右上下文预算
+    if let Some(pct) = percent_label(app.context_percent()) {
+        block = block.title_top(Line::styled(format!(" {pct} "), dim));
+    }
     if running {
-        block = block.title_top(Line::styled(
-            app.strings().input_running_title,
-            Style::default().fg(theme.accent),
-        ));
+        block = block.title_top(Line::styled(app.strings().input_running_title, accent));
     } else if app.plan_mode() {
-        // 计划模式静态指示：非运行态才占用顶边（运行态已有 steering 提示）
+        // 计划模式静态指示：非运行态才与百分比共存（运行态已有 steering 提示）
         let tip = if app.awaiting_plan() {
             app.strings().input_plan_await_title
         } else {
             app.strings().input_plan_title
         };
-        block = block.title_top(Line::styled(tip, Style::default().fg(theme.accent)));
+        block = block.title_top(Line::styled(tip, accent));
+    }
+    if let Some(budget) = budget_label(app.context_budget()) {
+        block = block.title_top(Line::styled(format!(" {budget} "), dim).right_aligned());
     }
     let inner = block.inner(area);
     let width = input_text_width(area.width);
-    let visible = (inner.height as usize).max(1);
+    // 最后一行留给 footer（模型·目录·分支）
+    let visible = (inner.height as usize).saturating_sub(1).max(1);
 
     let prompt_style = Style::default()
         .fg(theme.accent)
@@ -628,6 +764,19 @@ fn draw_input(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         lines.push(Line::from(spans));
     }
+    // 框内底部 footer 行：模型（运行中圆点变旋转指示器）· 目录 · 分支 + 发送提示
+    lines.push(footer_line(
+        &theme,
+        Footer {
+            hint: app.hint(),
+            spinner: running.then(|| spinner(app.frame())),
+            workdir: &app.workdir_display(),
+            branch: app.git_branch(),
+            dirty: app.git_dirty(),
+            send_hint: app.strings().input_send_hint,
+        },
+        inner.width.max(1) as usize,
+    ));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 
     // 覆盖层打开时光标交给覆盖层（不显示 = ratatui 隐藏光标）
@@ -966,10 +1115,12 @@ fn draw_wizard(frame: &mut Frame, app: &App) {
             let Some(prompt) = app.wizard_input_prompt() else {
                 return;
             };
-            let (before, after) = app.input().split_at(app.input_buffer().cursor());
+            let Some(line) = app.wizard_input_line(area.width.saturating_sub(2) as usize) else {
+                return;
+            };
             let paragraph = Paragraph::new(vec![
                 Line::styled(prompt.clone(), Style::default().fg(theme.tool)),
-                Line::from(format!("{before}▏{after}")),
+                Line::from(line),
             ])
             .block(
                 Block::new()
@@ -1048,25 +1199,26 @@ mod tests {
     fn test_chat_cache_reuse_and_invalidation() {
         let dark = Theme::dark();
         let strings = Strings::en();
-        let mut lines = vec![ChatLine::user("hi"), ChatLine::assistant("**a** b")];
-        let mut cache = ChatCache::default();
-        cache.sync(&lines, 40, &dark, &strings);
+        let mut cache = ChatHistory::default();
+        cache.push(ChatLine::user("hi"));
+        cache.push(ChatLine::assistant("**a** b"));
+        cache.sync(40, &dark, &strings, "", "");
         // 用户行 + 组间空行 + 助手行
         assert_eq!(cache.total_rows(), 3);
         let rendered = cache.entries[1].rows.as_ptr();
 
         // 追加条目：已有条目不重渲染（同一份缓存行）
-        lines.push(ChatLine::Tool("● read(a.rs)".into()));
-        lines.push(ChatLine::Tool("⎿ 10 lines".into()));
-        cache.sync(&lines, 40, &dark, &strings);
+        cache.push(ChatLine::Tool("● read(a.rs)".into()));
+        cache.push(ChatLine::Tool("⎿ 10 lines".into()));
+        cache.sync(40, &dark, &strings, "", "");
         assert_eq!(cache.entries[1].rows.as_ptr(), rendered);
         // 同组（工具）之间不插空行
         assert_eq!(cache.total_rows(), 6);
-        assert_eq!(cache.rows().count(), cache.total_rows());
+        assert_eq!(cache.window(0, 100).len(), cache.total_rows());
 
         // 原地修改：只有该条重渲染
-        lines[2] = ChatLine::Tool("● read(b.rs)".into());
-        cache.sync(&lines, 40, &dark, &strings);
+        *cache.get_mut(2).unwrap() = ChatLine::Tool("● read(b.rs)".into());
+        cache.sync(40, &dark, &strings, "", "");
         assert_eq!(cache.entries[1].rows.as_ptr(), rendered);
         let text: String = cache.entries[2].rows[0]
             .spans
@@ -1077,21 +1229,77 @@ mod tests {
 
         // 换肤：整体失效，样式跟随新主题
         let light = Theme::light();
-        cache.sync(&lines, 40, &light, &strings);
+        cache.sync(40, &light, &strings, "", "");
         assert_eq!(cache.entries[1].rows[0].spans[0].style.fg, Some(light.user));
 
         // 缩窄：重新折行
-        lines.push(ChatLine::assistant("one two three four five six"));
-        cache.sync(&lines, 40, &light, &strings);
+        cache.push(ChatLine::assistant("one two three four five six"));
+        cache.sync(40, &light, &strings, "", "");
         assert_eq!(cache.entries[4].rows.len(), 1);
-        cache.sync(&lines, 10, &light, &strings);
+        cache.sync(10, &light, &strings, "", "");
         assert!(cache.entries[4].rows.len() > 1);
 
         // 清空后重建（会话切换）：条目截断
-        lines.truncate(1);
-        cache.sync(&lines, 10, &light, &strings);
+        cache.clear();
+        cache.push(ChatLine::user("hi"));
+        cache.sync(10, &light, &strings, "", "");
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.total_rows(), 1);
+    }
+
+    #[test]
+    fn indexed_windows_match_slices_after_insert_resize_and_stream_reset() {
+        let mut history = ChatHistory::default();
+        history.push(ChatLine::user("first"));
+        history.push(ChatLine::assistant(
+            "first **paragraph**\n\n- bullet one\n- bullet two",
+        ));
+        history.push(ChatLine::Tool("● read(a.rs)".into()));
+        history.push(ChatLine::System("done".into()));
+        let theme = Theme::dark();
+        let strings = Strings::en();
+        for (width, stream) in [
+            (42, ""),
+            (42, "stream\n\n- partial"),
+            (16, ""),
+            (16, "replacement"),
+        ] {
+            history.sync(width, &theme, &strings, "", stream);
+            let mut expected = Vec::new();
+            let mut previous = None;
+            for item in history.iter() {
+                if previous.is_some_and(|p| p != kind_of(item)) {
+                    expected.push(Line::default());
+                }
+                expected.extend(entry_rows(item, width, &theme, &strings));
+                previous = Some(kind_of(item));
+            }
+            if !stream.is_empty() {
+                expected.push(Line::default());
+                expected.extend(crate::markdown::render(stream, width, &theme));
+            }
+            assert_eq!(history.total_rows(), expected.len());
+            for top in 0..=expected.len() {
+                for height in [0, 1, 2, 6, 40] {
+                    assert_eq!(
+                        history.window(top, height),
+                        &expected[top..(top + height).min(expected.len())]
+                    );
+                }
+            }
+            if width == 42 && stream.is_empty() {
+                history.insert(3, ChatLine::Tool("⎿ ok".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn history_window_uses_full_width_offsets_beyond_u16() {
+        let mut history = ChatHistory::default();
+        history.push(ChatLine::System(format!("{}last", "x\n".repeat(65_540))));
+        history.sync(30, &Theme::dark(), &Strings::en(), "", "");
+        assert_eq!(history.total_rows(), 65541);
+        assert_eq!(history.window(65540, 3)[0].to_string(), "last");
     }
 
     #[test]
@@ -1130,5 +1338,165 @@ mod tests {
         // CJK 按显示宽度补
         assert_eq!(pad_to_width("你好", 6), "你好  ");
         assert_eq!(pad_to_width("abcdef", 3), "abcdef");
+    }
+
+    #[test]
+    fn test_context_border_labels() {
+        // 预算未知不显示；K 按千截断
+        assert_eq!(budget_label(0), None);
+        assert_eq!(budget_label(48_000).as_deref(), Some("✦ 48K"));
+        assert_eq!(budget_label(16_384).as_deref(), Some("✦ 16K"));
+        // 百分比：无数据不显示
+        assert_eq!(percent_label(None), None);
+        assert_eq!(percent_label(Some(2)).as_deref(), Some("2%"));
+        assert_eq!(percent_label(Some(100)).as_deref(), Some("100%"));
+    }
+
+    #[test]
+    fn review_footer_outside_git_without_a_directory_label() {
+        let line = footer_line(
+            &Theme::dark(),
+            Footer {
+                hint: "model",
+                spinner: None,
+                workdir: "",
+                branch: None,
+                dirty: None,
+                send_hint: "send",
+            },
+            80,
+        );
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.starts_with("● model"));
+        assert!(text.ends_with("send"));
+        assert!(!text.contains('⎇'));
+    }
+
+    #[test]
+    fn test_footer_line_content_and_degradation() {
+        let text_of =
+            |line: &Line| -> String { line.spans.iter().map(|s| s.content.as_ref()).collect() };
+        // 宽度足够：模型 + 目录 + 分支(含脏计数) + 右对齐发送提示
+        let line = footer_line(
+            &Theme::dark(),
+            Footer {
+                hint: "GLM · glm-4.7",
+                spinner: None,
+                workdir: "~/Code/proj",
+                branch: Some("main"),
+                dirty: Some(1),
+                send_hint: "⏎ send",
+            },
+            80,
+        );
+        let text = text_of(&line);
+        assert!(text.starts_with("● "), "空闲态圆点开头: {text}");
+        assert!(text.contains("GLM · glm-4.7"));
+        assert!(text.contains("~/Code/proj"));
+        assert!(text.contains("⎇ main *1"));
+        assert!(text.ends_with("⏎ send"), "发送提示右端对齐: {text}");
+        assert!(display_width(&text) <= 80);
+        // 运行中：圆点换旋转指示器
+        let running = footer_line(
+            &Theme::dark(),
+            Footer {
+                hint: "GLM · glm-4.7",
+                spinner: Some('⠹'),
+                workdir: "~/Code/proj",
+                branch: Some("main"),
+                dirty: None,
+                send_hint: "⏎ send",
+            },
+            80,
+        );
+        assert!(running.spans[0].content.starts_with('⠹'));
+        assert!(!text_of(&running).contains(" *"), "无脏计数时不显示 *N");
+        // 窄终端先丢目录，模型/分支/发送提示保留
+        let narrow = footer_line(
+            &Theme::dark(),
+            Footer {
+                hint: "GLM · glm-4.7",
+                spinner: None,
+                workdir: "~/very/long/workdir/path",
+                branch: Some("main"),
+                dirty: Some(3),
+                send_hint: "⏎ send",
+            },
+            40,
+        );
+        let text = text_of(&narrow);
+        assert!(!text.contains("workdir"), "窄终端丢弃目录: {text}");
+        assert!(text.contains("⎇ main *3"));
+        assert!(text.ends_with("⏎ send"));
+        assert!(display_width(&text) <= 40);
+        // 极窄：只剩模型（截断）+ 发送提示，仍不超宽
+        let tiny = footer_line(
+            &Theme::dark(),
+            Footer {
+                hint: "GLM · glm-4.7",
+                spinner: None,
+                workdir: "~/x",
+                branch: Some("main"),
+                dirty: None,
+                send_hint: "⏎ send",
+            },
+            16,
+        );
+        let text = text_of(&tiny);
+        assert!(text.contains("GLM"), "模型始终保留: {text}");
+        assert!(display_width(&text) <= 16);
+    }
+
+    #[test]
+    fn test_input_box_height_includes_footer() {
+        // 1 文本行 + 1 footer 行 + 2 边框
+        assert_eq!(input_box_height("", 80), 4);
+        // 多行输入封顶：MAX_INPUT_ROWS + footer + 边框
+        let long = "x\n".repeat(20);
+        assert_eq!(
+            input_box_height(long.trim_end(), 80),
+            crate::app::MAX_INPUT_ROWS as u16 + 3
+        );
+    }
+
+    #[test]
+    fn test_todo_panel_lines_wrap_and_budget() {
+        let strings = Strings::en();
+        let item = |content: &str, status: TodoStatus| baiji_harness::TodoItem {
+            id: 0,
+            content: content.to_string(),
+            status,
+            note: None,
+        };
+        // 折行 + 悬挂缩进：续行 2 列对齐文本列
+        let items = vec![item(
+            "Task 1: a very long todo line that must wrap here",
+            TodoStatus::InProgress,
+        )];
+        let lines = todo_panel_lines(&Theme::dark(), &items, 30, 10, &strings);
+        assert_eq!(lines.len(), 2, "长条目折成两行");
+        assert_eq!(lines[0].spans[0].content, "◉ ", "进行中条目用实心 radio");
+        assert!(
+            lines[1].spans[0].content.starts_with("  "),
+            "续行悬挂缩进: {:?}",
+            lines[1].spans[0].content
+        );
+        assert_eq!(lines[1].spans[0].style.fg, None, "续行不带标记样式");
+        // 预算：放不下的条目截断成首行…；溢出行给出剩余计数
+        let items = vec![
+            item("first", TodoStatus::Done),
+            item("second", TodoStatus::Pending),
+            item("third", TodoStatus::Pending),
+        ];
+        let lines = todo_panel_lines(&Theme::dark(), &items, 30, 2, &strings);
+        let text_of = |l: &Line| -> String { l.spans.iter().map(|s| s.content.as_ref()).collect() };
+        assert!(text_of(&lines[0]).contains("first"));
+        assert!(text_of(&lines[0]).contains("✓"), "完成条目打勾");
+        assert!(
+            text_of(lines.iter().last().unwrap()).contains("+2"),
+            "溢出行计数剩余条目: {:?}",
+            text_of(lines.iter().last().unwrap())
+        );
+        assert!(lines.len() <= 2);
     }
 }

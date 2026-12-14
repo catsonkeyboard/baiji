@@ -1,13 +1,14 @@
 //! TUI 应用状态与主循环
 
 use anyhow::Result;
-use baiji_agent::{AgentEvent, ConfirmationDecision, SteeringQueue};
+use baiji_agent::{AgentEvent, ConfirmationDecision};
+use baiji_app::{Continuation, RunControl, RunRequest, RunSummary, SessionAction, SessionManager};
+#[cfg(test)]
 use baiji_harness::AgentHarness;
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio_util::sync::CancellationToken;
 
 use crate::confirm::ConfirmDialog;
 use crate::settings::{self, AutoContinueConfig, RuntimeSettings};
@@ -61,9 +62,8 @@ mod input_tests;
 mod tests;
 
 use helpers::read_git_branch;
-pub use helpers::{
-    format_bytes, ghost_completion, sanitize_paste, slash_commands, split_slash,
-};
+use helpers::read_git_dirty;
+pub use helpers::{format_bytes, ghost_completion, sanitize_paste, slash_commands, split_slash};
 pub(crate) use history::PromptHistory;
 use input::InputBuffer;
 // 输入框可视行布局（ui::draw_input 与 ↑↓ 行间移动共用同一套折行）
@@ -81,25 +81,37 @@ pub(crate) const MAX_INPUT_ROWS: usize = 8;
 /// 首帧渲染前的输入框文本宽度假设（↑↓ 行间移动用；渲染后以真实宽度覆盖）
 const DEFAULT_INPUT_WIDTH: usize = 76;
 
+const UI_EVENT_CAPACITY: usize = 64;
+
 /// UI 事件：键盘输入 / 粘贴 / Agent 事件
-/// （模型发现结果走专用通道，见事件循环 models_rx）
 pub(crate) enum UiEvent {
     Key(KeyEvent),
     Paste(String),
     Agent(AgentEvent),
 }
 
+/// 只读历史只占用显示区，退出后原样恢复本项目的聊天和滚动位置。
+struct HistoryPreview {
+    project: String,
+    lines: crate::ui::ChatHistory,
+    scroll: usize,
+    follow_bottom: bool,
+}
+
 pub struct App {
-    harness: Arc<tokio::sync::Mutex<AgentHarness>>,
+    preview: Option<HistoryPreview>,
+    session: SessionManager,
     /// 与 todo 工具共享存储，渲染时不再争用运行期间持有的 harness 锁。
     todos: Option<Arc<baiji_harness::TodoStore>>,
     /// 最近一次 LLM 调用的真实上下文占用（厂商上报；0 = 尚无数据）
     context_tokens: u64,
+    /// 运行中上下文预算镜像（token；0 = 未知）。ctx 百分比 = 占用 / 预算
+    context_budget: u64,
     /// 用户 prompt 模板：(调用名, 描述)
     templates: Vec<(String, String)>,
     status_hint: String,
     theme: Theme,
-    lines: Vec<ChatLine>,
+    lines: crate::ui::ChatHistory,
     /// 多行输入框（文本 + 光标 + 粘贴占位符）
     input: InputBuffer,
     /// 提示词历史（↑↓ 召回；`~/.baiji/prompt-history.jsonl`，测试为纯内存）
@@ -127,10 +139,8 @@ pub struct App {
     /// 进行中的思考内容（只实时展示，不进入聊天记录）
     thinking: String,
     session_id: String,
-    /// 当前运行的取消令牌
-    cancel: CancellationToken,
-    /// 当前运行的 steering 队列（运行中输入进入此处）
-    steering: Arc<SteeringQueue>,
+    /// 取消令牌及引导队列按运行轮换。
+    control: RunControl,
     /// 本次会话累计节省的上下文字节（工具输出压缩台账）
     bytes_saved: u64,
     /// 本次会话累计节省的 token 估算（与字节台账同源）
@@ -147,10 +157,9 @@ pub struct App {
     run_interrupted: bool,
     /// 当前生效设置镜像（vendor/endpoint/model/key）
     settings: RuntimeSettings,
+    external_commands: Vec<String>,
     /// 配置向导打开时为 Some
     wizard: Option<ConfigWizard>,
-    /// 模型发现结果回送通道（事件循环注入）
-    models_tx: Option<UnboundedSender<Result<Vec<baiji_ai::ModelInfo>, String>>>,
     /// 会话选择器打开时为 Some
     picker: Option<SessionPicker>,
     /// 子代理角色面板打开时为 Some
@@ -159,18 +168,18 @@ pub struct App {
     pending: Option<PendingConfirm>,
     /// 确认请求到达通道（来自 InteractiveApprover）
     confirm_rx: Option<UnboundedReceiver<ConfirmDialog>>,
-    /// 当前项目名（项目分组；头部展示）
-    project: Option<String>,
-    /// 启动时的工作目录（头部展示，~ 缩写）
+    /// 启动时的工作目录（footer 行展示，~ 缩写）
     workdir: std::path::PathBuf,
     /// 启动时的 git 分支（向上查找 .git/HEAD）
     git_branch: Option<String>,
+    /// 未提交变更条数（footer 行 `*N`；run 结束后异步刷新；None = 未知/非 git）
+    git_dirty: Option<usize>,
+    /// 未提交变更刷新结果的回送通道（事件循环注入，见 dirty_rx）
+    dirty_tx: Option<UnboundedSender<Option<usize>>>,
     /// 渲染帧计数（驱动运行中指示器的旋转动画）
     frame: u64,
-    /// 聊天区渲染缓存：已落定条目按 (宽度, 主题, 语言) 缓存可视行，免每帧重排全部历史
-    chat_cache: crate::ui::ChatCache,
     /// 后台任务注册表（/tasks、/kill；headless 装配为 None）
-    jobs: Option<Arc<baiji_tools::tools::jobs::JobRegistry>>,
+    jobs: Option<Arc<baiji_app::JobRegistry>>,
     /// 本次会话累计工具调用次数（/usage；跨 run 累计）
     tools_total: u64,
     /// 界面文案（按 ui.language 选择；默认英文）
@@ -184,48 +193,54 @@ pub struct App {
 impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        harness: Arc<tokio::sync::Mutex<AgentHarness>>,
+        session: SessionManager,
         theme: Theme,
         confirm_rx: Option<UnboundedReceiver<ConfirmDialog>>,
         config_path: std::path::PathBuf,
         settings: RuntimeSettings,
         settings_summary: String,
         auto: AutoContinueConfig,
-        jobs: Option<Arc<baiji_tools::tools::jobs::JobRegistry>>,
+        jobs: Option<Arc<baiji_app::JobRegistry>>,
         lang: crate::i18n::Lang,
     ) -> Self {
-        let session_id = harness
-            .try_lock()
-            .map(|h| h.session().meta.id.clone())
-            .unwrap_or_default();
-        let project = harness.try_lock().ok().and_then(|h| h.current_project());
-        let workdir = std::env::current_dir().unwrap_or_default();
+        let session_id = session.info().map(|info| info.meta.id).unwrap_or_default();
+        let workdir = session
+            .workdir()
+            .map(std::path::Path::to_owned)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let git_branch = read_git_branch(&workdir);
         let status_hint = settings::status_hint(&settings);
-        let templates = harness
-            .try_lock()
-            .map(|h| h.template_list())
-            .unwrap_or_default();
-        // 初始门控状态跟随 runtime（headless `--plan` 同样进 TUI 时镜像为真）
-        let plan_mode = harness.try_lock().is_ok_and(|h| h.plan_mode());
-        let todos = harness.try_lock().ok().and_then(|h| h.todo_store());
+        let templates = session.template_list();
+        let external_commands = session
+            .external_agent_names()
+            .into_iter()
+            .filter(|name| {
+                !slash_commands(lang).iter().any(|(cmd, _)| *cmd == name)
+                    && !templates.iter().any(|(template, _)| template == name)
+            })
+            .collect();
+        let plan_mode = session.plan_mode();
+        let todos = session.todo_store();
+        let context_budget = session.context_budget() as u64;
         Self {
-            harness,
+            preview: None,
+            session,
             todos,
             context_tokens: 0,
+            context_budget,
             templates,
             status_hint,
             theme,
             settings,
+            external_commands,
             config_path,
             settings_summary,
             auto,
             auto_turns: 0,
             run_interrupted: false,
             wizard: None,
-            models_tx: None,
             // 空聊天区由欢迎屏兜底（快捷键提示在那里展示）
-            lines: Vec::new(),
+            lines: Default::default(),
             input: InputBuffer::new(),
             history: PromptHistory::in_memory(),
             last_paste: None,
@@ -242,19 +257,18 @@ impl App {
             streaming: String::new(),
             thinking: String::new(),
             session_id,
-            cancel: CancellationToken::new(),
-            steering: Arc::new(SteeringQueue::new()),
+            control: RunControl::default(),
             bytes_saved: 0,
             tokens_saved: 0,
             picker: None,
             subagents_panel: None,
             pending: None,
             confirm_rx,
-            project,
             workdir,
             git_branch,
+            git_dirty: None,
+            dirty_tx: None,
             frame: 0,
-            chat_cache: crate::ui::ChatCache::default(),
             jobs,
             strings: crate::i18n::Strings::for_lang(lang),
             plan_mode,
@@ -279,8 +293,7 @@ impl App {
     }
 
     async fn event_loop(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
-        let (ui_tx, mut ui_rx): (UnboundedSender<UiEvent>, UnboundedReceiver<UiEvent>) =
-            mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = mpsc::channel(UI_EVENT_CAPACITY);
 
         // 键盘监听线程：crossterm read 是阻塞 IO，放到独立线程
         let key_tx = ui_tx.clone();
@@ -294,10 +307,10 @@ impl App {
                     CrosstermEvent::Paste(text) => Some(UiEvent::Paste(text)),
                     _ => None,
                 };
-                if let Some(event) = forwarded {
-                    if key_tx.send(event).is_err() {
-                        break;
-                    }
+                if let Some(event) = forwarded
+                    && key_tx.blocking_send(event).is_err()
+                {
+                    break;
                 }
             }
         });
@@ -305,20 +318,23 @@ impl App {
         /// select! 各分支产出（统一在 select 之后处理，避免借用冲突）
         enum LoopEvent {
             Tick,
-            Key(KeyEvent),
-            Paste(String),
-            Agent(AgentEvent),
+            Inputs,
             Dialog(ConfirmDialog),
-            Models(Result<Vec<baiji_ai::ModelInfo>, String>),
+            Models,
+            /// 未提交变更数刷新结果（Some(n) / None=非 git 或失败）
+            Dirty(Option<usize>),
         }
 
         // 确认通道移到局部：None 时该分支恒 pending
         let mut confirm_rx = self.confirm_rx.take();
-        // 模型发现结果通道（向导拉取任务 → 事件循环）
-        let (models_tx, mut models_rx) =
-            mpsc::unbounded_channel::<Result<Vec<baiji_ai::ModelInfo>, String>>();
-        self.models_tx = Some(models_tx);
+        // 未提交变更数通道：启动时与每次 run 结束后各刷一次
+        let (dirty_tx, mut dirty_rx) = mpsc::unbounded_channel::<Option<usize>>();
+        self.dirty_tx = Some(dirty_tx);
+        self.spawn_dirty_refresh();
 
+        // 不额外等待凑批，只合并已经排队的增量重绘；键盘和粘贴事件保持原顺序。
+        const FRAME_BATCH: usize = 32;
+        let mut inputs = Vec::with_capacity(FRAME_BATCH);
         loop {
             // 250ms tick：驱动流式文本的周期性重绘
             let tick = tokio::time::sleep(Duration::from_millis(250));
@@ -328,23 +344,22 @@ impl App {
                     None => std::future::pending().await,
                 }
             };
-            let next_models = async { models_rx.recv().await };
+            let next_dirty = async { dirty_rx.recv().await };
 
             let event = tokio::select! {
                 _ = tick => LoopEvent::Tick,
-                event = ui_rx.recv() => match event {
-                    Some(UiEvent::Key(key)) => LoopEvent::Key(key),
-                    Some(UiEvent::Paste(text)) => LoopEvent::Paste(text),
-                    Some(UiEvent::Agent(agent_event)) => LoopEvent::Agent(agent_event),
-                    None => return Ok(()),
+                count = ui_rx.recv_many(&mut inputs, FRAME_BATCH) => {
+                    if count == 0 { return Ok(()); }
+                    LoopEvent::Inputs
                 },
                 dialog = next_dialog => match dialog {
                     Some(dialog) => LoopEvent::Dialog(dialog),
                     // 审批人已退出（通道关闭）：不再关注
                     None => LoopEvent::Tick,
                 },
-                models = next_models => match models {
-                    Some(result) => LoopEvent::Models(result),
+                _ = ConfigWizard::receive_models(&mut self.wizard) => LoopEvent::Models,
+                dirty = next_dirty => match dirty {
+                    Some(count) => LoopEvent::Dirty(count),
                     None => LoopEvent::Tick,
                 },
             };
@@ -355,24 +370,31 @@ impl App {
                         return Ok(());
                     }
                 }
-                LoopEvent::Key(key) => {
-                    if self.handle_key(key, &ui_tx).await {
-                        return Ok(());
-                    }
-                    if terminal.draw(|frame| crate::ui::draw(frame, self)).is_err() {
-                        return Ok(());
-                    }
-                }
-                LoopEvent::Paste(text) => {
-                    self.handle_paste(text);
-                    if terminal.draw(|frame| crate::ui::draw(frame, self)).is_err() {
-                        return Ok(());
-                    }
-                }
-                LoopEvent::Agent(agent_event) => {
-                    self.on_agent_event(agent_event, &ui_tx);
-                    if terminal.draw(|frame| crate::ui::draw(frame, self)).is_err() {
-                        return Ok(());
+                LoopEvent::Inputs => {
+                    let mut batch = inputs.drain(..);
+                    while let Some(input) = batch.next() {
+                        match input {
+                            UiEvent::Key(key) => {
+                                if self.handle_key(key, &ui_tx).await {
+                                    return Ok(());
+                                }
+                            }
+                            UiEvent::Paste(text) => self.handle_paste(text),
+                            UiEvent::Agent(event) => {
+                                let delta = matches!(
+                                    event,
+                                    AgentEvent::TextDelta { .. }
+                                        | AgentEvent::ReasoningDelta { .. }
+                                );
+                                self.on_agent_event(event, &ui_tx);
+                                if delta && !batch.as_slice().is_empty() {
+                                    continue;
+                                }
+                            }
+                        }
+                        if terminal.draw(|frame| crate::ui::draw(frame, self)).is_err() {
+                            return Ok(());
+                        }
                     }
                 }
                 LoopEvent::Dialog(dialog) => {
@@ -383,8 +405,13 @@ impl App {
                     self.pending = Some(PendingConfirm::from_dialog(dialog));
                     terminal.draw(|frame| crate::ui::draw(frame, self)).ok();
                 }
-                LoopEvent::Models(result) => {
-                    self.handle_models(result);
+                LoopEvent::Models => {
+                    if terminal.draw(|frame| crate::ui::draw(frame, self)).is_err() {
+                        return Ok(());
+                    }
+                }
+                LoopEvent::Dirty(count) => {
+                    self.git_dirty = count;
                     if terminal.draw(|frame| crate::ui::draw(frame, self)).is_err() {
                         return Ok(());
                     }
@@ -394,11 +421,31 @@ impl App {
     }
 
     /// 处理按键。返回 true 表示退出主循环。
-    async fn handle_key(&mut self, key: KeyEvent, ui_tx: &UnboundedSender<UiEvent>) -> bool {
+    async fn handle_key(&mut self, key: KeyEvent, ui_tx: &mpsc::Sender<UiEvent>) -> bool {
         // Ctrl+C 全局退出
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.dismiss_pending(ConfirmationDecision::Deny("app exit".to_string()));
             return true;
+        }
+
+        if self.preview.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    if let Some(saved) = self.preview.take() {
+                        self.lines = saved.lines;
+                        self.scroll = saved.scroll;
+                        self.follow_bottom = saved.follow_bottom;
+                    }
+                }
+                KeyCode::Up => self.scroll_up(1),
+                KeyCode::Down => self.scroll_down(1),
+                KeyCode::PageUp => self.scroll_up(self.page_size()),
+                KeyCode::PageDown => self.scroll_down(self.page_size()),
+                KeyCode::Home => self.scroll_to_top(),
+                KeyCode::End => self.jump_to_bottom(),
+                _ => {}
+            }
+            return false;
         }
 
         // 会话选择器模式
@@ -411,37 +458,18 @@ impl App {
             return self.handle_subagents_key(key).await;
         }
 
-        // 配置向导模式：列表步骤全权拦截；输入步骤只拦 Enter/Esc，
-        // 其余只放行单行编辑键（字符/退格/光标移动进输入框；不换行、不召回历史、不补全）
-        let mut wizard_input = false;
-        if self.wizard.is_some() {
-            let is_input_step = self.wizard.as_ref().is_some_and(|w| w.step.is_input());
-            if !is_input_step {
-                return self.handle_wizard_key(key, ui_tx).await;
-            }
-            if wizard_input_step_intercept(key.code) {
-                match key.code {
-                    KeyCode::Enter => self.wizard_enter(ui_tx).await,
-                    // Esc：输入框里是给向导的内容（可能是 API key），随向导一起丢弃，
-                    // 不能留给下一次回车当普通消息发出
-                    _ => {
-                        self.wizard = None;
-                        self.input.clear();
-                    }
-                }
+        // 向导使用独立的单行缓冲区，不进入聊天草稿、历史或命令补全。
+        if let Some(wizard) = &mut self.wizard {
+            if wizard.step.is_input() && !wizard_input_step_intercept(key.code) {
+                Self::edit_key(&mut wizard.input, key);
                 return false;
             }
-            wizard_input = true;
+            return self.handle_wizard_key(key, ui_tx).await;
         }
 
         // 确认对话框优先拦截
         if self.pending.is_some() {
             self.handle_confirm_key(key);
-            return false;
-        }
-
-        if wizard_input {
-            self.edit_key(key);
             return false;
         }
 
@@ -458,7 +486,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 if self.agent_running {
-                    self.cancel.cancel();
+                    self.control.cancel.cancel();
                     self.lines.push(ChatLine::System(
                         self.strings.run_cancel_requested.to_string(),
                     ));
@@ -506,14 +534,14 @@ impl App {
             KeyCode::Up => self.input_up(ctrl || alt),
             KeyCode::Down => self.input_down(ctrl || alt),
             _ => {
-                self.edit_key(key);
+                Self::edit_key(&mut self.input, key);
             }
         }
         false
     }
 
     /// Enter 提交：斜杠命令分发 / 运行中转 steering / 否则发起新 run。返回 true = 退出
-    async fn submit_input(&mut self, ui_tx: &UnboundedSender<UiEvent>) -> bool {
+    async fn submit_input(&mut self, ui_tx: &mpsc::Sender<UiEvent>) -> bool {
         // 占位符展开回粘贴原文后再提交
         let text = self.input.expanded().trim().to_string();
         if text.is_empty() {
@@ -539,7 +567,7 @@ impl App {
         self.input.clear();
         if self.agent_running {
             // 运行中：作为 steering 注入（run 结束仍未消费的会在结束时自动补发）
-            self.steering.push(&text);
+            self.control.steering.push(&text);
             self.lines.push(ChatLine::System(crate::i18n::fill(
                 self.strings.steering_prefix_tpl,
                 &[&text],
@@ -554,11 +582,10 @@ impl App {
     }
 
     /// 纯编辑键（主输入框与向导输入步骤共用）。返回是否处理
-    fn edit_key(&mut self, key: KeyEvent) -> bool {
+    fn edit_key(input: &mut InputBuffer, key: KeyEvent) -> bool {
         let mods = key.modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
-        let input = &mut self.input;
         match key.code {
             KeyCode::Char('a') if ctrl => input.move_line_start(),
             KeyCode::Char('e') if ctrl => input.move_line_end(),
@@ -675,11 +702,10 @@ impl App {
 
     // ---- 配置向导 ----
 
-
     async fn set_plan_mode(&mut self, on: bool) {
         self.plan_mode = on;
         self.awaiting_plan = false;
-        self.harness.lock().await.set_plan_mode(on);
+        self.session.set_plan_mode(on);
         if on {
             self.lines
                 .push(ChatLine::System(self.strings.plan_on.to_string()));
@@ -690,11 +716,11 @@ impl App {
     }
 
     /// Enter 批准执行计划：退出计划模式并以固定指令发起执行 run
-    async fn approve_plan(&mut self, ui_tx: UnboundedSender<UiEvent>) {
+    async fn approve_plan(&mut self, ui_tx: mpsc::Sender<UiEvent>) {
         self.awaiting_plan = false;
         self.set_plan_mode(false).await;
         self.lines.push(ChatLine::System(crate::i18n::fill(
-            &self.strings.plan_execute_tpl,
+            self.strings.plan_execute_tpl,
             &[&baiji_harness::PLAN_EXECUTE_PROMPT.to_string()],
         )));
         self.auto_turns = 0;
@@ -706,11 +732,8 @@ impl App {
     // ---- 会话选择器 ----
 
     async fn open_picker(&mut self) {
-        let sessions = {
-            match self.harness.try_lock() {
-                Ok(harness) => harness.list_sessions().unwrap_or_default(),
-                Err(_) => return, // harness 忙（运行中）——不打开
-            }
+        let Ok(sessions) = self.session.list_sessions() else {
+            return;
         };
         if sessions.is_empty() {
             self.lines
@@ -732,15 +755,15 @@ impl App {
             }
             KeyCode::Char('r') => {
                 // 热重载：编辑 agents/*.md 后免重启生效（task 分发与系统提示段共用注册表）
-                match self.harness.try_lock() {
-                    Ok(harness) => {
-                        let count = harness.subagents_reload().to_string();
+                match self.session.reload_subagents() {
+                    Some(count) => {
+                        let count = count.to_string();
                         self.lines.push(ChatLine::System(crate::i18n::fill(
-                            &self.strings.subagents_reloaded_tpl,
+                            self.strings.subagents_reloaded_tpl,
                             &[&count],
                         )));
                     }
-                    Err(_) => self
+                    None => self
                         .lines
                         .push(ChatLine::System(self.strings.subagents_busy.to_string())),
                 }
@@ -761,10 +784,7 @@ impl App {
     }
 
     fn subagent_roles_len(&self) -> usize {
-        self.harness
-            .try_lock()
-            .map(|h| h.subagent_roles().len())
-            .unwrap_or(0)
+        self.session.subagents().len()
     }
 
     async fn handle_picker_key(&mut self, key: KeyEvent) -> bool {
@@ -794,26 +814,45 @@ impl App {
         false
     }
 
+    fn reset_session_state(&mut self) {
+        self.awaiting_plan = false;
+        self.auto_turns = 0;
+        self.context_tokens = 0;
+        self.bytes_saved = 0;
+        self.tokens_saved = 0;
+        self.tools_total = 0;
+    }
+
     async fn switch_session(&mut self, session_id: &str) {
-        let result = {
-            let mut harness = self.harness.lock().await;
-            harness
-                .switch_session(session_id)
-                .map(|_| harness.session().clone())
+        let result = match self.session.foreign_history(session_id).await {
+            Ok(Some(history)) => {
+                self.preview = Some(HistoryPreview {
+                    project: history.meta.project.unwrap_or_default(),
+                    lines: std::mem::take(&mut self.lines),
+                    scroll: self.scroll,
+                    follow_bottom: self.follow_bottom,
+                });
+                self.rebuild_lines(&history.messages);
+                self.jump_to_bottom();
+                return;
+            }
+            Ok(None) => self.session.resume(session_id).await,
+            Err(error) => Err(error),
         };
         match result {
             Ok(session) => {
+                self.reset_session_state();
                 self.rebuild_lines(&session.messages);
                 self.session_id = session.meta.id.clone();
                 let title = session.meta.title.clone().unwrap_or_default();
                 self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.cmd_session_switched_tpl,
+                    self.strings.cmd_session_switched_tpl,
                     &[&self.session_id, &title],
                 )));
             }
             Err(e) => {
                 self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.cmd_session_fail_tpl,
+                    self.strings.cmd_session_fail_tpl,
                     &[&e],
                 )));
             }
@@ -823,26 +862,18 @@ impl App {
 
     /// 分叉并回退 `turns_back` 轮；被丢弃的那条提问回填到输入框，便于修改后重发
     async fn fork_session(&mut self, turns_back: usize) {
-        let result = {
-            let mut harness = self.harness.lock().await;
-            harness.branch_rewind(turns_back).map(|dropped| {
-                (
-                    harness.session().meta.id.clone(),
-                    harness.session().messages.clone(),
-                    dropped,
-                )
-            })
-        };
+        let result = self.session.rewind(turns_back).await;
         match result {
-            Ok((new_id, messages, dropped)) => {
+            Ok((session, dropped)) => {
+                let new_id = session.meta.id;
                 self.session_id = new_id.clone();
-                self.rebuild_lines(&messages);
-                self.context_tokens = 0;
+                self.rebuild_lines(&session.messages);
+                self.reset_session_state();
                 self.lines.push(ChatLine::System(if turns_back == 0 {
-                    crate::i18n::fill(&self.strings.cmd_branch_done_tpl, &[&new_id])
+                    crate::i18n::fill(self.strings.cmd_branch_done_tpl, &[&new_id])
                 } else {
                     crate::i18n::fill(
-                        &self.strings.cmd_fork_done_tpl,
+                        self.strings.cmd_fork_done_tpl,
                         &[&new_id, &turns_back.to_string()],
                     )
                 }));
@@ -851,7 +882,7 @@ impl App {
                 }
             }
             Err(e) => self.lines.push(ChatLine::System(crate::i18n::fill(
-                &self.strings.cmd_fork_fail_tpl,
+                self.strings.cmd_fork_fail_tpl,
                 &[&e],
             ))),
         }
@@ -859,21 +890,19 @@ impl App {
     }
 
     async fn branch_session(&mut self) {
-        let result = {
-            let mut harness = self.harness.lock().await;
-            harness.branch().map(|_| harness.session().meta.id.clone())
-        };
+        let result = self.session.branch().await;
         match result {
             Ok(new_id) => {
+                self.reset_session_state();
                 self.session_id = new_id.clone();
                 self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.cmd_branch_done_tpl,
+                    self.strings.cmd_branch_done_tpl,
                     &[&new_id],
                 )));
             }
             Err(e) => {
                 self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.cmd_fork_fail_tpl,
+                    self.strings.cmd_fork_fail_tpl,
                     &[&e],
                 )));
             }
@@ -882,7 +911,7 @@ impl App {
     }
 
     /// 由会话历史重建聊天行（切换/分叉会话）：与实时事件同一套工具摘要与内联 diff。
-    /// 历史不记录 is_error，失败与否按结果文本推断（baiji 错误前缀 / bash 非零退出码）
+    /// 优先使用结构化状态；仅对没有 status 的旧会话按文本推断。
     fn rebuild_lines(&mut self, messages: &[baiji_ai::Message]) {
         use baiji_ai::Role;
         self.lines.clear();
@@ -907,8 +936,12 @@ impl App {
                             .get(result.tool_call_id.as_str())
                             .copied()
                             .unwrap_or("");
-                        let is_error =
-                            crate::tool_display::output_looks_failed(name, &result.content);
+                        let is_error = result
+                            .status
+                            .map(baiji_agent::ToolStatus::is_error)
+                            .unwrap_or_else(|| {
+                                crate::tool_display::output_looks_failed(name, &result.content)
+                            });
                         self.push_tool_finished(
                             &result.tool_call_id,
                             name,
@@ -928,7 +961,7 @@ impl App {
     }
 
     /// 处理 Agent 事件（`ui_tx` 供自动接力发起下一次 run）
-    fn handle_agent_event(&mut self, event: AgentEvent, ui_tx: &UnboundedSender<UiEvent>) {
+    fn handle_agent_event(&mut self, event: AgentEvent, ui_tx: &mpsc::Sender<UiEvent>) {
         match event {
             AgentEvent::TurnStarted { turn } => {
                 self.auto_turns += 1; // 接力链预算（用户手动提交时清零）
@@ -1007,13 +1040,15 @@ impl App {
                     self.lines
                         .push(ChatLine::System(self.strings.plan_awaiting.to_string()));
                 }
-                self.maybe_auto_continue(ui_tx.clone());
+                if !answer.is_empty() {
+                    self.maybe_auto_continue(ui_tx.clone());
+                }
             }
             AgentEvent::RunFailed { error } => {
                 self.streaming.clear();
                 self.thinking.clear();
                 self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.run_error_tpl,
+                    self.strings.run_error_tpl,
                     &[&error],
                 )));
                 self.finish_run();
@@ -1040,8 +1075,9 @@ impl App {
                 format!("● {name}({summary})")
             },
         });
-        if let Some(diff) =
-            crate::diff::DiffView::from_tool(id, name, args, Some(crate::diff::INLINE_DIFF_CAP))
+        if self.preview.is_none()
+            && let Some(diff) =
+                crate::diff::DiffView::from_tool(id, name, args, Some(crate::diff::INLINE_DIFF_CAP))
         {
             self.lines.push(ChatLine::Diff(diff));
         }
@@ -1085,49 +1121,55 @@ impl App {
         self.current_turn = 0;
         self.tool_calls = 0;
         self.scroll_to_bottom();
+        // run 可能改动了工作区：异步刷新未提交变更数（不阻塞渲染）
+        self.spawn_dirty_refresh();
+    }
+
+    /// 异步刷新未提交变更数：spawn_blocking 跑 `git status`，结果经通道回事件循环。
+    /// dirty_tx 未注入（测试）时静默跳过
+    fn spawn_dirty_refresh(&self) {
+        let Some(tx) = self.dirty_tx.clone() else {
+            return;
+        };
+        let workdir = self.workdir.clone();
+        tokio::spawn(async move {
+            let dirty = tokio::task::spawn_blocking(move || read_git_dirty(&workdir))
+                .await
+                .ok()
+                .flatten();
+            let _ = tx.send(dirty);
+        });
     }
 
     /// 自动接力（T4）：run 正常结束且 todo 仍有未完成项、轮次未超上限时，
     /// 以固定输入继续（用户可见、进入历史；Esc 可随时终止链）
-    fn maybe_auto_continue(&mut self, ui_tx: UnboundedSender<UiEvent>) {
-        // 计划模式下不接力：规划结果等待用户批准，而不是自动开跑。
-        // goal / spec 实施模式 = 本次链内显式授权自主推进（仍受轮次上限约束）
-        let goal_driven = self
-            .harness
-            .try_lock()
-            .map(|h| h.goal_active())
-            .unwrap_or(false);
-        if (!self.auto.enabled && !goal_driven)
-            || self.plan_mode
-            || self.agent_running
-            || self.run_interrupted
-        {
+    fn maybe_auto_continue(&mut self, ui_tx: mpsc::Sender<UiEvent>) {
+        if self.agent_running {
             return;
         }
-        let has_open = self
-            .harness
-            .try_lock()
-            .map(|h| h.has_open_todos())
-            .unwrap_or(false);
-        if !has_open {
-            return;
-        }
-        if self.auto_turns >= self.auto.max_turns {
-            let max = self.auto.max_turns.to_string();
-            self.lines.push(ChatLine::System(crate::i18n::fill(
-                &self.strings.auto_stopped_tpl,
-                &[&max],
-            )));
-            return;
-        }
+        let next = match self.session.continuation(
+            self.auto,
+            self.auto_turns,
+            self.run_interrupted || self.control.cancel.is_cancelled(),
+        ) {
+            Continuation::Stop => return,
+            Continuation::Continue(prompt) => prompt,
+            Continuation::BudgetExhausted => {
+                self.lines.push(ChatLine::System(crate::i18n::fill(
+                    self.strings.auto_stopped_tpl,
+                    &[&self.auto.max_turns.to_string()],
+                )));
+                return;
+            }
+        };
         let used = self.auto_turns.to_string();
         let max = self.auto.max_turns.to_string();
         self.lines.push(ChatLine::System(crate::i18n::fill(
-            &self.strings.auto_continue_tpl,
+            self.strings.auto_continue_tpl,
             &[&used, &max],
         )));
         self.scroll_to_bottom();
-        self.spawn_run(baiji_harness::AUTO_CONTINUE_PROMPT.to_string(), ui_tx);
+        self.spawn_run(next.to_owned(), ui_tx);
     }
 
     /// 软贴底：视图本就跟随底部时才回底——用户上翻阅读时，流式回答/工具活动不把视图拽走
@@ -1162,7 +1204,7 @@ impl App {
         self.scroll = current.saturating_sub(rows);
     }
 
-    /// 下翻 `rows` 行；越过底部时由渲染钳制（set_scroll）并恢复跟随
+    /// 下翻 `rows` 行；越过底部时由渲染钳制（clamp_chat_scroll）并恢复跟随
     fn scroll_down(&mut self, rows: usize) {
         if self.scroll != usize::MAX {
             self.scroll = self.scroll.saturating_add(rows);
@@ -1175,13 +1217,8 @@ impl App {
     }
 
     /// Agent 事件入口（事件循环调用）：先渲染/更新状态，run 结束时再做 steering 兜底
-    fn on_agent_event(&mut self, event: AgentEvent, ui_tx: &UnboundedSender<UiEvent>) {
-        let ends_run = matches!(
-            event,
-            AgentEvent::RunCompleted { .. }
-                | AgentEvent::RunFailed { .. }
-                | AgentEvent::Interrupted
-        );
+    fn on_agent_event(&mut self, event: AgentEvent, ui_tx: &mpsc::Sender<UiEvent>) {
+        let ends_run = event.is_terminal();
         self.handle_agent_event(event, ui_tx);
         if ends_run {
             self.resubmit_leftover_steering(ui_tx);
@@ -1192,11 +1229,11 @@ impl App {
     /// 输出期间输入的）：合并为下一条用户消息立即发起新 run——steering 永不丢失。
     /// 中断时同样补发：先输入纠正、再按 Esc = 「停下，改做这个」（redirect 语义）。
     /// 已因自动接力等开了新 run 时无事可做（spawn_run 已把遗留消息转入新队列）
-    fn resubmit_leftover_steering(&mut self, ui_tx: &UnboundedSender<UiEvent>) -> bool {
+    fn resubmit_leftover_steering(&mut self, ui_tx: &mpsc::Sender<UiEvent>) -> bool {
         if self.agent_running {
             return false;
         }
-        let pending = self.steering.drain();
+        let pending = self.control.steering.drain();
         if pending.is_empty() {
             return false;
         }
@@ -1210,108 +1247,43 @@ impl App {
         true
     }
 
-    /// 轮换 steering 队列：新 run 用新队列，旧队列里未消费的消息转入新队列（不丢）
-    fn rotate_steering(&mut self) -> Arc<SteeringQueue> {
-        let steering = Arc::new(SteeringQueue::new());
-        for message in self.steering.drain() {
-            steering.push(message);
+    fn spawn_run(&mut self, text: String, ui_tx: mpsc::Sender<UiEvent>) {
+        self.spawn_action(SessionAction::Conversation(RunRequest::text(text)), ui_tx);
+    }
+
+    /// 本地命令和对话复用事件转发、取消令牌与终结状态。禁止替换正在运行的任务。
+    fn spawn_action(&mut self, action: SessionAction, ui_tx: mpsc::Sender<UiEvent>) {
+        if self.agent_running {
+            self.lines
+                .push(ChatLine::System(self.strings.cmd_blocked_running.into()));
+            return;
         }
-        self.steering = Arc::clone(&steering);
-        steering
-    }
-
-    /// 外部 coding agent 运行（后台任务）：复用 Agent 事件流渲染进度——
-    /// ToolStarted/ToolFinished 画 ●/⎿ 行，RunCompleted 复位运行态；
-    /// Esc 经共享 cancel 令牌击杀进程组。输出不进会话历史（本地展示）
-    fn spawn_external_agent(
-        &mut self,
-        spec: baiji_tools::tools::external_agent::ExternalAgentSpec,
-        prompt: String,
-        ui_tx: UnboundedSender<UiEvent>,
-    ) {
-        self.agent_running = true;
-        self.run_interrupted = false;
-        // 运行中输入进新队列：外部 agent 结束（合成的 RunCompleted）时作为下一条消息补发
-        self.rotate_steering();
-        let cancel = CancellationToken::new();
-        self.cancel = cancel.clone();
-        let workdir = self.workdir.clone();
-        let interrupted_msg = self.strings.external_interrupted.to_string();
-
-        tokio::spawn(async move {
-            let _ = ui_tx.send(UiEvent::Agent(AgentEvent::ToolStarted {
-                id: spec.name.clone(),
-                name: spec.name.clone(),
-                args: serde_json::json!({"prompt": prompt}),
-            }));
-            let (output, is_error) = tokio::select! {
-                _ = cancel.cancelled() => (
-                    interrupted_msg,
-                    true,
-                ),
-                result = baiji_tools::tools::external_agent::run_external(
-                    &spec, &prompt, &workdir,
-                ) => match result {
-                    Ok(text) => {
-                        let is_error = text.starts_with("[external agent exited with")
-                            || text.starts_with("[Timeout]");
-                        (text, is_error)
-                    }
-                    Err(text) => (text, true),
-                },
-            };
-            let _ = ui_tx.send(UiEvent::Agent(AgentEvent::ToolFinished {
-                id: spec.name.clone(),
-                name: spec.name.clone(),
-                output,
-                status: if is_error {
-                    baiji_agent::ToolStatus::Failed
-                } else {
-                    baiji_agent::ToolStatus::Success
-                },
-                is_error,
-                duration_ms: 0,
-                original_bytes: None,
-                original_tokens: None,
-            }));
-            // 复位运行态（空答案不产生额外聊天行）
-            let _ = ui_tx.send(UiEvent::Agent(AgentEvent::RunCompleted {
-                answer: String::new(),
-            }));
-        });
-    }
-
-    /// 启动一次 agent 运行（后台任务），事件转发回 UI 通道
-    fn spawn_run(&mut self, text: String, ui_tx: UnboundedSender<UiEvent>) {
         self.agent_running = true;
         self.run_interrupted = false;
         self.awaiting_plan = false; // 新一轮开始，旧的批准待办作废
 
-        let steering = self.rotate_steering();
-        let cancel = CancellationToken::new();
-        self.cancel = cancel.clone();
-
-        let harness = Arc::clone(&self.harness);
+        let mut control = self.control.next_run();
+        if matches!(action, SessionAction::Conversation(_)) {
+            control.turn_limit = self.session.remaining_turns(self.auto, self.auto_turns);
+        }
+        let session = self.session.clone();
+        let internal_error = self.strings.run_internal_error;
         tokio::spawn(async move {
-            let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
-            // 转发任务事件到 UI
-            let forward = tokio::spawn(async move {
-                while let Some(event) = rx.recv().await {
-                    if ui_tx.send(UiEvent::Agent(event)).is_err() {
-                        break;
-                    }
-                }
+            use futures::FutureExt as _;
+            let run = session.run_streaming(action, &control, |event| async {
+                let _ = ui_tx.send(UiEvent::Agent(event)).await;
             });
-
-            let result = {
-                let mut harness = harness.lock().await;
-                harness.run(text, &tx, &cancel, &steering).await
-            };
-            drop(tx);
-            let _ = forward.await;
-            if let Err(e) = result {
+            // 插件或模型 panic 也要复位运行态，不能让交互界面永远停在运行中。
+            let result = std::panic::AssertUnwindSafe(run)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!(internal_error)));
+            if let Err(e) = &result {
                 tracing::error!("agent run failed: {e}");
             }
+            let _ = ui_tx
+                .send(UiEvent::Agent(RunSummary::terminal(result)))
+                .await;
         });
     }
 
@@ -1337,9 +1309,6 @@ impl App {
                 .to_string(),
             );
         }
-        if self.context_tokens > 0 {
-            parts.push(format!("ctx {:.1}k", self.context_tokens as f64 / 1000.0));
-        }
         if self.bytes_saved > 0 {
             parts.push(crate::i18n::fill(
                 self.strings.status_saved_tpl,
@@ -1360,13 +1329,19 @@ impl App {
     }
 
     // 访问器供 ui 模块渲染
-    pub(crate) fn lines(&self) -> &[ChatLine] {
-        &self.lines
+    pub(crate) fn sync_chat(&mut self, width: usize) -> usize {
+        self.lines.sync(
+            width,
+            &self.theme,
+            &self.strings,
+            &self.thinking,
+            &self.streaming,
+        );
+        self.lines.total_rows()
     }
 
-    /// 聊天行 + 渲染缓存（拆分借用：缓存按行内容校验、增量重渲染）
-    pub(crate) fn chat_view(&mut self) -> (&[ChatLine], &mut crate::ui::ChatCache) {
-        (&self.lines, &mut self.chat_cache)
+    pub(crate) fn chat_history(&self) -> &crate::ui::ChatHistory {
+        &self.lines
     }
 
     /// 计划模式（展示镜像；门控真相在 AgentRuntime）
@@ -1377,16 +1352,6 @@ impl App {
     /// 计划已给出、等待空回车批准执行
     pub(crate) fn awaiting_plan(&self) -> bool {
         self.awaiting_plan
-    }
-
-    pub(crate) fn streaming(&self) -> &str {
-        &self.streaming
-    }
-
-    /// 进行中的思考全文：与回答正文同一套贴底滚动渲染。
-    /// （旧实现只展示 400 字符尾部——前沿不断消失的"收缩"观感即源于此）
-    pub(crate) fn thinking(&self) -> &str {
-        &self.thinking
     }
 
     pub(crate) fn input(&self) -> &str {
@@ -1413,17 +1378,14 @@ impl App {
         self.chat_viewport = height;
     }
 
-    pub(crate) fn scroll(&self) -> usize {
-        self.scroll
-    }
-
-    /// 渲染钳制回写：值变小说明已到底（贴底哨兵或越界下翻）→ 恢复跟随
-    pub(crate) fn set_scroll(&mut self, value: usize) {
-        if value < self.scroll {
+    /// 每次重排刷新真实底部。跟随状态在缩放时保留，手动上翻则保持视口。
+    pub(crate) fn clamp_chat_scroll(&mut self, bottom: usize) -> usize {
+        self.chat_bottom = bottom;
+        if self.follow_bottom || self.scroll >= bottom {
             self.follow_bottom = true;
-            self.chat_bottom = value;
+            self.scroll = bottom;
         }
-        self.scroll = value;
+        self.scroll
     }
 
     /// 是否有覆盖层（会话选择器 / 子代理面板 / 向导 / 确认弹窗）：此时不显示输入框光标
@@ -1447,14 +1409,9 @@ impl App {
         &self.strings
     }
 
-    /// 头部/输入框右下角的设置提示（"智谱 GLM · glm-4.7"）
+    /// 输入框 footer 行的设置提示（"智谱 GLM · glm-4.7"）
     pub(crate) fn hint(&self) -> &str {
         &self.status_hint
-    }
-
-    /// 当前项目名（项目分组；无项目时 None）
-    pub(crate) fn project(&self) -> Option<&str> {
-        self.project.as_deref()
     }
 
     /// 启动时的工作目录（~ 缩写后的展示串）
@@ -1470,6 +1427,24 @@ impl App {
     /// 启动时的 git 分支（非仓库时 None）
     pub(crate) fn git_branch(&self) -> Option<&str> {
         self.git_branch.as_deref()
+    }
+
+    /// 未提交变更条数（footer 行 `*N`；None = 未知 / 非 git 仓库）
+    pub(crate) fn git_dirty(&self) -> Option<usize> {
+        self.git_dirty
+    }
+
+    /// 运行中上下文预算镜像（token；0 = 未知）
+    pub(crate) fn context_budget(&self) -> u64 {
+        self.context_budget
+    }
+
+    /// 上下文占用占预算的整百分比（无 usage 数据或预算未知 → None）
+    pub(crate) fn context_percent(&self) -> Option<u16> {
+        if self.context_tokens == 0 || self.context_budget == 0 {
+            return None;
+        }
+        Some(((self.context_tokens * 100) / self.context_budget).clamp(0, 999) as u16)
     }
 
     /// 渲染帧计数 +1（旋转指示器动画）
@@ -1494,6 +1469,10 @@ impl App {
         self.lines.is_empty() && self.streaming.is_empty()
     }
 
+    pub(crate) fn preview_project(&self) -> Option<&str> {
+        self.preview.as_ref().map(|view| view.project.as_str())
+    }
+
     pub(crate) fn picker(&self) -> Option<&SessionPicker> {
         self.picker.as_ref()
     }
@@ -1511,11 +1490,7 @@ impl App {
     /// 子代理面板展示行（手风琴式：选中角色附描述与提示词预览）
     pub(crate) fn subagents_rows(&self) -> Option<Vec<String>> {
         let panel = self.subagents_panel.as_ref()?;
-        let roles = self
-            .harness
-            .try_lock()
-            .map(|h| h.subagent_roles())
-            .unwrap_or_default();
+        let roles = self.session.subagents();
         let mut rows: Vec<String> = Vec::new();
         for (i, role) in roles.iter().enumerate() {
             let mark = if i == panel.selected { "▸ " } else { "  " };
@@ -1557,11 +1532,7 @@ impl App {
     /// 子代理角色目录提示行（面板脚注）
     pub(crate) fn subagents_dirs_hint(&self) -> Option<String> {
         self.subagents_panel.as_ref()?;
-        let dirs = self
-            .harness
-            .try_lock()
-            .map(|h| h.subagent_dirs())
-            .unwrap_or_default();
+        let dirs = self.session.subagent_dirs();
         let joined = if dirs.is_empty() {
             "(disabled)".to_string()
         } else {
@@ -1584,8 +1555,13 @@ impl App {
     /// 粘贴并入输入框（光标处）：保留多行结构；≥5 行显示为占位符、提交时展开。
     /// 向导输入步骤（API Key / 模型名）保持单行净化语义
     pub(crate) fn handle_paste(&mut self, text: String) {
-        if self.wizard.as_ref().is_some_and(|w| w.step.is_input()) {
-            self.input.insert_str(&sanitize_paste(&text));
+        if self.preview.is_some() {
+            return;
+        }
+        if let Some(wizard) = &mut self.wizard {
+            if wizard.step.is_input() {
+                wizard.input.insert_str(&sanitize_paste(&text));
+            }
             return;
         }
         self.last_paste = Some(Instant::now());
@@ -1608,7 +1584,7 @@ impl App {
             .iter()
             .map(|(n, _)| n.to_string())
             .collect();
-        names.extend(self.settings.external_agents.iter().map(|a| a.name.clone()));
+        names.extend(self.external_commands.iter().cloned());
         names
     }
 
@@ -1632,15 +1608,14 @@ impl App {
             return Some((name.to_string(), usage.to_string()));
         }
         let lower = rest.to_ascii_lowercase();
-        if let Some(agent) = self
-            .settings
-            .external_agents
+        if let Some(name) = self
+            .external_commands
             .iter()
-            .find(|a| a.name.to_lowercase().starts_with(&lower))
+            .find(|name| name.to_lowercase().starts_with(&lower))
         {
             return Some((
-                agent.name.clone(),
-                crate::i18n::fill(self.strings.external_usage_tpl, &[&agent.name, &agent.name]),
+                name.clone(),
+                crate::i18n::fill(self.strings.external_usage_tpl, &[name, name]),
             ));
         }
         ghost_completion(input, self.strings.lang).map(|(n, u)| (n.to_string(), u.to_string()))
@@ -1699,8 +1674,8 @@ impl App {
             }
             WizardStep::Model => {
                 let mut rows: Vec<String> = Vec::new();
-                if wizard.fetching {
-                    rows.push("(fetching model list…)".to_string());
+                if wizard.discovery.is_some() {
+                    rows.push(self.strings.wizard_fetching.to_string());
                 } else if let Some(err) = &wizard.models_error {
                     rows.push(crate::i18n::fill(
                         self.strings.wizard_models_error_tpl,

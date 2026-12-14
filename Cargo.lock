@@ -269,6 +269,7 @@ dependencies = [
  "async-trait",
  "baiji-agent",
  "baiji-ai",
+ "baiji-app",
  "baiji-harness",
  "baiji-telemetry",
  "baiji-tools",

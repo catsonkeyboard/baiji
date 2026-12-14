@@ -12,9 +12,7 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// UI 事件：键盘输入 / 粘贴 / Agent 事件
-/// （模型发现结果走专用通道，见事件循环 models_rx）
-
+/// 清理向导输入中的换行和首尾空白，避免多行粘贴意外提交。
 pub fn sanitize_paste(text: &str) -> String {
     text.trim()
         .chars()
@@ -47,6 +45,22 @@ pub(crate) fn read_git_branch(dir: &std::path::Path) -> Option<String> {
             .map(|sha| sha.chars().take(7).collect::<String>()); // detached HEAD
     }
     None
+}
+
+/// 未提交变更条数（`git status --porcelain` 行数）。
+/// 非 git 仓库 / 命令失败 → None。同步子进程调用，调用方须放 spawn_blocking。
+pub(crate) fn read_git_dirty(dir: &std::path::Path) -> Option<usize> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Some(text.lines().filter(|l| !l.trim().is_empty()).count())
 }
 
 /// 斜杠命令注册表：(名称, 英文用法, 中文用法)。字典序——ghost 补全取首个前缀匹配
@@ -142,7 +156,6 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-
 /// 按语言取 (名称, 用法) 列表
 pub fn slash_commands(lang: crate::i18n::Lang) -> Vec<(&'static str, &'static str)> {
     SLASH_COMMANDS
@@ -214,4 +227,36 @@ pub fn ghost_completion(
         return None;
     }
     slash_hints(input, lang)?.first().copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_git_dirty_counts_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_git_dirty(dir.path()),
+            None,
+            "非 git 目录 / 命令失败 → None"
+        );
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        assert_eq!(read_git_dirty(dir.path()), Some(0), "干净仓库");
+        std::fs::write(dir.path().join("a.txt"), "y").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "new").unwrap();
+        assert_eq!(read_git_dirty(dir.path()), Some(2), "两条未提交变更");
+    }
 }

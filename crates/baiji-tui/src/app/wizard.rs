@@ -1,9 +1,9 @@
 //! 配置向导：WizardStep / ConfigWizard 状态机与 App 的向导键处理、应用。
 
-use super::{App, ChatLine, UiEvent};
+use super::{App, ChatLine, InputBuffer, UiEvent};
 use crate::settings::{self, RuntimeSettings};
 use crossterm::event::{KeyCode, KeyEvent};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc;
 
 /// 输入步骤的按键拦截：Enter/Esc 不进输入框（确认/返回语义）
 pub(crate) fn wizard_input_step_intercept(code: KeyCode) -> bool {
@@ -32,6 +32,8 @@ impl WizardStep {
     }
 }
 
+type ModelDiscovery = futures::future::BoxFuture<'static, Result<Vec<baiji_ai::ModelInfo>, String>>;
+
 pub struct ConfigWizard {
     pub step: WizardStep,
     pub vendor: String,
@@ -41,7 +43,8 @@ pub struct ConfigWizard {
     pub model: Option<String>,
     pub models: Vec<baiji_ai::ModelInfo>,
     pub models_error: Option<String>,
-    pub fetching: bool,
+    pub(super) input: InputBuffer,
+    pub(super) discovery: Option<ModelDiscovery>,
     pub selected: usize,
 }
 
@@ -55,8 +58,28 @@ impl ConfigWizard {
             model: None,
             models: Vec::new(),
             models_error: None,
-            fetching: false,
+            input: InputBuffer::new(),
+            discovery: None,
             selected: 0,
+        }
+    }
+
+    /// 由当前向导独占发现请求。事件循环切走时保留进度，关闭向导时直接取消。
+    pub(super) async fn receive_models(active: &mut Option<Self>) {
+        let Some(wizard) = active else {
+            return std::future::pending().await;
+        };
+        let Some(request) = &mut wizard.discovery else {
+            return std::future::pending().await;
+        };
+        let result = request.await;
+        wizard.discovery = None;
+        match result {
+            Ok(models) => {
+                wizard.models = models;
+                wizard.selected = 0;
+            }
+            Err(error) => wizard.models_error = Some(error),
         }
     }
 
@@ -74,7 +97,11 @@ impl ConfigWizard {
 /// 向导输入步骤的按键路由：Enter/Esc 由向导拦截，其余（字符/退格/粘贴）
 /// 落入正常输入处理进输入框。
 impl App {
-    pub(crate) async fn handle_wizard_key(&mut self, key: KeyEvent, ui_tx: &UnboundedSender<UiEvent>) -> bool {
+    pub(crate) async fn handle_wizard_key(
+        &mut self,
+        key: KeyEvent,
+        ui_tx: &mpsc::Sender<UiEvent>,
+    ) -> bool {
         let is_list = match &self.wizard {
             Some(w) => w.step.is_list(),
             None => return false,
@@ -103,7 +130,7 @@ impl App {
     }
 
     /// 向导内 Enter：按步骤推进或生效
-    pub(crate) async fn wizard_enter(&mut self, ui_tx: &UnboundedSender<UiEvent>) {
+    pub(crate) async fn wizard_enter(&mut self, ui_tx: &mpsc::Sender<UiEvent>) {
         let _ = ui_tx;
         // 先取只读快照，避免与下方可变借用冲突
         let Some(wizard) = self.wizard.as_ref() else {
@@ -118,6 +145,20 @@ impl App {
                     return;
                 };
                 let id = vendors.id.to_string();
+                // 自定义网关属于当前厂商，不能把新厂商的 Key 发给旧网关。
+                if id != self.settings.vendor
+                    && self
+                        .settings
+                        .base_url
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty())
+                {
+                    self.wizard = None;
+                    self.lines.push(ChatLine::System(
+                        self.strings.cmd_custom_url_vendor.to_string(),
+                    ));
+                    return;
+                }
                 let wizard = self.wizard.as_mut().unwrap();
                 wizard.vendor = id;
                 wizard.endpoint = None;
@@ -148,8 +189,8 @@ impl App {
             }
             WizardStep::Key => {
                 // 输入框内容为 Key；空 = 沿用现有
-                let typed = self.input.text().trim().to_string();
-                self.input.clear();
+                let typed = wizard.input.text().trim().to_string();
+                self.wizard.as_mut().unwrap().input.clear();
                 {
                     let wizard = self.wizard.as_mut().unwrap();
                     if !typed.is_empty() {
@@ -157,18 +198,18 @@ impl App {
                     }
                     wizard.step = WizardStep::Model;
                     wizard.selected = 0;
-                    wizard.fetching = true;
                     wizard.models.clear();
                     wizard.models_error = None;
                 }
-                self.spawn_model_discovery();
+                self.start_model_discovery();
             }
             WizardStep::Model => {
                 // 最后一项固定为「手动输入」
                 let rows_len = self.wizard_rows().map(|r| r.len()).unwrap_or(0);
-                let manual = selected + 1 >= rows_len;
+                let manual = wizard.models.is_empty() || selected + 1 >= rows_len;
                 if manual {
                     let wizard = self.wizard.as_mut().unwrap();
+                    wizard.discovery = None;
                     wizard.step = WizardStep::ModelManual;
                     wizard.selected = 0;
                     return;
@@ -184,8 +225,8 @@ impl App {
                 }
             }
             WizardStep::ModelManual => {
-                let typed = self.input.text().trim().to_string();
-                self.input.clear();
+                let typed = wizard.input.text().trim().to_string();
+                self.wizard.as_mut().unwrap().input.clear();
                 if typed.is_empty() {
                     return;
                 }
@@ -197,11 +238,27 @@ impl App {
         }
     }
 
+    /// 渲染器只接收遮蔽后的密钥，保留字符边界上的光标位置。
+    pub(crate) fn wizard_input_line(&self, width: usize) -> Option<String> {
+        let wizard = self.wizard.as_ref()?;
+        let (before, after) = wizard.input.text().split_at(wizard.input.cursor());
+        match wizard.step {
+            WizardStep::Key => {
+                let available = width.saturating_sub(1);
+                let left = before.chars().count().min(available);
+                let right = after.chars().count().min(available - left);
+                Some(format!("{}▏{}", "•".repeat(left), "•".repeat(right)))
+            }
+            WizardStep::ModelManual => Some(format!("{before}▏{after}")),
+            _ => None,
+        }
+    }
+
     /// 向导当前应使用的 Key：新输入优先；同厂商沿用现有；
     /// 切换了厂商则只取新厂商的环境变量——旧厂商的 Key 绝不外发给新厂商
     fn wizard_key(&self, wizard: &ConfigWizard) -> String {
         if !wizard.api_key.is_empty() {
-            wizard.api_key.clone()
+            baiji_ai::expand_env_vars(&wizard.api_key)
         } else if wizard.vendor == self.settings.vendor {
             self.settings.api_key.clone()
         } else {
@@ -209,58 +266,42 @@ impl App {
         }
     }
 
-    /// 派发模型发现任务（结果经通道回送事件循环）
-    pub(crate) fn spawn_model_discovery(&mut self) {
+    pub(super) fn settings_error(&self, error: &anyhow::Error) -> String {
+        match error.downcast_ref::<baiji_app::ConfigConflict>() {
+            Some(baiji_app::ConfigConflict::Busy) => self.strings.cmd_config_busy.to_string(),
+            Some(baiji_app::ConfigConflict::Changed) => self.strings.cmd_config_changed.to_string(),
+            None => error.to_string(),
+        }
+    }
+
+    /// 事件循环直接轮询，不向后来的向导投递旧请求结果。
+    pub(crate) fn start_model_discovery(&mut self) {
         let Some(wizard) = &self.wizard else { return };
         let settings = RuntimeSettings {
             vendor: wizard.vendor.clone(),
             endpoint: wizard.endpoint.clone(),
+            base_url: self.settings.base_url.clone(),
+            protocol: self.settings.protocol.clone(),
             model: None,
             api_key: self.wizard_key(wizard),
             thinking: self.settings.thinking,
-            external_agents: self.settings.external_agents.clone(),
+            external_agents: Vec::new(),
         };
-        let Some(tx) = &self.models_tx else { return };
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let result = settings::discover_models_async(&settings)
+        self.wizard.as_mut().unwrap().discovery = Some(Box::pin(async move {
+            settings::discover_models_async(&settings)
                 .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(result);
-        });
+                .map_err(|e| e.to_string())
+        }));
     }
 
-    /// 模型发现结果回填
-    pub(crate) fn handle_models(&mut self, result: Result<Vec<baiji_ai::ModelInfo>, String>) {
-        let Some(wizard) = &mut self.wizard else {
-            return;
-        };
-        if wizard.step != WizardStep::Model {
-            return;
-        }
-        wizard.fetching = false;
-        match result {
-            Ok(models) => {
-                wizard.models = models;
-                wizard.selected = 0;
-            }
-            Err(e) => wizard.models_error = Some(e),
-        }
-    }
-
-    /// 保存 + 重建 Provider + 热切换 + 状态栏更新
+    /// 验证并构建 Provider，保存成功后切换模型及预算。
     pub(crate) async fn apply_wizard(&mut self) {
         let Some(wizard) = self.wizard.take() else {
             return;
         };
         let api_key = self.wizard_key(&wizard);
-        // 新模型的上下文窗口（发现值优先，否则内置兜底）→ 压缩阈值
-        let limits = wizard
-            .model
-            .as_deref()
-            .map(|id| baiji_ai::model_limits(id, wizard.models.iter().find(|m| m.id == id)));
         // 只有用户显式输入的 Key 才落盘；展开后的明文（来自 $ENV）绝不回写
-        let typed_key = wizard.api_key.clone();
+        let typed_key = wizard.api_key;
         let key_update = if !typed_key.is_empty() {
             settings::KeyUpdate::Set(&typed_key)
         } else if wizard.vendor != self.settings.vendor {
@@ -270,50 +311,37 @@ impl App {
         };
         let new_settings = RuntimeSettings {
             vendor: wizard.vendor,
-            endpoint: wizard.endpoint.filter(|e| e != "api"),
+            endpoint: wizard.endpoint,
+            base_url: self.settings.base_url.clone(),
+            protocol: self.settings.protocol.clone(),
             model: wizard.model,
             api_key,
-            // 向导不动思考级别与外部 agent：沿用当前值（save 会一并落盘）
+            // 向导不动思考级别与外部 agent，保留当前运行中的值。
             thinking: self.settings.thinking,
             external_agents: self.settings.external_agents.clone(),
         };
 
-        if let Err(e) = settings::save(&self.config_path, &new_settings, key_update) {
+        if let Err(e) =
+            self.session
+                .switch_model(&self.config_path, &new_settings, key_update, &wizard.models)
+        {
             self.lines.push(ChatLine::System(crate::i18n::fill(
-                &self.strings.cmd_config_save_fail_tpl,
-                &[&e],
+                self.strings.cmd_swap_fail_tpl,
+                &[&self.settings_error(&e)],
             )));
             self.scroll_to_bottom();
             return;
         }
-        match settings::build_provider(&new_settings) {
-            Ok(provider) => {
-                let hint = settings::status_hint(&new_settings);
-                {
-                    let mut harness = self.harness.lock().await;
-                    harness.swap_provider(provider);
-                    if let Some(limits) = limits {
-                        harness.set_context_window(limits.context_length);
-                    }
-                }
-                self.status_hint = hint;
-                let endpoint = new_settings.endpoint.as_deref().unwrap_or("api");
-                let model_label = new_settings.model.clone().unwrap_or_else(|| "?".into());
-                self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.cmd_applied_tpl,
-                    &[&new_settings.vendor, &endpoint.to_string(), &model_label],
-                )));
-                self.settings = new_settings;
-            }
-            Err(e) => {
-                self.lines.push(ChatLine::System(crate::i18n::fill(
-                    &self.strings.cmd_swap_fail_tpl,
-                    &[&e],
-                )));
-                self.settings = new_settings;
-            }
-        }
+        self.context_budget = self.session.context_budget() as u64;
+        self.context_tokens = 0;
+        self.status_hint = settings::status_hint(&new_settings);
+        let endpoint = new_settings.endpoint.as_deref().unwrap_or("api");
+        let model_label = new_settings.model.as_deref().unwrap_or("?");
+        self.lines.push(ChatLine::System(crate::i18n::fill(
+            self.strings.cmd_applied_tpl,
+            &[&new_settings.vendor, &endpoint, &model_label],
+        )));
+        self.settings = new_settings;
         self.scroll_to_bottom();
     }
-
 }
