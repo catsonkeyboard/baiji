@@ -6,12 +6,6 @@
 
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
-![Build](https://img.shields.io/badge/build-cargo-green)
-
-
-
-![Tests](https://img.shields.io/badge/tests-779_passing-brightgreen)
-
 ---
 
 ## Features
@@ -20,7 +14,7 @@
 - 🔌 **Multi-vendor providers** — Anthropic Messages + OpenAI Chat Completions + OpenAI Responses protocols; 12 vendor presets (OpenAI, Anthropic, DeepSeek, GLM, Kimi, MiniMax, MiMo, Bailian, OpenRouter, xAI Grok, OpenCode Zen, TokenHub) with model auto-discovery
 - 🧠 **Thinking/reasoning support** — hot-swappable reasoning level (`/thinking high`), cross-protocol replay of thinking blocks within the current tool loop
 - 🛠️ **Built-in coding tools** — read / write / edit (multi-edit, mismatch hints, post-edit snippet) / bash / grep (grouped by enclosing symbol) / find / ls / search (BM25) / imports (tree-sitter index) / expand / recall (search past sessions) / webfetch / websearch (DuckDuckGo, no API key), plus external agent delegation (`/codex`, `/claude`, …)
-- 🧵 **Context engineering** — reversible tool-output compression (content-addressed store + `expand` to recover), tiered compaction (deterministic or LLM-generated summaries), usage-anchored token estimation (cache-aware), Anthropic prompt-caching breakpoints, per-provider tool-schema normalization (MCP schemas never 400 a provider)
+- 🧵 **Context engineering** — reversible tool-output compression (content-addressed store + `expand` to recover), tiered compaction (deterministic or LLM-generated summaries), usage-anchored token estimation (cache-aware), Anthropic prompt-caching breakpoints, per-provider tool-schema normalization
 - 🩹 **Robust loop** — recovers tool calls leaked as text markup (DSML / `to=functions.*`), retries empty responses, auto-continues truncated answers, repairs tool names and argument types
 - 💾 **Sessions** — tree-structured (fork/branch), JSONL persistence, `--session <id>` resume, cross-session project memory
 - 📋 **Todo & goal & spec modes** — long-horizon task state externalized; auto-continue chains runs until todos complete; spec-driven drafting → approve → implement
@@ -38,64 +32,56 @@
 - A Rust toolchain supporting edition 2024 and `std::fs::File::try_lock` (tested with Rust 1.98.1)
 - An API key for any supported vendor
 
-### Build & Run
+### Build and install
+
+Build from the workspace root on macOS or Linux with a Rust toolchain and a C compiler.
 
 ```bash
 git clone https://github.com/catsonkeyboard/baiji.git
 cd baiji
-cargo build --release
+cargo build --release --locked -p baiji --bin baiji
+./target/release/baiji --version
+```
 
-baiji                 # interactive TUI (config wizard on first run)
-baiji -e "msg" --yes  # headless one-shot run (streams to stdout)
-baiji -e "msg" --plan # read-only planning run (plan mode)
-baiji --sessions      # list sessions (no API key needed)
-baiji serve           # resident mode for the desktop pet (JSON lines on stdin/stdout)
-baiji --version       # print the version (also -V)
+To install the CLI on your Cargo bin path, run the following command from the same directory. You can also use `./target/release/baiji` directly in the examples below.
+
+```bash
+cargo install --path . --locked --bin baiji
+```
+
+### First run
+
+1. Open the workspace you want to use. Run `baiji` once to create `~/.baiji/config.json` if it is missing. The [complete example](config.sample.json) matches the generated defaults.
+2. The default provider is GLM. Set `ZHIPU_API_KEY` in your environment. To use a different vendor, edit the global configuration and set both `vendor` and the corresponding `api_key` reference. For example, use `"vendor": "openai"` together with `"api_key": "$OPENAI_API_KEY"`. If the key is missing, the first run exits before opening the TUI. Existing configuration files are preserved.
+3. Run `baiji --doctor` to check your local settings. Then run `baiji` to start the terminal UI. Once the UI is open, `/config` lets you change providers and `/model` selects a model.
+
+```bash
+baiji --help
+baiji --sessions                  # List saved sessions without creating files
+baiji -e "Explain this project" --plan
+baiji serve                       # Resident process for a desktop client
 ```
 
 ### Offline diagnostics
 
 Run `baiji --doctor` in the project directory for a local readiness report. Use `baiji --doctor --json` in scripts. The JSON object includes `version`, `ready` and a `checks` array. Each check has a stable `name`, `status` (`ok`, `warning` or `error`), `code` and a human-readable `message`. The process exits with 1 for an error and 0 otherwise.
 
-The check reads global and project settings, checks the provider route, credential presence and turn budget, inspects MCP configuration and trust, and checks local session and trace paths. It runs before logging or application setup and creates no files. It does not start MCP processes, contact providers, verify credentials online or test write permissions. The report omits credential values, provider URLs, model names, commands and raw errors. An untrusted MCP configuration produces a warning because the application can still run without those tools.
+The check reads global and project settings, checks the provider route, credential presence and turn budget, inspects MCP configuration and trust, and checks local session and trace paths. It runs before logging or application setup and creates no files. It does not start MCP processes, contact providers, verify credentials online or test write permissions. If the log directory is occupied by a file, Baiji warns on stderr and continues without file logs. The report omits credential values, provider URLs, model names, commands and raw errors. An untrusted MCP configuration produces a warning because the application can still run without those tools.
 
 ### Configuration
 
-Global config lives at `~/.baiji/config.json` (a template is auto-generated on first run). A project may override a whitelisted subset via `./.baiji/config.json` (deep-merged; security-sensitive fields like `api_key` / `vendor` / `allowed_paths` are global-only).
+The global file is `~/.baiji/config.json`. A project can override selected fields in `./.baiji/config.json`. The global settings control credentials, vendor routing, allowed paths and required confirmations. The minimal global example below uses the GLM environment variable.
 
 ```json
 {
   "vendor": "glm",
-  "api_key": "$ZHIPU_API_KEY",
-  "model": null,
-  "vision_model": null,
-  "endpoint": null,
-  "max_tokens": 4096,
-  "thinking": null,
-  "llm_compaction": false,
-  "max_turns": 24,
-  "compaction": { "enabled": true, "max_estimated_tokens": null, "keep_recent_turns": 6 },
-  "retry": { "max_retries": 2, "base_delay_ms": 500, "max_delay_ms": 30000 },
-  "external_agents": [
-    { "name": "codex", "command": "codex exec {prompt}", "timeout_secs": 300 }
-  ],
-  "policy": {
-    "allowed_paths": [],
-    "require_confirmation_tools": ["bash", "write", "edit"],
-    "max_tool_output_bytes": 32768,
-    "bash_timeout_secs": 30,
-    "compression_enabled": true,
-    "auto_continue": false,
-    "auto_continue_max_turns": 96,
-    "auto_approve_readonly": true,
-    "trusted_commands": []
-  },
-  "web": { "enabled": true, "search_engines": ["duckduckgo", "searxng"], "searxng_url": null },
-  "ui": { "theme": "dark", "language": "en" }
+  "api_key": "$ZHIPU_API_KEY"
 }
 ```
 
-- Only `vendor` + API key are required; `model` is auto-discovered from the vendor's models API when omitted (`/model` to change).
+See [config.sample.json](config.sample.json) for the full set of defaults, including model limits, retry settings, command approval, external agents, web tools and UI preferences.
+
+- Set `model` to pin the model. If omitted, Baiji uses the endpoint default when available or queries the vendor's model list at startup.
 - `vision_model` (optional) names a model of the same vendor that accepts images (e.g. GLM `"glm-4.6v"`). It only matters for `baiji serve`: a run that carries images uses it for the whole run, tool loop included, while runs without images keep using `model` (so a follow-up question goes back to `model`). With images but no `vision_model` the run does not start (`-32000`). Like `model`, a project may override it in `./.baiji/config.json`, but `status` — which is what the desktop pet checks before it sends an image — reads only the global `~/.baiji/config.json`, so a `vision_model` set only in a project config is not reported and the pet will not send images for it.
 - `api_key` supports `$ENV_VAR` / `${ENV_VAR}` syntax; if omitted, the vendor's recommended env var is read.
 - `endpoint` selects vendor endpoint variants — Coding Plan subscriptions use dedicated endpoints (e.g. GLM `"anthropic"` / `"coding"` / `"responses"`; deepseek/kimi/minimax/mimo/bailian expose verified `"anthropic"`-compatible endpoints).
@@ -263,7 +249,7 @@ Project memory lives in `~/.baiji/memory/`. Writers use a per-project lock and r
 
 The TUI, headless CLI and desktop client coordinate access to each session with a nonblocking file lock. Busy sessions reject competing writers. If another client has appended records since a session was loaded, reopen it with `/resume` or `--session` before sending another message. The check uses the length of the append-only log. It assumes all writers honor the lock and the filesystem supports it. On Windows the lock uses a separate `.lock` file beside the session.
 
-After each tool batch, the assistant call, matching results and any changed todo snapshot are appended as ordinary JSONL records and synced together. Resuming restores the last saved tasks. Baiji never automatically replays a command as part of loading a session. If a truncated log contains a tool call without its result, the recovered conversation shows an interruption notice. The original file stays intact. Verify any external effects before retrying.
+After each tool batch, the assistant call, matching results and any changed todo snapshot are appended as ordinary JSONL records and synced together. Resuming restores the last saved tasks. Baiji never runs a command as part of loading a session. It matches calls and results by ID within each batch. Valid pairs stay in the model context even if a different call in the same batch has missing or ambiguous results. Those calls get an interruption notice. The original log stays intact. Check for side effects before repeating an interrupted action.
 
 If an append or sync fails, Baiji compares the bytes written since the start of the batch with the expected records. It retries only the missing suffix or just the sync when all bytes match. A mismatch or a second failure stops the run. Reopen the session to load the records that reached disk before continuing.
 
@@ -309,6 +295,14 @@ The TUI indexes the cumulative display rows of completed messages. Redrawing an 
 
 ## Development
 
+Before preparing a release, run `bash scripts/preflight.sh` with the locked dependencies cached. It checks local file paths in Git and Cargo source inventories, runs the workspace checks, builds the optimized `baiji` binary and runs the CLI smoke tests against that build. See the [release checklist](docs/release-preflight.md) for scope and remaining integration work.
+
+The [live integration guide](docs/live-integration.md) covers local HTTP and MCP fixtures, opt-in GLM Coding tests and the desktop protocol. The GLM tests consume API quota. Both the standard workspace suite and the release checklist leave them disabled.
+
+The [stability checks](docs/stability.md) exercise interrupted sessions, transport retries, large tool outputs and overlapping runs against a temporary loopback provider.
+
+See the [0.3.0 release notes](CHANGELOG.md) and the [release candidate guide](docs/release-candidate.md) for the Apple Silicon and Linux x86-64 musl builds. The packaging script stages the candidate version separately and leaves the workspace version and Git tags unchanged. The [final checks](docs/final-acceptance.md) distinguish runtime tests on macOS from static inspection of the Linux executable.
+
 Run [the workspace checks](scripts/check.sh) with `bash scripts/check.sh` after the locked Cargo dependencies are cached. This checks formatting, whitespace, strict Clippy, documentation, the build and the test suite. It skips the local HTTP listener and MCP subprocess fixtures, and verifies that every exclusion still matches exactly one test. Cargo runs in offline mode. This flag controls dependency resolution and does not sandbox test code. The [pull request workflow](.github/workflows/check.yml) fetches dependencies first and runs the same script on Linux.
 
 See [Performance measurements](docs/performance.md) for the workload definitions and results. Each query checks filesystem visibility, ignore rules and size limits before reusing per-file parse results and BM25 postings. The application keeps the latest search snapshot for reuse across requests.
@@ -319,12 +313,12 @@ cargo test --workspace     # Includes local HTTP fixtures and MCP subprocesses
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo test -p baiji-agent  # Test a single crate
-RUST_LOG=debug cargo run   # Debug logs → ~/.baiji/logs/ (never pollutes the project dir)
+cargo run                  # Local logs go to ~/.baiji/logs/
 cargo build --release      # Optimized build
 cargo bench -p baiji --bench agent_perf   # Local synthetic workloads, no API key
 ```
 
-Tests live inline (`#[cfg(test)]` modules): stream state machines are pure and exhaustively unit-tested against raw SSE frames; the TUI has a full-layout `TestBackend` render smoke test; bash tool tests verify process-group kill of grandchildren.
+Unit tests live next to their implementations. Integration tests under [tests](tests) exercise the CLI, workspace dependency boundaries and tool scheduling.
 
 ---
 
