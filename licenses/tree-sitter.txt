@@ -1,0 +1,45 @@
+The following components use the MIT license reproduced below.
+
+tree-sitter 0.25.10
+https://github.com/tree-sitter/tree-sitter/blob/da6fe9beb4f7f67beb75914ca8e0d48ae48d6406/LICENSE
+Copyright (c) 2018-2024 Max Brunsfeld
+
+tree-sitter-go 0.23.4
+https://github.com/tree-sitter/tree-sitter-go/blob/3c3775faa968158a8b4ac190a7fda867fd5fb748/LICENSE
+Copyright (c) 2014 Max Brunsfeld
+
+tree-sitter-javascript 0.23.1
+https://github.com/tree-sitter/tree-sitter-javascript/blob/3a837b6f3658ca3618f2022f8707e29739c91364/LICENSE
+Copyright (c) 2014 Max Brunsfeld
+
+tree-sitter-python 0.23.6
+https://github.com/tree-sitter/tree-sitter-python/blob/bffb65a8cfe4e46290331dfef0dbf0ef3679de11/LICENSE
+Copyright (c) 2016 Max Brunsfeld
+
+tree-sitter-rust 0.23.3
+https://github.com/tree-sitter/tree-sitter-rust/blob/3d087c3df25286140393ddecc339208fae107149/LICENSE
+Copyright (c) 2017 Maxim Sokolov
+
+tree-sitter-typescript 0.23.2
+https://github.com/tree-sitter/tree-sitter-typescript/blob/f975a621f4e7f532fe322e13c4f79495e0a7b2e7/LICENSE
+Copyright (c) 2017 Max Brunsfeld
+
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
