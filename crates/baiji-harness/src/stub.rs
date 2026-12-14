@@ -13,8 +13,8 @@
 //! - fail-open：无 ctx store 或 spill 失败时整档跳过，回到摘要路径。
 
 use crate::compaction::{CompactionPolicy, estimate_tokens};
-use baiji_agent::estimate_text_tokens;
-use baiji_ai::{Message, Role};
+use baiji_ai::Message;
+use baiji_context::{estimate_text_tokens, old_region_cutoff, same_turn};
 use std::path::Path;
 
 /// 低于此字节数的 tool result 不值得替换（stub 标记本身也有 token 成本）
@@ -33,20 +33,18 @@ pub fn stub_tool_results(
     let Some(store) = ctx_store else {
         return (0, 0);
     };
-    if estimate_tokens(messages) <= policy.max_estimated_tokens {
+    let initial_tokens = estimate_tokens(messages);
+    if initial_tokens <= policy.max_estimated_tokens {
         return (0, 0);
     }
     let Some(cutoff) = old_region_cutoff(messages, policy.keep_recent_turns) else {
         return (0, 0);
     };
 
-    let mut boundaries = turn_start_indices(&messages[..cutoff]);
-    boundaries.push(cutoff);
     let mut stubbed = 0usize;
     let mut saved_tokens = 0usize;
-    for window in boundaries.windows(2) {
-        let (start, end) = (window[0], window[1]);
-        for message in &mut messages[start..end] {
+    for turn in messages[..cutoff].chunk_by_mut(same_turn) {
+        for message in turn {
             let Some(results) = message.tool_results.as_mut() else {
                 continue;
             };
@@ -56,7 +54,7 @@ pub fn stub_tool_results(
                     continue;
                 }
                 // spill 失败（磁盘错误）保持原文——宁可超预算也不发取不回的内容
-                let Some(handle) = baiji_tools::spill_to_store(store, original) else {
+                let Some(handle) = baiji_context::spill_to_store(store, original) else {
                     continue;
                 };
                 let before = estimate_text_tokens(original);
@@ -70,43 +68,33 @@ pub fn stub_tool_results(
             }
         }
         // 整轮处理完检查预算：够了就停，更近的旧轮次保留原文
-        if estimate_tokens(messages) <= policy.max_estimated_tokens {
+        if initial_tokens.saturating_sub(saved_tokens) <= policy.max_estimated_tokens {
             break;
         }
     }
     (stubbed, saved_tokens)
 }
 
-/// 保留窗口之外区域的结束下标（None = 轮次不足，不动）。
-/// 轮次语义与 [`crate::compaction::group_into_turns`] 一致：User 消息开启新轮。
-fn old_region_cutoff(messages: &[Message], keep_recent_turns: usize) -> Option<usize> {
-    let starts = turn_start_indices(messages);
-    let total_turns = starts.len();
-    if total_turns <= keep_recent_turns {
-        return None;
-    }
-    // 第 split 轮（保留区第一条）的起始下标 = 旧区域边界
-    Some(starts[total_turns - keep_recent_turns])
-}
-
-/// 每轮的起始下标（含第 0 轮的 0）。
-/// 与 `group_into_turns` 同语义：User 消息且前面已有消息时开启新轮。
-fn turn_start_indices(messages: &[Message]) -> Vec<usize> {
-    let mut starts = vec![0usize];
-    let mut seen_any = false;
-    for (i, m) in messages.iter().enumerate() {
-        if seen_any && m.role == Role::User {
-            starts.push(i);
-        }
-        seen_any = true;
-    }
-    starts
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baiji_ai::ToolResult;
+    use baiji_ai::{Role, ToolResult};
+
+    #[test]
+    fn lifecycle_zero_retention_protects_current_turn() {
+        let messages = history(3, 1024);
+        assert_eq!(
+            old_region_cutoff(&messages, 0),
+            old_region_cutoff(&messages, 1)
+        );
+        let mut messages = messages;
+        let policy = CompactionPolicy {
+            max_estimated_tokens: 0,
+            keep_recent_turns: 0,
+        };
+        crate::compact(&mut messages, &policy).unwrap();
+        assert_eq!(messages.len(), 4); // summary plus latest user, assistant and tool
+    }
 
     fn tool_message(id: &str, content: &str) -> Message {
         Message {
@@ -326,7 +314,7 @@ mod tests {
         assert_eq!(old_region_cutoff(&msgs, 3), None);
         assert_eq!(
             crate::compaction::group_into_turns(&msgs).len(),
-            turn_start_indices(&msgs).len()
+            msgs.chunk_by(same_turn).count()
         );
     }
 }

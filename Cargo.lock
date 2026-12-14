@@ -185,6 +185,7 @@ dependencies = [
  "async-trait",
  "baiji-agent",
  "baiji-ai",
+ "baiji-context",
  "baiji-telemetry",
  "baiji-tools",
  "chrono",

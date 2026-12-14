@@ -7,9 +7,10 @@ license.workspace = true
 description = "AgentHarness: session tree, JSONL persistence, compaction, skills, templates, run loop"
 
 [dependencies]
+tempfile = { workspace = true }
+baiji-context = { workspace = true }
 baiji-agent = { workspace = true }
 baiji-ai = { workspace = true }
-baiji-tools = { workspace = true }
 baiji-telemetry = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -22,5 +23,6 @@ async-trait = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# 跨层验证 stub 写入的句柄可由 expand 使用。
+baiji-tools = { workspace = true }
 futures = { workspace = true }
-tempfile = { workspace = true }

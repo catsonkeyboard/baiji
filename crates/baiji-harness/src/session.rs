@@ -2,6 +2,7 @@
 
 use baiji_ai::Message;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::todo::TodoItem;
 
@@ -22,32 +23,40 @@ pub struct SessionMeta {
     pub project: Option<String>,
 }
 
+impl SessionMeta {
+    /// 旧会话没有项目键，沿用当前工作区。已标记的会话只允许在原项目执行。
+    pub fn check_project(&self, workspace: Option<&str>) -> anyhow::Result<()> {
+        if let (Some(owner), Some(current)) = (self.project.as_deref(), workspace) {
+            anyhow::ensure!(
+                owner == current,
+                "session belongs to project '{owner}', current workspace is '{current}'; open it from its original directory"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// 按项目分组：Some(key) 组按组内最新会话时间降序；None（旧会话，未记录
 /// 项目）固定在最后。组内保持传入顺序（调用方自行排树）。
 pub fn group_by_project(metas: Vec<SessionMeta>) -> Vec<(Option<String>, Vec<SessionMeta>)> {
     let mut groups: Vec<(Option<String>, Vec<SessionMeta>)> = Vec::new();
+    let mut indices = HashMap::new();
     for meta in metas {
-        match groups.iter_mut().find(|(key, _)| *key == meta.project) {
-            Some((_, list)) => list.push(meta),
-            None => groups.push((meta.project.clone(), vec![meta])),
-        }
+        let index = *indices.entry(meta.project.clone()).or_insert_with(|| {
+            groups.push((meta.project.clone(), Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(meta);
     }
-    // None 组最后，其余按组内最新 created_at 降序（RFC3339 同格式，字典序即时间序）
-    groups.sort_by(|a, b| match (a.0.as_ref(), b.0.as_ref()) {
-        (None, _) => std::cmp::Ordering::Greater,
-        (_, None) => std::cmp::Ordering::Less,
-        _ => latest_of(&b.1).cmp(&latest_of(&a.1)),
+    groups.sort_by_cached_key(|(project, items)| {
+        let latest = items
+            .iter()
+            .map(|m| m.created_at.as_str())
+            .max()
+            .unwrap_or_default();
+        (project.is_none(), std::cmp::Reverse(latest.to_owned()))
     });
     groups
-}
-
-fn latest_of(metas: &[SessionMeta]) -> String {
-    metas
-        .iter()
-        .map(|m| m.created_at.as_str())
-        .max()
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// 会话 = 元信息 + 对话历史（不含 runtime 注入的 system prompt）
@@ -109,85 +118,141 @@ pub fn new_session_id() -> String {
     format!("sess_{ts}_{:04x}{:04x}", n & 0xffff, noise & 0xffff)
 }
 
-/// 会话树：由 store 中的元信息构建的父子关系视图
+/// 会话元信息的只读索引。父节点缺失或成环时只调整索引，不改原始记录。
 #[derive(Debug, Default)]
 pub struct SessionTree {
     metas: Vec<SessionMeta>,
+    by_id: HashMap<String, usize>,
+    parents: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
+    roots: Vec<usize>,
 }
 
 impl SessionTree {
     pub fn from_metas(metas: Vec<SessionMeta>) -> Self {
-        Self { metas }
+        let mut by_id = HashMap::with_capacity(metas.len());
+        for (index, meta) in metas.iter().enumerate() {
+            by_id.entry(meta.id.clone()).or_insert(index);
+        }
+        let mut parents: Vec<_> = metas
+            .iter()
+            .map(|m| m.parent_id.as_ref().and_then(|id| by_id.get(id).copied()))
+            .collect();
+        Self::break_cycles(&mut parents);
+        let mut children = vec![Vec::new(); metas.len()];
+        let mut roots = Vec::new();
+        for (index, parent) in parents.iter().enumerate() {
+            // 同一 ID 只展示一次，保持第一次出现的记录。
+            if by_id[&metas[index].id] != index {
+                continue;
+            }
+            match parent {
+                Some(p) => children[*p].push(index),
+                None => roots.push(index),
+            }
+        }
+        roots.sort_by(|&a, &b| metas[b].created_at.cmp(&metas[a].created_at));
+        for group in &mut children {
+            group.sort_by(|&a, &b| metas[a].created_at.cmp(&metas[b].created_at));
+        }
+        Self {
+            metas,
+            by_id,
+            parents,
+            children,
+            roots,
+        }
+    }
+
+    /// 每个节点至多一个父节点。沿未访问的链向上走，碰到本链已访问的节点就将它作为根。
+    fn break_cycles(parents: &mut [Option<usize>]) {
+        #[derive(Clone, Copy)]
+        enum Visit {
+            New,
+            Visiting,
+            Done,
+        }
+        let mut state = vec![Visit::New; parents.len()];
+        let mut path = Vec::new();
+        for seed in 0..parents.len() {
+            let mut next = Some(seed);
+            while let Some(index) = next {
+                match state[index] {
+                    Visit::Done => break,
+                    Visit::Visiting => {
+                        parents[index] = None;
+                        break;
+                    }
+                    Visit::New => {
+                        state[index] = Visit::Visiting;
+                        path.push(index);
+                        next = parents[index];
+                    }
+                }
+            }
+            for index in path.drain(..) {
+                state[index] = Visit::Done;
+            }
+        }
     }
 
     pub fn all(&self) -> &[SessionMeta] {
         &self.metas
     }
 
-    /// 根会话（无 parent）
     pub fn roots(&self) -> Vec<&SessionMeta> {
-        self.metas
-            .iter()
-            .filter(|m| m.parent_id.is_none())
-            .collect()
+        self.roots.iter().map(|&i| &self.metas[i]).collect()
     }
 
-    /// 某会话的直接子会话
     pub fn children_of(&self, id: &str) -> Vec<&SessionMeta> {
-        self.metas
+        let Some(&index) = self.by_id.get(id) else {
+            return Vec::new();
+        };
+        self.children[index]
             .iter()
-            .filter(|m| m.parent_id.as_deref() == Some(id))
+            .map(|&i| &self.metas[i])
             .collect()
     }
 
-    /// 深度优先展开为 (缩进深度, 会话)：根会话最新在前，分叉出的子会话紧跟其父。
-    /// 父会话文件已不存在的"孤儿"按根处理。供会话列表 / 选择器渲染树形结构。
-    pub fn flattened(&self) -> Vec<(usize, &SessionMeta)> {
-        fn visit<'a>(
-            tree: &'a SessionTree,
-            node: &'a SessionMeta,
-            depth: usize,
-            out: &mut Vec<(usize, &'a SessionMeta)>,
-        ) {
-            // 防御：损坏的 parent 链成环时不无限递归
-            if out.iter().any(|(_, seen)| seen.id == node.id) {
-                return;
-            }
-            out.push((depth, node));
-            let mut children = tree.children_of(&node.id);
-            children.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-            for child in children {
-                visit(tree, child, depth + 1, out);
-            }
-        }
-
-        let mut roots: Vec<&SessionMeta> = self
-            .metas
-            .iter()
-            .filter(|m| match m.parent_id.as_deref() {
-                None => true,
-                Some(pid) => !self.metas.iter().any(|other| other.id == pid),
-            })
-            .collect();
-        roots.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-
-        let mut out = Vec::with_capacity(self.metas.len());
-        for root in roots {
-            visit(self, root, 0, &mut out);
+    fn order(&self) -> Vec<(usize, usize)> {
+        let mut stack: Vec<_> = self.roots.iter().rev().map(|&i| (0, i)).collect();
+        let mut out = Vec::with_capacity(self.by_id.len());
+        while let Some((depth, index)) = stack.pop() {
+            out.push((depth, index));
+            stack.extend(
+                self.children[index]
+                    .iter()
+                    .rev()
+                    .map(|&child| (depth + 1, child)),
+            );
         }
         out
     }
 
-    /// 从根到该会话的祖先链（含自身）
+    /// 深度优先，根按创建时间降序，子节点升序。极深分叉也不依赖递归栈。
+    pub fn flattened(&self) -> Vec<(usize, &SessionMeta)> {
+        self.order()
+            .into_iter()
+            .map(|(depth, i)| (depth, &self.metas[i]))
+            .collect()
+    }
+
+    /// 列表调用方直接接管元信息，避免将完整的标题和项目键再克隆一次。
+    pub fn into_flattened(self) -> Vec<(usize, SessionMeta)> {
+        let order = self.order();
+        let mut items: Vec<_> = self.metas.into_iter().map(Some).collect();
+        order
+            .into_iter()
+            .map(|(depth, i)| (depth, items[i].take().expect("one entry per session")))
+            .collect()
+    }
+
     pub fn ancestry(&self, id: &str) -> Vec<&SessionMeta> {
         let mut chain = Vec::new();
-        let mut current = self.metas.iter().find(|m| m.id == id);
-        while let Some(meta) = current {
-            chain.push(meta);
-            current = meta
-                .parent_id
-                .as_deref()
-                .and_then(|pid| self.metas.iter().find(|m| m.id == pid));
+        let mut current = self.by_id.get(id).copied();
+        while let Some(index) = current {
+            chain.push(&self.metas[index]);
+            current = self.parents[index];
         }
         chain.reverse();
         chain
@@ -242,6 +307,59 @@ mod tests {
         session.derive_title();
         let title = session.meta.title.clone().unwrap();
         assert!(title.starts_with("帮我重构"));
+    }
+
+    #[test]
+    fn parent_cycles_remain_visible_and_do_not_change_original_metadata() {
+        let meta = |id: &str, parent: &str| SessionMeta {
+            id: id.into(),
+            parent_id: Some(parent.into()),
+            project: None,
+            title: None,
+            created_at: id.into(),
+        };
+        let data = vec![
+            meta("a", "b"),
+            meta("b", "a"),
+            meta("child", "b"),
+            meta("self", "self"),
+        ];
+        let tree = SessionTree::from_metas(data.clone());
+        let rows = tree.flattened();
+        assert_eq!(rows.len(), data.len());
+        assert_eq!(tree.all(), data);
+        assert_eq!(tree.ancestry("self").len(), 1);
+        let mut ids = rows.iter().map(|(_, m)| m.id.as_str()).collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["a", "b", "child", "self"]);
+        for (depth, meta) in rows {
+            assert_eq!(tree.ancestry(&meta.id).len(), depth + 1);
+        }
+    }
+
+    #[test]
+    fn deep_forks_are_iterative_and_owned_order_matches_borrowed() {
+        let count = 20_000;
+        let data = (0..count)
+            .rev()
+            .map(|i| SessionMeta {
+                id: i.to_string(),
+                parent_id: (i > 0).then(|| (i - 1).to_string()),
+                title: None,
+                project: None,
+                created_at: String::new(),
+            })
+            .collect();
+        let tree = SessionTree::from_metas(data);
+        assert_eq!(tree.ancestry(&(count - 1).to_string()).len(), count);
+        assert_eq!(tree.flattened().last().unwrap().0, count - 1);
+        let rows = tree.into_flattened();
+        assert_eq!(rows.len(), count);
+        assert!(
+            rows.into_iter()
+                .enumerate()
+                .all(|(i, (depth, m))| i == depth && m.id == i.to_string())
+        );
     }
 
     #[test]

@@ -56,6 +56,23 @@ pub enum Record {
     },
 }
 
+#[derive(Debug)]
+pub(crate) enum SessionConflict {
+    Busy,
+    Changed,
+}
+
+impl std::fmt::Display for SessionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "session is busy",
+            Self::Changed => "session changed in another client; resume it before continuing",
+        })
+    }
+}
+
+impl std::error::Error for SessionConflict {}
+
 /// JSONL 存储目录
 #[derive(Debug, Clone)]
 pub struct JsonlStore {
@@ -69,18 +86,98 @@ impl JsonlStore {
         Self { dir }
     }
 
-    fn file_path(&self, session_id: &str) -> PathBuf {
-        // 会话 ID 由内部生成，这里再做一次防御性过滤
-        let safe: String = session_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        self.dir.join(format!("{safe}.jsonl"))
+    pub(crate) fn valid_id(id: &str) -> bool {
+        !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     }
 
-    /// 会话文件是否存在（ID 先做和 `file_path` 一样的过滤，路径穿越写法一律不存在）
+    /// 会话标识也是并发控制的键，不能通过删除字符把不同输入映射到同一文件。
+    fn file_path(&self, session_id: &str) -> Result<PathBuf> {
+        anyhow::ensure!(Self::valid_id(session_id), "invalid session id");
+        Ok(self.dir.join(format!("{session_id}.jsonl")))
+    }
+
     pub fn exists(&self, session_id: &str) -> bool {
-        self.file_path(session_id).is_file()
+        self.file_path(session_id).is_ok_and(|path| path.is_file())
+    }
+
+    pub(crate) fn metadata(&self, id: &str) -> Result<SessionMeta> {
+        read_meta(&self.file_path(id)?).context("invalid session metadata")
+    }
+
+    /// 装配前先核对归属，避免为了不匹配的会话去查询模型或启动 MCP。
+    pub fn check_project(&self, id: &str, project: &str) -> Result<()> {
+        self.metadata(id)?.check_project(Some(project))
+    }
+
+    /// 会话只追加，文件长度标识当前内存已经重放到的位置。
+    pub(crate) fn revision(&self, id: &str) -> Result<u64> {
+        Ok(std::fs::metadata(self.file_path(id)?)?.len())
+    }
+
+    /// 持有到整次写入操作结束。Unix 的文件锁是协作式的，Windows 使用独立锁文件，
+    /// 避免排他锁阻止持有者自行打开日志追加记录。锁随文件句柄关闭自动释放。
+    pub(crate) fn lock(&self, id: &str, expected: Option<u64>) -> Result<std::fs::File> {
+        let path = self.file_path(id)?;
+        #[cfg(windows)]
+        let path = path.with_extension("lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(cfg!(windows))
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("open session file for '{id}'"))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(SessionConflict::Busy),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err).context("lock session file"),
+        }
+        if let Some(expected) = expected {
+            anyhow::ensure!(self.revision(id)? == expected, SessionConflict::Changed);
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn resume(&self, id: &str) -> Result<(Session, u64)> {
+        let _lock = self.lock(id, None)?;
+        Ok((self.load(id)?, self.revision(id)?))
+    }
+
+    /// 准备期间取消仍须向客户端返回可恢复的会话。只建立元信息，不追加提示词。
+    pub fn empty_session(&self, project: String) -> Result<String> {
+        let mut session = Session::new(None);
+        session.meta.project = Some(project);
+        self.create_session(&session)?;
+        Ok(session.meta.id)
+    }
+
+    /// 新会话与分叉必须独占创建。写入一个完整快照后再让调用方切换当前会话。
+    pub(crate) fn create_session(&self, session: &Session) -> Result<u64> {
+        let id = &session.meta.id;
+        let file = std::fs::File::create_new(self.file_path(id)?)?;
+        let _lock = self.lock(id, None)?;
+        let mut writer = std::io::BufWriter::new(file);
+        let mut write_record = |record: Record| -> Result<()> {
+            serde_json::to_writer(&mut writer, &record)?;
+            writer.write_all(b"\n")?;
+            Ok(())
+        };
+        write_record(Record::Started {
+            meta: session.meta.clone(),
+        })?;
+        for message in &session.messages {
+            write_record(Record::Message {
+                message: message.clone(),
+            })?;
+        }
+        if !session.todos.is_empty() {
+            write_record(Record::Todo {
+                items: session.todos.clone(),
+            })?;
+        }
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
+        self.revision(id)
     }
 
     /// 追加一条记录（同步小写入，O(1)）。
@@ -88,52 +185,55 @@ impl JsonlStore {
     /// 整行（含换行）一次 `write_all` 写出并 fsync，尽量避免崩溃留下半行；
     /// 若文件尾部已是半行（上次崩溃所致），先补换行，避免新记录粘在坏行上。
     pub fn append(&self, session_id: &str, record: &Record) -> Result<()> {
-        let mut line = serde_json::to_string(record).context("serialize record")?;
-        line.push('\n');
-        let mut file = std::fs::OpenOptions::new()
+        let path = self.file_path(session_id)?;
+        std::fs::OpenOptions::new()
+            .append(true)
             .create(true)
+            .open(path)?;
+        let _lock = self.lock(session_id, None)?;
+        self.append_locked(session_id, record)
+    }
+
+    /// 一次运行内由调用方持有会话锁，避免重复锁定同一日志。
+    pub(crate) fn append_locked(&self, session_id: &str, record: &Record) -> Result<()> {
+        self.append_batch(session_id, std::slice::from_ref(record))
+    }
+
+    /// 一批相关记录仍逐行编码，一次写入和同步。原有 JSONL 读取器可直接回放。
+    pub(crate) fn append_batch(&self, session_id: &str, records: &[Record]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut lines = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut lines, record).context("serialize record")?;
+            lines.push(b'\n');
+        }
+        let mut file = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
-            .open(self.file_path(session_id))
+            .open(self.file_path(session_id)?)
             .with_context(|| format!("open session file for '{}'", session_id))?;
         if !ends_with_newline(&mut file)? {
-            line.insert(0, '\n');
+            lines.insert(0, b'\n');
         }
-        file.write_all(line.as_bytes())?;
-        file.sync_data()?;
-        Ok(())
+        append_verified(&mut file, &lines, |file, bytes| {
+            file.write_all(bytes)?;
+            file.sync_data()
+        })
     }
 
     /// 加载会话：重放记录
     pub fn load(&self, session_id: &str) -> Result<Session> {
-        let path = self.file_path(session_id);
+        let path = self.file_path(session_id)?;
         if !path.exists() {
             anyhow::bail!("session '{}' not found at {}", session_id, path.display());
         }
 
-        // 半行可能截断在 UTF-8 字符中间，按 lossy 读取，坏行在下面跳过
-        let bytes = std::fs::read(&path)?;
-        let content = String::from_utf8_lossy(&bytes);
         let mut session: Option<Session> = None;
         let mut messages: Vec<Message> = Vec::new();
-
-        for (n, line) in content.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            // 坏行（崩溃/磁盘满留下的半行）只跳过，不让整个会话无法加载
-            let record: Record = match serde_json::from_str(line) {
-                Ok(record) => record,
-                Err(e) => {
-                    tracing::warn!(
-                        "skipping corrupt record at {}:{}: {e}",
-                        path.display(),
-                        n + 1
-                    );
-                    continue;
-                }
-            };
-            match record {
+        for record in records(&path)? {
+            match record? {
                 Record::Started { meta } => {
                     if session.is_none() {
                         session = Some(Session {
@@ -176,6 +276,39 @@ impl JsonlStore {
         }
 
         let mut session = session.context("session file missing Started record")?;
+        anyhow::ensure!(
+            session.meta.id == session_id,
+            "session id does not match its record"
+        );
+        // 调用和结果同批写入，异常断电仍可能只留下完整的调用行。
+        // 恢复视图保留一条明确的中断说明，不把孤立的调用发给严格配对的 API。
+        // 不改原始日志、不改变消息条数，确保以后重放 Summary 的计数仍然有效。
+        for index in 0..messages.len() {
+            if messages
+                .get(index + 1)
+                .is_some_and(|next| next.role == baiji_ai::Role::Tool)
+            {
+                continue;
+            }
+            let message = &mut messages[index];
+            if message.role == baiji_ai::Role::Assistant
+                && let Some(calls) = message.tool_calls.take()
+                && !calls.is_empty()
+            {
+                let names = calls
+                    .iter()
+                    .map(|call| call.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                message.reasoning = None;
+                if !message.content.is_empty() {
+                    message.content.push('\n');
+                }
+                message.content.push_str(&format!(
+                    "[Interrupted] No results recorded for {names}. Execution status unknown. Verify any side effects before retrying."
+                ));
+            }
+        }
         session.messages = messages;
         session.derive_title();
         Ok(session)
@@ -201,6 +334,98 @@ impl JsonlStore {
         }
         Ok(metas)
     }
+}
+
+/// 常见消息直接解码，避免内部标签枚举先分配整条 JSON 树。检索和回放
+/// 必须使用同一份 Message 校验规则，否则损坏的工具记录会让消息编号错位。
+fn decode_record(line: &str) -> serde_json::Result<Record> {
+    #[derive(Deserialize)]
+    enum MessageTag {
+        #[serde(rename = "message")]
+        Message,
+    }
+    #[derive(Deserialize)]
+    struct MessageRow {
+        #[serde(rename = "record")]
+        _tag: MessageTag,
+        message: Message,
+    }
+    if let Ok(row) = serde_json::from_str::<MessageRow>(line) {
+        return Ok(Record::Message {
+            message: row.message,
+        });
+    }
+    serde_json::from_str(line)
+}
+
+/// 恢复和 recall 共用逐条重放逻辑。以打开时的长度为界，避免追赶正在追加的日志。
+/// 复用行缓冲区，坏行跳过，真正的 I/O 错误仍由调用方处理。
+pub(crate) fn records(
+    path: &std::path::Path,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<Record>> + '_> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(len));
+    let mut bytes = Vec::new();
+    let mut line_no = 0usize;
+    Ok(std::iter::from_fn(move || {
+        loop {
+            bytes.clear();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) => return None,
+                Ok(_) => line_no += 1,
+                Err(e) => return Some(Err(e)),
+            }
+            let repaired;
+            let line = match std::str::from_utf8(&bytes) {
+                Ok(line) => line,
+                Err(_) => {
+                    repaired = String::from_utf8_lossy(&bytes);
+                    &repaired
+                }
+            };
+            if line.trim_start().is_empty() {
+                continue;
+            }
+            match decode_record(line) {
+                Ok(record) => return Some(Ok(record)),
+                Err(error) => tracing::warn!(
+                    "skipping corrupt record at {}:{line_no}: {error}",
+                    path.display()
+                ),
+            }
+        }
+    }))
+}
+
+/// 持有会话写锁期间，批次由起始偏移和完整序列化字节标识。首次写入或同步失败时，
+/// 核对新增的字节，只补尚未写出的后缀。完整写出后只重试同步，绝不重复追加整批。
+fn append_verified(
+    file: &mut std::fs::File,
+    batch: &[u8],
+    mut write_and_sync: impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let start = file.metadata()?.len();
+    let Err(first) = write_and_sync(file, batch) else {
+        return Ok(());
+    };
+    let end = file.metadata()?.len();
+    anyhow::ensure!(
+        end >= start && end - start <= batch.len() as u64,
+        "session log length changed during append: {first}"
+    );
+    let mut prefix = vec![0; (end - start) as usize];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut prefix)?;
+    anyhow::ensure!(
+        batch.starts_with(&prefix),
+        "session log prefix changed during append: {first}"
+    );
+    write_and_sync(file, &batch[prefix.len()..])
+        .with_context(|| format!("session append retry failed after {first}"))?;
+    Ok(())
 }
 
 /// 文件为空或以换行结尾时返回 true
@@ -242,6 +467,9 @@ fn read_meta(path: &std::path::Path) -> Option<SessionMeta> {
     }
 
     let mut meta = meta?;
+    if !JsonlStore::valid_id(&meta.id) || path.file_stem()?.to_str()? != meta.id {
+        return None;
+    }
     if meta.title.is_none() {
         meta.title = first_user.map(|content| crate::session::title_from(&content));
     }
@@ -252,6 +480,75 @@ fn read_meta(path: &std::path::Path) -> Option<SessionMeta> {
 mod tests {
     use super::*;
     use baiji_ai::Role;
+
+    #[test]
+    fn streaming_records_are_a_snapshot_and_support_legacy_field_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.jsonl");
+        let legacy = r#"{"message":{"role":"user","content":"old"},"record":"message"}"#;
+        std::fs::write(&path, format!("{legacy}\n")).unwrap();
+        let mut snapshot = records(&path).unwrap();
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            "{legacy}"
+        )
+        .unwrap();
+        assert!(
+            matches!(snapshot.next().unwrap().unwrap(), Record::Message { message } if message.content=="old")
+        );
+        assert!(snapshot.next().is_none());
+        assert_eq!(records(&path).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn append_retry_only_writes_the_verified_missing_suffix() {
+        use std::io::{Read, Seek};
+        let batch = b"first\nsecond\ntodo\n";
+        for written in [0, 2, 6, 11, batch.len()] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(b"header\n").unwrap();
+            let mut attempts = 0;
+            append_verified(&mut file, batch, |file, suffix| {
+                attempts += 1;
+                if attempts == 1 {
+                    file.write_all(&suffix[..written])?;
+                    return Err(std::io::Error::other("injected write/sync failure"));
+                }
+                assert_eq!(suffix, &batch[written..]);
+                file.write_all(suffix)?;
+                file.sync_data()
+            })
+            .unwrap();
+            assert_eq!(attempts, 2);
+            file.rewind().unwrap();
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"header\nfirst\nsecond\ntodo\n");
+        }
+    }
+
+    #[test]
+    fn append_retry_rejects_unknown_bytes_and_never_duplicates_on_repeated_sync_error() {
+        for first in [b"wrong\n", b"right\n"] {
+            let mut file = tempfile::tempfile().unwrap();
+            let mut attempts = 0;
+            let result = append_verified(&mut file, b"right\n", |file, suffix| {
+                attempts += 1;
+                if attempts == 1 {
+                    file.write_all(first)?;
+                } else {
+                    assert!(suffix.is_empty());
+                }
+                Err(std::io::Error::other("injected failure"))
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, if first == b"right\n" { 2 } else { 1 });
+            assert_eq!(file.metadata().unwrap().len(), 6);
+        }
+    }
 
     #[test]
     fn test_exists_reports_written_sessions() {
@@ -269,6 +566,68 @@ mod tests {
         assert!(store.exists(&session.meta.id));
         assert!(!store.exists("nope_1"));
         assert!(!store.exists("../etc/passwd"));
+    }
+
+    #[test]
+    fn review_session_ids_are_not_normalized_to_another_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(dir.path());
+        let session = Session::new(None);
+        let id = &session.meta.id;
+        let record = Record::Started {
+            meta: session.meta.clone(),
+        };
+        store.append(id, &record).unwrap();
+        for alias in [
+            format!("../{id}"),
+            format!("{id}."),
+            format!("{id}/"),
+            String::new(),
+        ] {
+            assert!(!store.exists(&alias));
+            assert!(store.load(&alias).is_err());
+            assert!(store.append(&alias, &record).is_err());
+        }
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_writer_lock_crosses_processes() {
+        const CHILD_DIR: &str = "BAIJI_TEST_LOCK_CHILD_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let store = JsonlStore::new(dir);
+            let error = store.lock("session", None).unwrap_err();
+            assert_eq!(error.to_string(), "session is busy");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(dir.path());
+        let mut session = Session::new(None);
+        session.meta.id = "session".into();
+        let revision = store.create_session(&session).unwrap();
+        let lock = store.lock("session", Some(revision)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "persist::tests::session_writer_lock_crosses_processes",
+            ])
+            .env(CHILD_DIR, dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(
+            store
+                .append(
+                    "session",
+                    &Record::Title {
+                        title: "conflict".into()
+                    }
+                )
+                .is_err()
+        );
+        drop(lock);
+        assert!(store.lock("session", Some(revision)).is_ok());
     }
 
     #[test]
@@ -401,6 +760,51 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_tool_batch_is_safe_to_resume_without_rewriting_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(dir.path());
+        let mut session = Session::new(None);
+        let mut assistant = Message::assistant("processing");
+        assistant.tool_calls = Some(vec![baiji_ai::ToolCall {
+            id: "c1".into(),
+            name: "write".into(),
+            arguments: serde_json::json!({}),
+        }]);
+        session.messages = vec![Message::user("start"), assistant];
+        store.create_session(&session).unwrap();
+        let id = &session.meta.id;
+        let path = store.file_path(id).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(br#"{"record":"message","message":{"role":"tool""#)
+            .unwrap();
+        drop(file);
+        let before = std::fs::read(&path).unwrap();
+        let resumed = store.load(id).unwrap();
+        assert_eq!(resumed.messages.len(), 2);
+        assert!(resumed.messages[1].tool_calls.is_none());
+        assert!(
+            resumed.messages[1]
+                .content
+                .contains("Execution status unknown")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        store
+            .append(
+                id,
+                &Record::Message {
+                    message: Message::user("verify"),
+                },
+            )
+            .unwrap();
+        let again = store.load(id).unwrap();
+        assert!(again.messages[1].tool_calls.is_none());
+        assert_eq!(again.messages[2].content, "verify");
+    }
+
+    #[test]
     fn test_truncated_tail_line_is_skipped_and_recoverable() {
         let dir = tempfile::tempdir().unwrap();
         let store = JsonlStore::new(dir.path());
@@ -430,7 +834,7 @@ mod tests {
         partial.extend_from_slice(&"好".as_bytes()[..2]);
         let mut file = std::fs::OpenOptions::new()
             .append(true)
-            .open(store.file_path(id))
+            .open(store.file_path(id).unwrap())
             .unwrap();
         file.write_all(&partial).unwrap();
         drop(file);
@@ -546,7 +950,7 @@ mod tests {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(store.file_path(&legacy.meta.id))
+            .open(store.file_path(&legacy.meta.id).unwrap())
             .unwrap();
         use std::io::Write as _;
         writeln!(file, "{raw}").unwrap();
