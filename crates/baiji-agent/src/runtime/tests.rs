@@ -1958,6 +1958,17 @@ async fn cancellation_during_backoff_stops_before_the_next_request() {
             std::iter::from_fn(|| rx.try_recv().ok())
                 .any(|e| matches!(e, AgentEvent::StreamRestarted))
         );
+        // Scheduling the backoff is observable before cancellation. It does
+        // not mean the next provider request has started.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::RetryScheduled {
+                attempt: 1,
+                delay_ms: 30_000,
+                kind: "server"
+            })
+        ));
+        assert!(rx.try_recv().is_err());
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(1), run)
             .await

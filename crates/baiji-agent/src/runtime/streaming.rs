@@ -105,8 +105,10 @@ impl AgentRuntime {
             let span = TraceSpan::start(self.telemetry.as_ref(), "model.request", || {
                 attrs(&[("attempt", (u64::from(attempt) + 1).into())])
             });
+            let outgoing = request();
+            let has_images = outgoing.messages.iter().any(|m| !m.images.is_empty());
             match self
-                .stream_llm_response(request(), events, cancel, &mut streamed, &span)
+                .stream_llm_response(outgoing, events, cancel, &mut streamed, &span)
                 .await
             {
                 Ok(response) => {
@@ -124,8 +126,16 @@ impl AgentRuntime {
                     if let Some(status) = failure.http_status {
                         span.set_attribute("http_status", u64::from(status).into());
                     }
-                    if !failure.retryable() || attempt >= self.policy.max_retries {
+                    if self.provider().manages_retries()
+                        || !failure.retryable()
+                        || attempt >= self.policy.max_retries
+                    {
                         span.fail(kind);
+                        // A gateway may reflect the entire image payload in its
+                        // error body. Keep only the status and retry category.
+                        if has_images && !e.is::<RunError>() {
+                            return Err(failure.into());
+                        }
                         return Err(e);
                     }
                     // 已经流出的半截回答作废：通知 UI 清掉，否则重试后文本会出现两遍
@@ -138,6 +148,13 @@ impl AgentRuntime {
                         self.policy.retry_max_delay,
                         failure.retry_after,
                     );
+                    events
+                        .emit(AgentEvent::RetryScheduled {
+                            attempt: attempt + 1,
+                            delay_ms: delay.as_millis() as u64,
+                            kind,
+                        })
+                        .await;
                     span.event(self.telemetry.as_ref(), "model.retry", || {
                         attrs(&[
                             ("attempt", (u64::from(attempt) + 1).into()),
@@ -281,8 +298,7 @@ impl AgentRuntime {
         }
 
         Ok(Some(TurnResponse {
-            context_tokens: usage
-                .map(|u| (u.input_tokens as usize).saturating_add(u.output_tokens as usize)),
+            usage,
             reasoning: (!reasoning.is_empty()).then_some(reasoning),
             content: text,
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
@@ -295,7 +311,7 @@ impl AgentRuntime {
 /// 一轮 LLM 流式调用的汇总结果
 pub(super) struct TurnResponse {
     /// 厂商上报的本次调用上下文占用（input + output）
-    pub(super) context_tokens: Option<usize>,
+    pub(super) usage: Option<TokenUsage>,
     pub(super) content: String,
     pub(super) reasoning: Option<Vec<ReasoningBlock>>,
     pub(super) tool_calls: Option<Vec<ToolCall>>,

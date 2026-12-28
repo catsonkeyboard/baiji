@@ -31,6 +31,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+mod budget;
+pub use budget::{TaskBudget, TaskLimits, TaskUsage};
 mod executor;
 mod helpers;
 mod markup;
@@ -61,6 +63,9 @@ enum LoopEnd {
 #[derive(Debug)]
 pub enum RunError {
     TurnLimit(u32),
+    TokenLimit(u64),
+    RepeatedTools(u32),
+    NoProgress(u32),
     NoBudget,
     EmptyResponse,
     Hook(anyhow::Error),
@@ -71,6 +76,16 @@ impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TurnLimit(limit) => write!(f, "达到最大迭代次数 ({limit})"),
+            Self::TokenLimit(limit) => write!(
+                f,
+                "Task token budget exhausted ({limit}). No further tools or requests will run."
+            ),
+            Self::RepeatedTools(n) => {
+                write!(f, "Stopped after {n} identical tool batches and results.")
+            }
+            Self::NoProgress(n) => {
+                write!(f, "Stopped after {n} consecutive steps without progress.")
+            }
             Self::NoBudget => f.write_str("turn budget exhausted"),
             Self::EmptyResponse => f.write_str("LLM 返回了空响应"),
             Self::Hook(err) => std::fmt::Display::fmt(err, f),
@@ -90,11 +105,23 @@ impl std::error::Error for RunError {
 pub fn error_kind(error: &anyhow::Error) -> &'static str {
     match error.downcast_ref::<RunError>() {
         Some(RunError::TurnLimit(_) | RunError::NoBudget) => "turn_limit",
+        Some(RunError::TokenLimit(_)) => "token_limit",
+        Some(RunError::RepeatedTools(_)) => "repeated_tools",
+        Some(RunError::NoProgress(_)) => "no_progress",
         Some(RunError::EmptyResponse) => "empty_response",
         Some(RunError::Hook(_)) => "hook",
         Some(RunError::InvalidStream(_)) => "protocol",
         None => baiji_ai::classify_error(error).kind.as_str(),
     }
+}
+
+/// Per-run overrides. Extra user context only lives in the model's working copy.
+#[derive(Clone, Copy, Default)]
+pub struct RunOptions<'a> {
+    pub turn_limit: Option<u32>,
+    pub input_context: &'a str,
+    pub task: Option<&'a TaskBudget>,
+    pub permissions: Option<&'a crate::permissions::TaskPermissions>,
 }
 
 /// 每次 run 独享的执行上下文；同一运行的多轮工具调用共享审批记录。
@@ -202,6 +229,14 @@ impl AgentRuntime {
     }
 
     /// 设置 HITL 确认门控（命中的工具执行前需审批）
+    pub fn permissions(&self) -> crate::permissions::Permissions {
+        self.confirmation.permissions()
+    }
+
+    pub fn required_tools(&self) -> Vec<String> {
+        self.confirmation.required_tools()
+    }
+
     pub fn with_confirmation(mut self, confirmation: ConfirmationGate) -> Self {
         self.confirmation = confirmation;
         self
@@ -268,11 +303,21 @@ impl AgentRuntime {
                     .is_some_and(|tool| !tool.is_external_agent()))
     }
 
+    /// Estimate only schemas actually exposed by the current tool policy.
+    pub fn tool_schema_tokens(&self) -> usize {
+        let definitions = self.request_tool_definitions();
+        if definitions.is_empty() {
+            return 0;
+        }
+        let json = serde_json::to_string(&definitions).expect("serializable tool schemas");
+        baiji_context::estimate_text_tokens(&json)
+    }
+
     fn request_tool_definitions(&self) -> Vec<baiji_ai::ToolDefinition> {
         self.tools
             .tools()
             .iter()
-            .filter(|tool| self.tool_allowed(tool.name()))
+            .filter(|tool| tool.available() && self.tool_allowed(tool.name()))
             .map(|tool| tool.definition())
             .collect()
     }
@@ -312,6 +357,10 @@ impl AgentRuntime {
     pub fn context_budget(&self) -> usize {
         self.context_budget
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn max_turns(&self) -> u32 {
+        self.max_turns
     }
 
     pub fn max_tokens(&self) -> u32 {
@@ -374,6 +423,30 @@ impl AgentRuntime {
         steering: &SteeringQueue,
         turn_limit: Option<u32>,
     ) -> Result<String> {
+        self.run_with_options(
+            system_prompt,
+            messages,
+            events,
+            cancel,
+            steering,
+            RunOptions {
+                turn_limit,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn run_with_options(
+        &self,
+        system_prompt: &str,
+        messages: &mut Vec<Message>,
+        events: &dyn EventSink,
+        cancel: &CancellationToken,
+        steering: &SteeringQueue,
+        options: RunOptions<'_>,
+    ) -> Result<String> {
+        let turn_limit = options.turn_limit;
         let provider = self.provider();
         let run_span = TraceSpan::start(self.telemetry.as_ref(), "agent.run", || {
             attrs(&[
@@ -391,7 +464,7 @@ impl AgentRuntime {
             events,
             cancel,
             steering,
-            confirmation: self.confirmation.for_run(),
+            confirmation: self.confirmation.for_task(options.permissions),
             max_turns: self.max_turns.min(turn_limit.unwrap_or(u32::MAX)),
         };
         // 所有正常返回路径都只在这里提交一次终结事件，包含生命周期钩子失败。
@@ -403,7 +476,19 @@ impl AgentRuntime {
                     .map_err(RunError::Hook)?;
                 let outcome = {
                     let mut history = WorkingHistory::new(system_prompt, messages);
-                    self.run_loop(&mut history.convo, &run, &mut final_answer)
+                    // Only mutate an existing user message in the working copy. Its original
+                    // slot is never drained back into history, including on cancellation.
+                    if !options.input_context.is_empty() {
+                        let user = history
+                            .convo
+                            .last_mut()
+                            .filter(|m| m.role == Role::User)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("missing user message for references")
+                            })?;
+                        user.content.push_str(options.input_context);
+                    }
+                    self.run_loop(&mut history.convo, &run, &mut final_answer, options.task)
                         .await
                 };
                 let cleanup = self.hooks.run_end(&final_answer).await;
@@ -443,6 +528,7 @@ impl AgentRuntime {
         convo: &mut Vec<Message>,
         run: &RunContext<'_>,
         final_answer: &mut String,
+        task: Option<&TaskBudget>,
     ) -> Result<LoopEnd> {
         let (events, cancel, steering) = (run.events, run.cancel, run.steering);
         let mut turn: u32 = 0;
@@ -470,6 +556,9 @@ impl AgentRuntime {
 
             // 注入 steering 消息（用户运行中的新指令）
             for msg in steering.drain() {
+                if let Some(meter) = task {
+                    meter.redirected();
+                }
                 info!("Steering message received ({} bytes)", msg.len());
                 commit(convo, events, Message::user(msg)).await;
             }
@@ -500,7 +589,17 @@ impl AgentRuntime {
             }
             let suffix = std::mem::take(&mut request_suffix);
             let tools = self.request_tool_definitions();
-            let max_tokens = self.max_tokens();
+            let input = if task.is_some() {
+                estimate
+                    .extend(convo)
+                    .saturating_add(baiji_context::estimate_tokens(&suffix))
+            } else {
+                0
+            };
+            let max_tokens = match task {
+                Some(meter) => meter.begin(input, self.max_tokens())?,
+                None => self.max_tokens(),
+            };
             let thinking = self.thinking();
             // 按实际请求次数才构造消息副本。重试复用同一轮的后缀和参数。
             let request = || {
@@ -534,6 +633,15 @@ impl AgentRuntime {
                     return Err(e);
                 }
             };
+            if let Some(meter) = task {
+                meter.charge(
+                    response.usage,
+                    input,
+                    &response.content,
+                    response.tool_calls.as_deref(),
+                    response.reasoning.as_deref().unwrap_or_default(),
+                )?;
+            }
             // 还有轮次可用于补救（最后一轮不再重试/续写，直接收尾）
             let can_retry = turn < run.max_turns;
 
@@ -591,6 +699,10 @@ impl AgentRuntime {
 
             match response.tool_calls {
                 Some(tool_calls) if !tool_calls.is_empty() => {
+                    // Text envelopes are recovered after accounting for usage.
+                    if let Some(meter) = task {
+                        meter.check_tools_allowed()?;
+                    }
                     let tool_results = turn_span
                         .scope(self.schedule_tools(
                             &tool_calls,
@@ -617,6 +729,9 @@ impl AgentRuntime {
                             .into(),
                     );
 
+                    let guard = task
+                        .map(|meter| meter.tools(&tool_calls, &tool_results))
+                        .transpose();
                     empty_retries = 0;
                     commit(
                         convo,
@@ -656,7 +771,11 @@ impl AgentRuntime {
                         let prefix = estimate.extend(&convo[..convo.len() - 1]);
                         let observed = estimate.extend(convo).saturating_add(
                             response
-                                .context_tokens
+                                .usage
+                                .map(|u| {
+                                    (u.input_tokens as usize)
+                                        .saturating_add(u.output_tokens as usize)
+                                })
                                 .unwrap_or_default()
                                 .saturating_sub(prefix),
                         );
@@ -677,6 +796,9 @@ impl AgentRuntime {
                     } else {
                         "tools"
                     });
+                    if !cancel.is_cancelled() && steering.is_empty() {
+                        guard?;
+                    }
                     // 继续下一轮（新一轮开头注入 steering）
                 }
                 _ => {

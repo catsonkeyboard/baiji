@@ -28,6 +28,9 @@ impl InteractiveApprover {
 
 #[async_trait]
 impl Approver for InteractiveApprover {
+    fn interactive(&self) -> bool {
+        true
+    }
     async fn confirm(
         &self,
         request: ConfirmationRequest,

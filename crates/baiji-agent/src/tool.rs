@@ -115,11 +115,24 @@ impl ToolOutput {
 #[async_trait]
 pub trait AgentTool: Send + Sync {
     fn name(&self) -> &str;
+    /// Whether to expose this tool in a new request. Execution must still
+    /// enforce the policy because an older request may already be in flight.
+    fn available(&self) -> bool {
+        true
+    }
     fn description(&self) -> &str;
     /// JSON Schema（object 类型）
     fn parameters(&self) -> Value;
 
     async fn execute(&self, args: Value) -> Result<ToolOutput>;
+
+    /// 仅由需要交互确认的文件工具实现。此时 hook 已经处理完毕，尚未获准写盘。
+    async fn prepare_file_change(
+        &self,
+        _args: &Value,
+    ) -> Result<Option<crate::PreparedFileChange>, ToolOutput> {
+        Ok(None)
+    }
 
     /// 只有明确注册的外部代理允许从客户端直接调用，且始终受计划模式限制。
     fn is_external_agent(&self) -> bool {

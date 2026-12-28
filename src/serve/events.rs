@@ -97,6 +97,7 @@ pub fn run_event(event: &AgentEvent) -> Option<Value> {
         // 以下事件桌宠不需要：思考内容、历史落盘、用量、轮次结束
         AgentEvent::ReasoningDelta { .. }
         | AgentEvent::MessageCommitted { .. }
+        | AgentEvent::RetryScheduled { .. }
         | AgentEvent::UsageReported { .. }
         | AgentEvent::TurnFinished { .. } => None,
     }

@@ -55,6 +55,36 @@ fn plan_denial(name: &str) -> ToolOutput {
 }
 
 impl AgentRuntime {
+    /// A foreground check uses the same bash implementation, approvals,
+    /// cancellation, risk checks, hooks and telemetry as a normal tool call.
+    pub async fn verify_command(
+        &self,
+        command: &str,
+        custom: bool,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        if self.tools.get("bash").is_none() {
+            return ToolOutput::policy_denied("bash is not registered");
+        }
+        let run = RunContext {
+            events: &crate::event::DiscardEvents,
+            cancel,
+            steering: &crate::SteeringQueue::new(),
+            confirmation: self.confirmation.for_verification(custom),
+            max_turns: 0,
+        };
+        let call = ToolCall {
+            id: "verification".to_owned(),
+            name: "bash".to_owned(),
+            arguments: serde_json::json!({"command":command,"run_in_background":false}),
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
+            output = self.execute_tool_with_hooks(&call, &run, None) => output,
+        }
+    }
+
     /// 用户直接指定已注册的外部代理。复用模型调用的审批、取消、钩子和遥测，
     /// 不请求模型，不创建会话消息。直接命令必须精确匹配，不能修复成其他工具名。
     pub async fn execute_external_agent(
@@ -136,6 +166,9 @@ impl AgentRuntime {
             let status = output.status;
             // 结果钩子允许脱敏，不能抹掉取消或拒绝状态。
             match self.hooks.tool_result(name, output.clone()).await {
+                Ok(rewritten) if run.confirmation.verification && status.is_error() => {
+                    rewritten.with_status(status)
+                }
                 Ok(rewritten) => rewritten.normalized(status),
                 Err(error) => {
                     warn!("tool_result hook failed on '{name}': {error}");
@@ -178,8 +211,19 @@ impl AgentRuntime {
     ) -> ToolOutput {
         // 钩子改写后的参数必须同时用于确认和执行。
         let args = match self.hooks.tool_call(name, &args).await {
+            Ok(crate::HookDecision::Modify(new_args))
+                if run.confirmation.verification && new_args != args =>
+            {
+                return ToolOutput::err("Verification command modified by hook")
+                    .with_status(ToolStatus::DeniedByHook);
+            }
             Ok(crate::HookDecision::Modify(new_args)) => new_args,
             Ok(crate::HookDecision::Deny(reason)) => {
+                run.confirmation.permissions().record(
+                    name,
+                    false,
+                    crate::permissions::Decision::Blocked,
+                );
                 return ToolOutput::err(format!("[Denied by hook] {reason}"))
                     .with_status(ToolStatus::DeniedByHook);
             }
@@ -192,9 +236,24 @@ impl AgentRuntime {
         if !self.tool_allowed(name) {
             return plan_denial(name);
         }
+        let mut prepared = None;
         if run.confirmation.needs(name) {
+            if run.confirmation.wants_file_preview()
+                && let Some(tool) = self.tools.get(name)
+            {
+                prepared = tokio::select! {
+                    biased;
+                    _ = run.cancel.cancelled() => return ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
+                    change = tool.prepare_file_change(&args) => match change {
+                        Ok(change) => change,
+                        Err(output) => return output,
+                    },
+                };
+            }
             let request = ConfirmationRequest {
                 call_id: Some(call.id.clone()),
+                directory: prepared.as_ref().map(|c| c.directory.clone()),
+                file_change: prepared.as_ref().map(|change| change.preview.clone()),
                 ..ConfirmationRequest::new(name, args.clone())
             };
             if let ConfirmationDecision::Deny(reason) =
@@ -210,6 +269,17 @@ impl AgentRuntime {
         }
         if !self.tool_allowed(name) {
             return plan_denial(name);
+        }
+        if let Some(change) = prepared {
+            let output = tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
+                output = change.apply => output,
+            };
+            if output.is_error {
+                run.confirmation.revoke(name);
+            }
+            return output;
         }
         self.run_tool(name, args, run.cancel, permit).await
     }

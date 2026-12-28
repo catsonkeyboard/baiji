@@ -66,6 +66,12 @@ pub enum AgentEvent {
     MessageCommitted { message: Message },
     /// 清空当前回答的文本和思考增量。已确认的续写前缀随后通过 TextDelta 重放
     StreamRestarted,
+    /// A transient provider failure is about to be retried within this turn.
+    RetryScheduled {
+        attempt: u32,
+        delay_ms: u64,
+        kind: &'static str,
+    },
     /// 厂商上报的真实 token 用量（一次 LLM 调用）
     UsageReported {
         input_tokens: u32,
@@ -99,6 +105,7 @@ impl AgentEvent {
             Self::ToolFinished { .. } => "tool_finished",
             Self::MessageCommitted { .. } => "message_committed",
             Self::StreamRestarted => "stream_restarted",
+            Self::RetryScheduled { .. } => "retry_scheduled",
             Self::UsageReported { .. } => "usage_reported",
             Self::TurnFinished { .. } => "turn_finished",
             Self::RunCompleted { .. } => "run_completed",

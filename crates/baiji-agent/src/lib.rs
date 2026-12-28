@@ -10,20 +10,28 @@ pub mod confirmation;
 pub mod event;
 pub mod hooks;
 mod model;
+#[cfg(test)]
+mod permission_tests;
+pub mod permissions;
 pub mod queue;
 pub mod runtime;
 pub mod subagent;
+mod suggest;
 pub mod tool;
+pub use suggest::suggest_name;
 
 pub use confirmation::{
     Approver, AutoApproveFn, AutoApprover, ConfirmationDecision, ConfirmationGate,
-    ConfirmationRequest, DenyAllApprover, EscalateFn,
+    ConfirmationRequest, DenyAllApprover, EscalateFn, FileChange, PreparedFileChange,
 };
 pub use event::{AgentEvent, EventSink};
 pub use hooks::{Hook, HookDecision, HookRegistry};
-pub use model::ModelHandle;
+pub use model::{AuxiliaryRouting, ModelHandle, ModelOverride, RoleModel};
 pub use queue::SteeringQueue;
-pub use runtime::{AgentRuntime, PLAN_MODE_ALLOWED_TOOLS, RunError, error_kind};
+pub use runtime::{
+    AgentRuntime, PLAN_MODE_ALLOWED_TOOLS, RunError, RunOptions, TaskBudget, TaskLimits, TaskUsage,
+    error_kind,
+};
 pub use subagent::{
     AgentRole, SUBAGENT_ALLOWED_TOOLS, SubagentRegistry, SubagentTool, load_agent_roles,
     parse_agent_role,

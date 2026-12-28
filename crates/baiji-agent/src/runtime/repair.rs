@@ -149,34 +149,12 @@ pub(crate) fn resolve_tool_name(name: &str, tools: &ToolRegistry) -> Result<Stri
         return Ok(target.to_string());
     }
 
-    let mut suggestions: Vec<(usize, &str)> = names
-        .iter()
-        .map(|n| (edit_distance(&lowered, &n.to_ascii_lowercase()), *n))
-        .filter(|(d, n)| *d <= 2.max(n.len() / 3))
-        .collect();
-    suggestions.sort();
     let mut message = format!("[Unknown tool: {name}]");
-    if let Some((_, best)) = suggestions.first() {
+    if let Some(best) = crate::suggest_name(&lowered, names.iter().copied()) {
         message.push_str(&format!(" Did you mean '{best}'?"));
     }
     message.push_str(&format!(" Available tools: {}", names.join(", ")));
     Err(message)
-}
-
-/// Levenshtein 距离（工具名很短，O(n·m) 足够）
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut cur = vec![i + 1; b.len() + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        prev = cur;
-    }
-    prev[b.len()]
 }
 
 /// 按 JSON Schema 宽松纠正参数类型（只做无歧义的转换，其余原样保留）。

@@ -8,11 +8,40 @@
 //!   `auto_approve`（只读 bash 等免弹窗）与 `escalate`（不可逆命令：无视 AllowAll
 //!   必弹，并把原因展示给用户）
 
+use crate::permissions::{Access, Decision, Permissions, Scope, TaskPermissions};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+/// 仅交给本地审批人。文件原文不放入工具参数、事件、调试输出或会话。
+pub struct FileChange {
+    pub path: String,
+    /// None 为新建，Some("") 为覆盖已有空文件。
+    pub before: Option<String>,
+    pub after: String,
+    pub replacements: Option<usize>,
+}
+
+impl std::fmt::Debug for FileChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileChange")
+            .field("before_bytes", &self.before.as_ref().map(String::len))
+            .field("after_bytes", &self.after.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// 审批后的执行与预览共享同一份快照。拒绝或取消时丢弃未轮询的写入操作。
+pub struct PreparedFileChange {
+    pub directory: PathBuf,
+    pub preview: Arc<FileChange>,
+    pub apply: futures::future::BoxFuture<'static, crate::ToolOutput>,
+}
 
 /// 一次确认请求
 #[derive(Debug, Clone, Default)]
@@ -25,6 +54,11 @@ pub struct ConfirmationRequest {
     /// runtime 确认工具调用时总会填上；其他来源的请求为 None。
     /// `baiji serve` 据此等这次调用的 tool_started 写出之后，才把审批请求发给桌宠
     pub call_id: Option<String>,
+    pub file_change: Option<Arc<FileChange>>,
+    /// Offered only for task-bound, ordinary foreground approvals.
+    pub task_scope: bool,
+    pub directory: Option<PathBuf>,
+    pub command_class: Option<&'static str>,
 }
 
 impl ConfirmationRequest {
@@ -34,6 +68,7 @@ impl ConfirmationRequest {
             args,
             reason: None,
             call_id: None,
+            ..Default::default()
         }
     }
 }
@@ -50,6 +85,9 @@ pub enum ConfirmationDecision {
     Allow,
     /// 允许本次，且本次运行内同名工具不再询问
     AllowAll,
+    AllowTask,
+    AllowDirectory,
+    AllowCommand,
     /// 拒绝执行（理由回传给 LLM）
     Deny(String),
 }
@@ -57,6 +95,16 @@ pub enum ConfirmationDecision {
 /// 审批人契约
 #[async_trait]
 pub trait Approver: Send + Sync {
+    /// Only a client that can ask the operator about this exact request.
+    fn interactive(&self) -> bool {
+        false
+    }
+
+    /// 无人值守模式直接裁决，不为被拒绝的请求提前读取文件。
+    fn wants_file_preview(&self) -> bool {
+        true
+    }
+
     /// `cancel` 触发（用户取消整个运行）时应立即返回 Deny，避免悬挂
     async fn confirm(
         &self,
@@ -70,6 +118,10 @@ pub struct AutoApprover;
 
 #[async_trait]
 impl Approver for AutoApprover {
+    fn wants_file_preview(&self) -> bool {
+        false
+    }
+
     async fn confirm(
         &self,
         _request: ConfirmationRequest,
@@ -84,6 +136,10 @@ pub struct DenyAllApprover;
 
 #[async_trait]
 impl Approver for DenyAllApprover {
+    fn wants_file_preview(&self) -> bool {
+        false
+    }
+
     async fn confirm(
         &self,
         _request: ConfirmationRequest,
@@ -97,16 +153,19 @@ impl Approver for DenyAllApprover {
 
 /// 确认门控：命中名单的工具需要审批；AllowAll 结果在运行期内记忆。
 ///
-/// 判定顺序（仅对名单内工具）：escalate 命中 → 必弹（带原因，AllowAll 只算本次）；
+/// 判定顺序：escalate 命中 → 必弹（带原因，AllowAll 只算本次）；
 /// 否则 auto_approve 命中 → 静默放行；否则已 AllowAll → 静默放行；否则弹窗。
 #[derive(Clone)]
 pub struct ConfirmationGate {
     required: HashSet<String>,
+    pub(crate) verification: bool,
     approver: Arc<dyn Approver>,
-    /// 本次运行内已 AllowAll 的工具名
-    granted_all: Arc<Mutex<HashSet<String>>>,
+    access: Access,
+    command_class: Option<fn(&Value) -> Option<&'static str>>,
     auto_approve: Option<AutoApproveFn>,
     escalate: Option<EscalateFn>,
+    mandatory: Option<&'static str>,
+    individual_actions: Option<fn(&str, &Value) -> usize>,
 }
 
 impl Default for ConfirmationGate {
@@ -118,20 +177,60 @@ impl Default for ConfirmationGate {
 impl ConfirmationGate {
     /// 复用审批策略，授权集合只属于新运行；并发运行不会互相清空或继承授权。
     pub(crate) fn for_run(&self) -> Self {
+        self.for_task(None)
+    }
+
+    pub(crate) fn for_task(&self, task: Option<&TaskPermissions>) -> Self {
         Self {
-            granted_all: Default::default(),
+            access: self.access.fresh(task),
             ..self.clone()
         }
+    }
+
+    /// Verification gets no model-run grants. Configured project commands
+    /// always go through the approver, even with a trusted shell prefix.
+    pub(crate) fn for_verification(&self, custom: bool) -> Self {
+        let mut gate = self.for_run();
+        gate.verification = true;
+        gate.required.insert("bash".into());
+        if custom {
+            gate.auto_approve = None;
+        }
+        gate
     }
 
     pub fn new(required: Vec<String>, approver: Arc<dyn Approver>) -> Self {
         Self {
             required: required.into_iter().collect(),
+            verification: false,
             approver,
-            granted_all: Arc::new(Mutex::new(HashSet::new())),
+            access: Access::default(),
+            command_class: None,
             auto_approve: None,
             escalate: None,
+            mandatory: None,
+            individual_actions: None,
         }
+    }
+
+    pub fn with_individual_actions(mut self, count: fn(&str, &Value) -> usize) -> Self {
+        self.individual_actions = Some(count);
+        self
+    }
+
+    pub fn with_command_class(mut self, classifier: fn(&Value) -> Option<&'static str>) -> Self {
+        self.command_class = Some(classifier);
+        self
+    }
+
+    pub fn permissions(&self) -> Permissions {
+        self.access.ledger.clone()
+    }
+
+    pub fn required_tools(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.required.iter().cloned().collect();
+        names.sort();
+        names
     }
 
     /// 注入免确认判定（如只读 bash 命令跳过弹窗）
@@ -143,15 +242,34 @@ impl ConfirmationGate {
     /// 注入升级判定（不可逆命令无视 AllowAll 必弹）
     pub fn with_escalation(mut self, f: EscalateFn) -> Self {
         self.escalate = Some(f);
+        self.mandatory = None;
         self
     }
 
-    /// 该工具是否需要确认
-    pub fn needs(&self, tool_name: &str) -> bool {
-        self.required.contains(tool_name)
+    /// An application can explicitly opt a tool into escalation even if
+    /// ordinary calls are outside its configured approval list. The generic
+    /// with_escalation API retains its original list-scoped contract.
+    pub fn with_mandatory_escalation(mut self, tool: &'static str, f: EscalateFn) -> Self {
+        self.escalate = Some(f);
+        self.mandatory = Some(tool);
+        self
     }
 
-    /// 审批：命中名单时按 escalate → auto_approve → AllowAll 记忆 → 询问 的顺序裁决
+    /// Whether to evaluate this tool's gate after hooks.
+    pub fn needs(&self, tool_name: &str) -> bool {
+        self.required.contains(tool_name) || self.mandatory == Some(tool_name)
+    }
+
+    pub(crate) fn wants_file_preview(&self) -> bool {
+        self.approver.wants_file_preview()
+    }
+
+    /// 文件预览已失效时，后续尝试必须重新裁决。
+    pub(crate) fn revoke(&self, tool_name: &str) {
+        self.access.revoke_tool(tool_name);
+    }
+
+    /// 不可逆命令优先升级。其余命中名单的工具按只读策略、已授权范围、人工询问依次裁决。
     pub async fn confirm(
         &self,
         mut request: ConfirmationRequest,
@@ -161,34 +279,94 @@ impl ConfirmationGate {
         if !self.needs(&tool_name) {
             return ConfirmationDecision::Allow;
         }
+        let actions = self
+            .individual_actions
+            .map_or(0, |count| count(&tool_name, &request.args));
+        if actions > 1 || (actions == 1 && !self.approver.interactive()) {
+            self.access
+                .ledger
+                .record(&tool_name, true, Decision::Blocked);
+            return ConfirmationDecision::Deny(
+                "Git mutation requires one separate interactive approval per action".into(),
+            );
+        }
+        if actions == 1 {
+            request.reason = Some("This Git change requires individual approval.".into());
+        }
         let escalation = self
             .escalate
             .as_ref()
             .and_then(|f| f(&tool_name, &request.args));
-        if escalation.is_none() {
-            if self
+        if escalation.is_some() {
+            request.reason = escalation;
+        }
+        let escalated = request.reason.is_some();
+        if !escalated && !self.required.contains(&tool_name) {
+            return ConfirmationDecision::Allow;
+        }
+        let background =
+            tool_name == "bash" && request.args["run_in_background"].as_bool().unwrap_or(false);
+        request.task_scope =
+            self.access.has_task() && !self.verification && !escalated && !background;
+        if !request.task_scope
+            || !matches!(tool_name.as_str(), "write" | "edit")
+            || request.file_change.is_none()
+        {
+            request.directory = None;
+        }
+        request.command_class = if request.task_scope && tool_name == "bash" {
+            self.command_class.and_then(|f| f(&request.args))
+        } else {
+            None
+        };
+        if !escalated
+            && (self
                 .auto_approve
                 .as_ref()
                 .is_some_and(|f| f(&tool_name, &request.args))
-            {
-                return ConfirmationDecision::Allow;
-            }
-            if self.granted_all.lock().unwrap().contains(&tool_name) {
-                return ConfirmationDecision::Allow;
-            }
+                || self.access.permits(
+                    &tool_name,
+                    request.directory.as_deref(),
+                    request.command_class,
+                    background,
+                ))
+        {
+            return ConfirmationDecision::Allow;
         }
-        let escalated = escalation.is_some();
-        if escalated {
-            request.reason = escalation;
+        let task = request.task_scope;
+        let directory = request.directory.clone();
+        let command = request.command_class;
+        let decision = self.approver.confirm(request, cancel).await;
+        if cancel.is_cancelled() {
+            self.access
+                .ledger
+                .record(&tool_name, escalated, Decision::Cancelled);
+            return ConfirmationDecision::Deny("cancelled".into());
         }
-        match self.approver.confirm(request, cancel).await {
-            // 升级请求的 AllowAll 只放行本次：不让一次 "a" 静默放过之后的不可逆命令
-            ConfirmationDecision::AllowAll if escalated => ConfirmationDecision::Allow,
-            ConfirmationDecision::AllowAll => {
-                self.granted_all.lock().unwrap().insert(tool_name);
-                ConfirmationDecision::AllowAll
+        use ConfirmationDecision::*;
+        let scope = match decision {
+            Deny(_) => {
+                self.access
+                    .ledger
+                    .record(&tool_name, escalated, Decision::Denied);
+                return decision;
             }
-            other => other,
+            _ if escalated || self.verification => None,
+            Allow => None,
+            AllowAll => Some(Scope::Run),
+            AllowTask if task => Some(Scope::Task),
+            AllowDirectory => directory.map(Scope::Directory),
+            AllowCommand => command.map(Scope::Command),
+            AllowTask => None,
+        };
+        if let Some(scope) = scope {
+            self.access.allow(tool_name, scope);
+            decision
+        } else {
+            self.access
+                .ledger
+                .record(&tool_name, escalated, Decision::Once);
+            Allow
         }
     }
 }

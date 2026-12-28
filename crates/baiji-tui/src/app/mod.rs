@@ -684,7 +684,10 @@ impl App {
                 .unwrap_or_default();
             self.dismiss_pending(decision.clone());
             let note = match decision {
-                ConfirmationDecision::Allow => "allowed",
+                ConfirmationDecision::Allow
+                | ConfirmationDecision::AllowTask
+                | ConfirmationDecision::AllowDirectory
+                | ConfirmationDecision::AllowCommand => "allowed",
                 ConfirmationDecision::AllowAll => "allowed (no more prompts this run)",
                 ConfirmationDecision::Deny(_) => "denied",
             };
@@ -969,6 +972,7 @@ impl App {
             }
             // 持久化层的内部事件（Harness 不转发），UI 无需处理
             AgentEvent::MessageCommitted { .. } => {}
+            AgentEvent::RetryScheduled { .. } => {}
             AgentEvent::StreamRestarted => {
                 self.streaming.clear();
                 self.thinking.clear();

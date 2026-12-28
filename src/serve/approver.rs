@@ -98,6 +98,9 @@ impl RemoteApprover {
 
 #[async_trait]
 impl Approver for RemoteApprover {
+    fn interactive(&self) -> bool {
+        true
+    }
     async fn confirm(
         &self,
         request: ConfirmationRequest,
@@ -115,6 +118,21 @@ impl Approver for RemoteApprover {
         );
         if let Some(reason) = &request.reason {
             params.insert("reason".to_string(), json!(reason));
+        }
+        if let Some(change) = &request.file_change {
+            // 桌面协议只提供改动类型与规模。文件原文留在本地，既有 summary 和审批回复兼容。
+            let kind = match (&change.before, change.replacements) {
+                (None, _) => "create",
+                (Some(_), None) => "overwrite",
+                (Some(_), Some(_)) => "edit",
+            };
+            params.insert(
+                "fileChange".into(),
+                json!({
+                    "kind": kind, "beforeBytes": change.before.as_ref().map(String::len),
+                    "afterBytes": change.after.len(), "replacements": change.replacements,
+                }),
+            );
         }
 
         let line = wire::request(id, "approval/request", Value::Object(params));
@@ -194,6 +212,9 @@ impl OrderedApprover {
 
 #[async_trait]
 impl Approver for OrderedApprover {
+    fn interactive(&self) -> bool {
+        self.inner.interactive()
+    }
     async fn confirm(
         &self,
         request: ConfirmationRequest,
@@ -242,6 +263,35 @@ mod tests {
         let mut r = ConfirmationRequest::new("bash", json!({"command": "rm -rf build"}));
         r.reason = reason.map(str::to_string);
         r
+    }
+
+    #[tokio::test]
+    async fn file_approval_reports_kind_and_size_without_sending_file_contents() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let approvals = Approvals::new();
+        let approver = RemoteApprover::new("r1".into(), tx, approvals.clone());
+        let mut req =
+            ConfirmationRequest::new("write", json!({"path":"test.txt","content":"private-new"}));
+        req.file_change = Some(Arc::new(baiji_agent::FileChange {
+            path: "test.txt".into(),
+            before: Some("private-old".into()),
+            after: "private-new".into(),
+            replacements: None,
+        }));
+        let task =
+            tokio::spawn(async move { approver.confirm(req, &CancellationToken::new()).await });
+        let raw = rx.recv().await.unwrap().text;
+        assert!(!raw.contains("private-"));
+        let message: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(message["params"]["summary"], "test.txt");
+        assert_eq!(
+            message["params"]["fileChange"],
+            json!({
+                "kind":"overwrite","beforeBytes":11,"afterBytes":11,"replacements":null
+            })
+        );
+        assert!(approvals.resolve(message["id"].as_u64().unwrap(), Some("allow".into())));
+        assert_eq!(task.await.unwrap(), ConfirmationDecision::Allow);
     }
 
     #[tokio::test]

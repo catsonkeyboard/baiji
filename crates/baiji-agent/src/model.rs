@@ -6,13 +6,23 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
 #[derive(Clone)]
-pub struct ModelHandle(Arc<Mutex<ActiveModel>>);
+pub struct ModelHandle(
+    Arc<Mutex<ActiveModel>>,
+    Arc<std::sync::OnceLock<Arc<dyn AuxiliaryRouting>>>,
+);
+
+/// An application may choose dedicated providers without exposing profile
+/// data or credentials to hooks, tools, role definitions or the harness.
+pub trait AuxiliaryRouting: Send + Sync {
+    fn summary(&self) -> Arc<dyn Provider>;
+    fn subagent(&self, role: Option<&str>) -> RoleModel;
+}
 
 /// 每次模型切换创建新缓存。已有任务持有旧快照，旧的构建结果无法写回新缓存。
 const ROLE_CACHE_CAP: usize = 16;
 type RoleProvider = Arc<OnceCell<Arc<dyn Provider>>>;
 
-pub(crate) struct RoleModel {
+pub struct RoleModel {
     pub provider: Arc<dyn Provider>,
     pub max_tokens: u32,
     pub context_length: u64,
@@ -49,16 +59,43 @@ impl ActiveModel {
     }
 }
 
+/// A single, session-locked run may borrow a different model. Retain the
+/// original provider, credentials, discovered limits and role cache together.
+#[must_use]
+pub struct ModelOverride {
+    handle: ModelHandle,
+    previous: ActiveModel,
+}
+
+impl Drop for ModelOverride {
+    fn drop(&mut self) {
+        std::mem::swap(&mut *self.handle.0.lock().unwrap(), &mut self.previous);
+    }
+}
+
 impl ModelHandle {
     pub(crate) fn new(provider: Arc<dyn Provider>) -> Self {
-        Self(Arc::new(Mutex::new(ActiveModel {
-            context_length: baiji_ai::model_limits(provider.model(), None).context_length,
-            provider,
-            config: None,
-            requested_tokens: 8192,
-            output_cap: None,
-            roles: VecDeque::new(),
-        })))
+        Self(
+            Arc::new(Mutex::new(ActiveModel {
+                context_length: baiji_ai::model_limits(provider.model(), None).context_length,
+                provider,
+                config: None,
+                requested_tokens: 8192,
+                output_cap: None,
+                roles: VecDeque::new(),
+            })),
+            Default::default(),
+        )
+    }
+
+    pub fn set_routing(&self, routes: Arc<dyn AuxiliaryRouting>) {
+        let _ = self.1.set(routes);
+    }
+
+    pub fn summary_provider(&self) -> Arc<dyn Provider> {
+        self.1
+            .get()
+            .map_or_else(|| self.provider(), |routes| routes.summary())
     }
 
     pub(crate) fn replace(
@@ -67,8 +104,29 @@ impl ModelHandle {
         config: Option<ProviderConfig>,
         limits: ModelLimits,
     ) {
+        self.install(provider, config, limits);
+    }
+
+    pub fn temporary(
+        &self,
+        provider: Arc<dyn Provider>,
+        config: ProviderConfig,
+        limits: ModelLimits,
+    ) -> ModelOverride {
+        ModelOverride {
+            handle: self.clone(),
+            previous: self.install(provider, Some(config), limits),
+        }
+    }
+
+    fn install(
+        &self,
+        provider: Arc<dyn Provider>,
+        config: Option<ProviderConfig>,
+        limits: ModelLimits,
+    ) -> ActiveModel {
         let mut active = self.0.lock().unwrap();
-        *active = ActiveModel {
+        let next = ActiveModel {
             requested_tokens: active.requested_tokens,
             provider,
             config,
@@ -79,6 +137,16 @@ impl ModelHandle {
                 .map(|n| n.max(1)),
             roles: VecDeque::new(),
         };
+        std::mem::replace(&mut *active, next)
+    }
+
+    /// Refresh the provider for the same model and route after key rotation.
+    /// Keep discovered limits and drop any role clients carrying the old key.
+    pub fn refresh_credentials(&self, provider: Arc<dyn Provider>, config: ProviderConfig) {
+        let mut active = self.0.lock().unwrap();
+        active.provider = provider;
+        active.config = Some(config);
+        active.roles.clear();
     }
 
     pub(crate) fn provider(&self) -> Arc<dyn Provider> {
@@ -95,6 +163,9 @@ impl ModelHandle {
 
     /// 锁内只取快照和初始化单元。同一角色模型的并发请求共用一次构建。
     pub(crate) async fn for_role(&self, model: Option<&str>) -> RoleModel {
+        if let Some(routes) = self.1.get() {
+            return routes.subagent(model);
+        }
         let (parent, cell, config, requested) = {
             let mut active = self.0.lock().unwrap();
             let parent = RoleModel {
@@ -173,6 +244,33 @@ mod tests {
         let parent = handle.for_role(None).await;
         assert_eq!((parent.context_length, parent.max_tokens), (32_000, 256));
         assert_eq!(roles[0].max_tokens, 8192);
+    }
+
+    #[tokio::test]
+    async fn key_rotation_keeps_discovered_limits_and_invalidates_role_clients() {
+        let mut cfg = ProviderConfig::new(
+            Protocol::OpenAIChat,
+            "https://example.invalid",
+            "old",
+            "base",
+        );
+        let provider = baiji_ai::build_provider(cfg.clone()).unwrap();
+        let handle = ModelHandle::new(provider.clone());
+        let mut limits = baiji_ai::model_limits("base", None);
+        limits.context_length = 24_000;
+        limits.max_output_tokens = Some(111);
+        handle.replace(provider, Some(cfg.clone()), limits);
+        let before = handle.for_role(Some("special")).await;
+        cfg.api_key = "replacement".to_owned();
+        handle.refresh_credentials(baiji_ai::build_provider(cfg.clone()).unwrap(), cfg);
+        let parent = handle.for_role(None).await;
+        assert_eq!((parent.context_length, parent.max_tokens), (24_000, 111));
+        let after = handle.for_role(Some("special")).await;
+        assert!(!Arc::ptr_eq(&before.provider, &after.provider));
+        assert_eq!(
+            handle.0.lock().unwrap().config.as_ref().unwrap().api_key,
+            "replacement"
+        );
     }
 
     #[test]
