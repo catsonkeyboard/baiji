@@ -115,6 +115,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/image [add <路径>|paste|capture|model <模型>|remove <序号>|clear] · F4 管理图片",
     ),
     (
+        "index",
+        "/index [build|overview|search|related|flow|task] · Explore code or use F6 on a draft",
+        "/index [build|overview|search|related|flow|task] · 浏览项目知识库，F6 为草稿选代码",
+    ),
+    (
         "kill",
         "Stop a background job: /kill <id> (list via /tasks)",
         "停止后台任务：/kill <id>（列表见 /tasks）",

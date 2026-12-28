@@ -54,6 +54,7 @@ mod helpers;
 mod history;
 pub(crate) mod images;
 mod input;
+pub(crate) mod knowledge;
 mod lifecycle;
 pub(crate) mod memory;
 pub(crate) mod permissions;
@@ -202,6 +203,7 @@ pub struct App {
     workdir: std::path::PathBuf,
     /// 启动时的 git 分支（向上查找 .git/HEAD）
     git_branch: Option<String>,
+    pub(crate) knowledge: Option<knowledge::Panel>,
     pub(crate) memory_panel: Option<memory::Panel>,
     pub(crate) images: images::State,
     pub(crate) profiles: Option<profiles::Panel>,
@@ -320,6 +322,7 @@ impl App {
             confirm_rx,
             workdir,
             git_branch: None,
+            knowledge: None,
             memory_panel: None,
             images: images::State::default(),
             profiles: None,
@@ -421,6 +424,7 @@ impl App {
 
             let event = tokio::select! {
                 _ = tick => LoopEvent::Tick,
+                _ = knowledge::Panel::receive(&mut self.knowledge) => LoopEvent::Models,
                 result = self.images.receive() => LoopEvent::Images(result),
                 _ = profiles::Panel::receive(&mut self.profiles) => LoopEvent::Models,
                 _ = btw::Panel::receive(&mut self.btw) => LoopEvent::Tick,
@@ -535,6 +539,10 @@ impl App {
             return true;
         }
 
+        if self.knowledge.is_some() {
+            self.index_key(key);
+            return false;
+        }
         if self.memory_panel.is_some() {
             self.memory_key(key);
             return false;
@@ -652,6 +660,7 @@ impl App {
             KeyCode::Char('v') if ctrl => self.image_command("paste"),
             KeyCode::Char('g') if ctrl => self.image_command("capture"),
             KeyCode::F(4) => self.image_command(""),
+            KeyCode::F(6) => self.index_draft(),
             KeyCode::Esc if !self.images.batch.is_empty() => self.images.clear(),
             KeyCode::Esc => {
                 if self.agent_running {
@@ -763,6 +772,7 @@ impl App {
                         | "models"
                         | "route"
                         | "memory"
+                        | "index"
                 )
             {
                 let quit = self.dispatch_slash(cmd, args, ui_tx, None).await;
@@ -1780,7 +1790,8 @@ impl App {
 
     /// 是否有覆盖层（会话选择器 / 子代理面板 / 向导 / 确认弹窗）：此时不显示输入框光标
     pub(crate) fn overlay_active(&self) -> bool {
-        self.memory_panel.is_some()
+        self.knowledge.is_some()
+            || self.memory_panel.is_some()
             || self.images.panel.is_some()
             || self.profiles.is_some()
             || self.preferences.is_some()
@@ -1969,6 +1980,10 @@ impl App {
     /// 粘贴并入输入框（光标处）：保留多行结构；≥5 行显示为占位符、提交时展开。
     /// 向导输入步骤（API Key / 模型名）保持单行净化语义
     pub(crate) fn handle_paste(&mut self, text: String) {
+        if let Some(p) = &mut self.knowledge {
+            p.paste(&text);
+            return;
+        }
         if let Some(p) = &mut self.memory_panel {
             p.paste(&text);
             return;

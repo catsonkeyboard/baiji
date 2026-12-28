@@ -1817,3 +1817,100 @@ async fn memory_export_rejects_existing_paths_links_and_plan_mode() {
     memory_cmd(&mut app, "/memory search @missing").await;
     assert!(app.memory_panel.is_none() && app.reference_panel.is_none());
 }
+
+async fn finish_index(app: &mut App) {
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        super::knowledge::Panel::receive(&mut app.knowledge),
+    )
+    .await
+    .unwrap();
+    assert!(!app.knowledge.as_ref().unwrap().loading());
+}
+
+#[tokio::test]
+async fn index_local_navigation_selects_lines_and_uses_existing_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("work");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("checkout.ts"),
+        "import { debit } from './lib';\nexport function payOrder(){debit();}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("lib.ts"), "export function debit(){return 700;}").unwrap();
+    let mut app = settings_app(temp.path());
+    app.workdir = root;
+    app.awaiting_plan = true;
+    app.input.set("/index build");
+    press(&mut app, K::Enter, M::NONE).await;
+    finish_index(&mut app).await;
+    let view = screen(&mut app, 106, 26);
+    assert!(
+        view.contains("Code index") && view.contains("2 files"),
+        "{view}"
+    );
+    assert!(app.awaiting_plan && !app.history.contains("/index build"));
+    type_str(&mut app, "/payOrder").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    finish_index(&mut app).await;
+    type_str(&mut app, "f").await;
+    finish_index(&mut app).await;
+    let page = screen(&mut app, 107, 22);
+    assert!(
+        page.contains("debit") && page.contains("payOrder"),
+        "{page}"
+    );
+    let _ = screen(&mut app, 24, 6);
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.knowledge.is_none());
+    assert!(app.input.text().contains("@checkout.ts#L2-2"));
+    assert!(!app.agent_running && app.session.history().await.is_empty());
+    app.input.set("fix payOrder");
+    press(&mut app, K::F(6), M::NONE).await;
+    finish_index(&mut app).await;
+    assert_eq!(app.knowledge.as_ref().unwrap().marked.len(), 2);
+    press(&mut app, K::Down, M::NONE).await;
+    type_str(&mut app, " ").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    finish_references(&mut app).await;
+    let Some(references::Panel::Review { text, refs, .. }) = app.reference_panel.as_ref() else {
+        panic!("no review")
+    };
+    assert_eq!(text, "fix payOrder");
+    assert_eq!(refs.items().len(), 1);
+    assert_eq!(refs.items()[0].path, "checkout.ts");
+    assert!(refs.context().contains("payOrder") && !refs.context().contains("700"));
+    press(&mut app, K::Esc, M::NONE).await;
+    assert_eq!(app.input.text(), "fix payOrder");
+    assert!(!app.history.contains("fix payOrder"));
+    assert!(app.session.history().await.is_empty());
+}
+
+#[tokio::test]
+async fn index_rejects_busy_tasks_respects_exclusions_and_preserves_cancelled_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    std::fs::write(dir.path().join("lib.rs"), "pub fn invoke(){}").unwrap();
+    app.input.set("/index rel");
+    assert!(app.complete_argument());
+    assert_eq!(app.input.text().trim(), "/index related");
+    app.input.set("fix invoke");
+    press(&mut app, K::F(6), M::NONE).await;
+    press(&mut app, K::Esc, M::NONE).await;
+    assert_eq!(app.input.text(), "fix invoke");
+    assert!(app.knowledge.is_none());
+    app.selection
+        .update(dir.path(), "exclude", "@lib.rs")
+        .unwrap();
+    press(&mut app, K::F(6), M::NONE).await;
+    finish_index(&mut app).await;
+    assert!(app.knowledge.as_ref().unwrap().current().is_none());
+    press(&mut app, K::Esc, M::NONE).await;
+    app.agent_running = true;
+    app.input.set("/index search @missing");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.knowledge.is_none() && app.reference_panel.is_none());
+    assert!(app.control.steering.drain().is_empty());
+    assert!(app.session.history().await.is_empty());
+}

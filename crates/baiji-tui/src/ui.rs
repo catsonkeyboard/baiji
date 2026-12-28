@@ -12,6 +12,7 @@ mod advice;
 mod commands;
 mod git;
 mod images;
+mod knowledge;
 mod memory;
 mod preferences;
 mod profiles;
@@ -109,6 +110,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     // Keep keyboard focus in a live search or side panel. Announce a pending
     // approval there so typed search text cannot accidentally grant it.
+    if app.knowledge.is_some() {
+        knowledge::draw(frame, app);
+        return;
+    }
     if app.memory_panel.is_some() {
         memory::draw(frame, app);
         return;

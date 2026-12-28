@@ -25,7 +25,9 @@ fn group(name: &str) -> Group {
         "plan" | "spec" | "goal" | "progress" | "pause" | "continue" | "stop" | "todo"
         | "todos" => Group::Task,
         "new" | "session" | "resume" | "fork" | "compact" | "context" | "memory" => Group::Session,
-        "diff" | "changes" | "redo" | "checkpoint" | "undo" | "restore" | "verify" => Group::Files,
+        "index" | "diff" | "changes" | "redo" | "checkpoint" | "undo" | "restore" | "verify" => {
+            Group::Files
+        }
         "git" | "branch" | "history" | "blame" | "review" | "commit" => Group::Git,
         "route" | "image" | "model" | "models" | "config" | "settings" | "thinking" | "usage" => {
             Group::Model
@@ -37,6 +39,10 @@ fn group(name: &str) -> Group {
 
 fn arguments(cmd: &str) -> &'static [&'static str] {
     match cmd {
+        "index" => &[
+            "status", "build", "refresh", "rebuild", "overview", "search", "related", "flow",
+            "task",
+        ],
         "memory" => &[
             "list", "search", "add", "edit", "pin", "private", "delete", "pinned", "local",
             "expired", "merge", "purge", "import", "export",

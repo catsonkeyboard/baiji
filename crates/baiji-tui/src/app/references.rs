@@ -42,7 +42,7 @@ impl App {
         split_slash(text).is_none_or(|(cmd, args)| {
             let action = args.to_ascii_lowercase();
             match cmd {
-                "settings" | "models" | "route" | "memory" => false,
+                "settings" | "models" | "route" | "memory" | "index" => false,
                 "plan" => !matches!(action.as_str(), "" | "on" | "off" | "approve"),
                 "goal" => {
                     !args.starts_with("edit ") && !matches!(action.as_str(), "" | "off" | "done")

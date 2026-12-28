@@ -1,0 +1,150 @@
+use super::Lang;
+use baiji_app::knowledge::{Action, Stats};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Word {
+    Title,
+    Busy,
+    Failure,
+    Usage,
+    Empty,
+    Limit,
+    Loading,
+    Keys,
+    Input,
+    Insert,
+    Review,
+    Mark,
+    Partial,
+    Rebuilt,
+    Unresolved,
+    Transient,
+    Stored,
+    NotBuilt,
+    Static,
+    Modules,
+    Flows,
+    Links,
+    More,
+    Plain,
+}
+impl Lang {
+    pub(crate) fn index_word(self, word: Word) -> &'static str {
+        use Word::*;
+        let (en, zh) = match word {
+            Title => ("Code index", "项目代码索引"),
+            Busy => (
+                "Finish the task or clear attached images before indexing.",
+                "请等待任务结束或清空图片附件后再查询索引。",
+            ),
+            Failure => (
+                "Cannot read or update the index. Check access and retry with F5.",
+                "无法读取或更新索引，请检查权限或稍后按 F5 重试。",
+            ),
+            Usage => (
+                "Use /index [status|build|refresh|rebuild|overview] or /index <search|related|flow|task> <query>",
+                "用法 /index [status|build|refresh|rebuild|overview] 或 /index <search|related|flow|task> <关键词>",
+            ),
+            Empty => (
+                "No selected results. Try a symbol or path.",
+                "没有选中的匹配项，请尝试符号名或路径。",
+            ),
+            Limit => ("Select up to eight locations.", "最多选择八个代码位置。"),
+            Loading => (
+                "Updating project index…  Esc cancel",
+                "正在刷新项目索引…  Esc 取消",
+            ),
+            Keys => (
+                "b save/update  R rebuild  o overview  / search  r related  f flow  t task  F5 refresh  Esc close",
+                "b 保存更新  R 重建  o 概览  / 搜索  r 关联  f 调用链  t 任务  F5 刷新  Esc 关闭",
+            ),
+            Input => (
+                "Enter search  Ctrl+U clear  Esc back",
+                "Enter 查询  Ctrl+U 清空  Esc 返回",
+            ),
+            Insert => ("Enter insert references", "Enter 插入引用"),
+            Review => ("Enter preview selected snippets", "Enter 预览所选代码"),
+            Mark => (
+                "↑↓ choose  Space mark  a toggle first 8  PgUp/PgDn scroll",
+                "↑↓ 选择  空格 标记  a 切换前八项  PgUp/PgDn 滚动",
+            ),
+            Partial => (
+                "Index incomplete · safety limit reached",
+                "索引不完整 · 已达到安全上限",
+            ),
+            Unresolved => (
+                "Check unresolved entries in .baiji/flows.json",
+                "请检查 .baiji/flows.json 中未解析的入口",
+            ),
+            Rebuilt => (
+                "Invalid or outdated snapshot rebuilt",
+                "已重建损坏或过期的索引",
+            ),
+            Transient => ("In memory", "仅内存"),
+            Stored => ("Saved locally", "本地索引"),
+            NotBuilt => (
+                "No saved index. Press b to build one.",
+                "尚无持久化索引，按 b 构建。",
+            ),
+            Static => (
+                "Static candidates · verify against source",
+                "静态分析候选 · 请核对源码",
+            ),
+            Modules => ("Module dependencies", "模块依赖"),
+            Flows => ("Possible call paths", "可能的调用流程"),
+            Links => ("Related code", "关联代码"),
+            More => (
+                "Narrow your query for more results.",
+                "还有其他结果，请缩小查询范围。",
+            ),
+            Plain => (
+                "F6 requires a regular text draft without images.",
+                "F6 仅适用于不带图片的普通文字草稿。",
+            ),
+        };
+        if self == Self::Zh { zh } else { en }
+    }
+    pub(crate) fn index_action(self, a: Action) -> &'static str {
+        let (en, zh) = match a {
+            Action::Build => ("Update", "增量更新"),
+            Action::Rebuild => ("Rebuild", "重建"),
+            Action::Status => ("Last snapshot", "上次快照"),
+            Action::Overview => ("Overview", "架构概览"),
+            Action::Related => ("Related", "关联搜索"),
+            Action::Search => ("Search", "符号搜索"),
+            Action::Flow => ("Flow", "调用流程"),
+            Action::Task => ("Task", "按任务选代码"),
+        };
+        if self == Self::Zh { zh } else { en }
+    }
+    pub(crate) fn index_stats(self, s: &Stats) -> [String; 2] {
+        let storage = self.index_word(if s.persisted {
+            Word::Stored
+        } else {
+            Word::Transient
+        });
+        if self == Self::Zh {
+            [
+                format!(
+                    "{storage} · {} 文件 · {} 符号 · {} 条关联",
+                    s.files, s.symbols, s.edges
+                ),
+                format!(
+                    "解析 {} · 复用 {} · 新增 {} · 变更 {} · 移出 {} · 跳过 {}",
+                    s.parsed, s.reused, s.added, s.changed, s.removed, s.skipped
+                ),
+            ]
+        } else {
+            [
+                format!(
+                    "{storage} · {} files · {} symbols · {} edges",
+                    s.files, s.symbols, s.edges
+                ),
+                format!(
+                    "Parsed {} · reused {} · added {} · changed {} · removed {} · skipped {}",
+                    s.parsed, s.reused, s.added, s.changed, s.removed, s.skipped
+                ),
+            ]
+        }
+    }
+}
