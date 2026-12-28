@@ -13,6 +13,7 @@ pub struct SessionManager {
     pub(crate) harness: Arc<Mutex<AgentHarness>>,
     pub(crate) runtime: Arc<AgentRuntime>,
     todos: Option<Arc<TodoStore>>,
+    pub(crate) active_config: Option<Arc<crate::AppConfig>>,
     pub(crate) model_revision: Arc<std::sync::Mutex<Option<ModelRevision>>>,
     workdir: Option<PathBuf>,
     changes: Option<crate::changes::ChangeHistory>,
@@ -42,6 +43,7 @@ impl From<AgentHarness> for SessionManager {
             runtime: harness.runtime_handle(),
             todos: harness.todo_store(),
             harness: Arc::new(Mutex::new(harness)),
+            active_config: None,
             model_revision: Default::default(),
         }
     }
@@ -64,6 +66,7 @@ impl SessionManager {
             verification: Default::default(),
             runtime,
             todos,
+            active_config: None,
             model_revision: Default::default(),
         }
     }

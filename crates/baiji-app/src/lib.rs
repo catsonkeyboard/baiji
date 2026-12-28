@@ -4,6 +4,8 @@ pub mod config;
 mod config_file;
 pub mod git;
 pub mod models;
+pub mod preferences;
+pub mod profiles;
 pub mod project;
 pub mod references;
 mod registry;

@@ -35,8 +35,8 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// 看图模型（可选，填同一厂商的支持图片输入的模型，如 glm 的 "glm-4.6v"）。
-    /// 带图片的运行（`baiji serve` 的 `run/start` 带了 `images`）整轮改用它，
-    /// 不带图片的运行仍用 `model`；没写时带图片的运行直接报错。
+    /// 终端、CLI 和桌面端带图请求的默认模型，整轮工具循环使用同一模型。
+    /// 终端预览或 CLI --model 可临时指定视觉模型。普通文本请求仍用对话模型。
     /// 和 `model` 一样项目级可覆盖。但 `baiji serve` 的 `status`（桌宠据此决定要不要发图片）
     /// 只读全局的 `~/.baiji/config.json`：只写在项目 `.baiji/config.json` 里的 `vision_model`
     /// 不会被报告，桌宠也就不会为它发图片
@@ -340,6 +340,13 @@ const PROJECT_ALLOWED_POLICY: &[&str] = &[
     "auto_continue_max_turns",
 ];
 
+/// All known editable leaves use the loader's actual whitelist.
+pub(crate) fn allows_project(key: &str) -> bool {
+    let (parent, field) = key.split_once('.').unwrap_or((key, ""));
+    PROJECT_ALLOWED_TOP.contains(&parent)
+        && (parent != "policy" || PROJECT_ALLOWED_POLICY.contains(&field))
+}
+
 /// 深合并：对象递归合并，数组/标量整体覆盖（overlay 优先）——与 pi 的语义一致
 fn deep_merge(base: serde_json::Value, overlay: serde_json::Value) -> serde_json::Value {
     match (base, overlay) {
@@ -413,6 +420,7 @@ fn filter_project_scope(
 
 /// 已知顶层字段（未知字段警告用；拼写错误早发现）
 const KNOWN_TOP_FIELDS: &[&str] = &[
+    "model_profiles",
     "vendor",
     "api_key",
     "model",
@@ -446,6 +454,25 @@ fn warn_unknown_fields(
         if !KNOWN_TOP_FIELDS.contains(&k.as_str()) {
             warn(format_args!("警告: {source} 的未知字段 '{k}' 被忽略"));
         }
+    }
+}
+
+pub(crate) const ENV_SWITCHES: &[(&str, &str)] = &[
+    ("policy.compression_enabled", "BAIJI_COMPRESSION"),
+    ("policy.verbosity_steer", "BAIJI_VERBOSITY_STEER"),
+    ("skills.enabled", "BAIJI_SKILLS"),
+    ("hooks", "BAIJI_HOOKS"),
+    ("web.enabled", "BAIJI_WEB"),
+];
+
+pub(crate) fn switch_override(name: &str) -> Option<bool> {
+    let value = std::env::var(name).ok()?.to_ascii_lowercase();
+    let off = matches!(value.as_str(), "off" | "0" | "false" | "no");
+    match name {
+        "BAIJI_COMPRESSION" | "BAIJI_SKILLS" => Some(!off),
+        "BAIJI_VERBOSITY_STEER" => Some(matches!(value.as_str(), "on" | "1" | "true" | "yes")),
+        "BAIJI_HOOKS" | "BAIJI_WEB" if off => Some(false),
+        _ => None,
     }
 }
 
@@ -518,7 +545,7 @@ impl AppConfig {
     fn load_or_create(path: &Path, project: &Path) -> Result<(Self, ModelRevision)> {
         if config_file::create_if_absent(path, Self::template)? {
             eprintln!(
-                "已生成默认配置 {}\n默认使用 GLM 和环境变量 ZHIPU_API_KEY。使用其他厂商时请修改 vendor 和 api_key。可运行 baiji --doctor 检查配置。\n支持厂商: {}",
+                "已生成默认配置 {}\n默认使用 GLM 和环境变量 ZHIPU_API_KEY。可在终端运行 baiji init 完成配置，运行 baiji --doctor 检查配置。\n支持厂商: {}",
                 path.display(),
                 baiji_ai::all_vendors()
                     .iter()
@@ -559,16 +586,36 @@ impl AppConfig {
         project_path: &Path,
         warn: &mut dyn FnMut(std::fmt::Arguments<'_>),
     ) -> Result<(Self, ModelRevision)> {
-        let mut global = config_file::read(global_path)?;
+        let global = config_file::read(global_path)?;
+        let project = if project_path.exists()
+            && project_path.canonicalize()? != global_path.canonicalize()?
+        {
+            Some(config_file::read(project_path)?)
+        } else {
+            None
+        };
+        Self::resolve_layers(global, project, global_path, project_path, warn)
+    }
+
+    // The editor must preview the exact same merge, normalization and
+    // environment overrides that a subsequent startup will use.
+    pub(crate) fn resolve_layers(
+        mut global: serde_json::Value,
+        project: Option<serde_json::Value>,
+        global_path: &Path,
+        project_path: &Path,
+        warn: &mut dyn FnMut(std::fmt::Arguments<'_>),
+    ) -> Result<(Self, ModelRevision)> {
         let revision = ModelRevision::of(global.as_object().context("配置根必须是 JSON 对象")?);
+        // Parked routes must never be expanded into the active configuration.
+        let map = global.as_object_mut().expect("object checked above");
+        map.remove("model_profiles");
         config_file::expand_values(&mut global);
         warn_unknown_fields(&global, &format!("配置 {}", global_path.display()), warn);
 
         let mut merged = global;
         let mut project_applied = false;
-        // 在主目录运行或项目配置链接到全局配置时，避免把同一份文件再次作为项目覆盖读取。
-        if project_path.exists() && project_path.canonicalize()? != global_path.canonicalize()? {
-            let project = config_file::read(project_path)?;
+        if let Some(project) = project {
             let mut filtered = filter_project_scope(project, project_path, warn);
             config_file::expand_values(&mut filtered);
             warn_unknown_fields(
@@ -686,27 +733,17 @@ impl AppConfig {
     /// `BAIJI_SKILLS=off|0|false|no` 关闭 skills 加载；`BAIJI_WEB=off|0|false|no`
     /// 关闭 web 工具（webfetch / websearch 不注册）
     fn with_env_overrides(mut self) -> Self {
-        if let Ok(v) = std::env::var("BAIJI_COMPRESSION") {
-            let off = matches!(v.to_lowercase().as_str(), "off" | "0" | "false" | "no");
-            self.policy.compression_enabled = !off;
-        }
-        if let Ok(v) = std::env::var("BAIJI_VERBOSITY_STEER") {
-            let on = matches!(v.to_lowercase().as_str(), "on" | "1" | "true" | "yes");
-            self.policy.verbosity_steer = on;
-        }
-        if let Ok(v) = std::env::var("BAIJI_SKILLS") {
-            let off = matches!(v.to_lowercase().as_str(), "off" | "0" | "false" | "no");
-            self.skills.enabled = !off;
-        }
-        if let Ok(v) = std::env::var("BAIJI_HOOKS")
-            && matches!(v.to_lowercase().as_str(), "off" | "0" | "false" | "no")
-        {
-            self.hooks = baiji_extensions::HooksConfig::default();
-        }
-        if let Ok(v) = std::env::var("BAIJI_WEB")
-            && matches!(v.to_lowercase().as_str(), "off" | "0" | "false" | "no")
-        {
-            self.web.enabled = false;
+        for (field, name) in ENV_SWITCHES {
+            if let Some(value) = switch_override(name) {
+                match *field {
+                    "policy.compression_enabled" => self.policy.compression_enabled = value,
+                    "policy.verbosity_steer" => self.policy.verbosity_steer = value,
+                    "skills.enabled" => self.skills.enabled = value,
+                    "web.enabled" => self.web.enabled = value,
+                    "hooks" => self.hooks = baiji_extensions::HooksConfig::default(),
+                    _ => unreachable!("known environment switch"),
+                }
+            }
         }
         self
     }
