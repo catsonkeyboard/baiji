@@ -2,7 +2,7 @@
 //!
 //! ToolStarted 时由工具参数生成（"建议中的改动"）：edit 比较 old_string → new_string
 //! （含 `edits: [{old_string, new_string, replace_all?}]` 数组形式，逐项展示），
-//! write 与空文件比较（全部为新增）。聊天区按 [`INLINE_DIFF_CAP`] 截断（头尾各半 +
+//! 无快照时仅展示建议内容。正式审批对比工具准备好的文件前后快照。聊天区按 [`INLINE_DIFF_CAP`] 截断（头尾各半 +
 //! `… N more changes …`），HITL 弹窗不截断、长行折行——用户必须看到自己批准的全部内容。
 //!
 //! 外框：`┌─ path` / `│ - old` / `│ + new` / `└─ +A -D`
@@ -23,6 +23,8 @@ pub const INLINE_DIFF_CAP: usize = 12;
 pub enum DiffKind {
     Add,
     Del,
+    /// 历史记录或审批到达前只有写入内容，无法推断文件原来是否为空。
+    Proposed,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,9 +50,72 @@ pub struct DiffView {
     pub deletions: usize,
     /// 工具执行失败（改动未落盘）：整块转暗并在尾注标出
     pub failed: bool,
+    /// 仅受信的工具预览提供磁盘原文与实际替换次数。历史回放没有原文。
+    pub file: Option<FileStats>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FileStats {
+    pub before_bytes: Option<usize>,
+    pub after_bytes: usize,
+    pub replacements: Option<usize>,
 }
 
 impl DiffView {
+    pub(crate) fn from_history(file: &baiji_app::changes::ChangedFile, reverse: bool) -> Self {
+        let mut view = Self {
+            path: file.path().into(),
+            tool_id: String::new(),
+            rows: Vec::new(),
+            additions: 0,
+            deletions: 0,
+            file: None,
+            replace_all: false,
+            failed: false,
+        };
+        for (old, new) in file.segments() {
+            let old = old.unwrap_or_default();
+            let (old, new) = if reverse { (new, old) } else { (old, new) };
+            let (rows, adds, dels) = compare_lines(old, new, false, true);
+            if !view.rows.is_empty() {
+                view.rows.push(DiffRow::Separator);
+            }
+            view.rows.extend(rows);
+            view.additions += adds;
+            view.deletions += dels;
+        }
+        view
+    }
+
+    pub fn from_change(tool_id: &str, change: &baiji_agent::FileChange, args: &Value) -> Self {
+        let old = change.before.as_deref().unwrap_or_default();
+        let (rows, additions, deletions) = compare_lines(old, &change.after, false, true);
+        let all = |op: &Value| op["replace_all"].as_bool() == Some(true);
+        Self {
+            tool_id: tool_id.to_string(),
+            path: change.path.clone(),
+            replace_all: all(args)
+                || args["edits"]
+                    .as_array()
+                    .is_some_and(|ops| ops.iter().any(all)),
+            rows,
+            additions,
+            deletions,
+            failed: false,
+            file: Some(FileStats {
+                before_bytes: change.before.as_ref().map(String::len),
+                after_bytes: change.after.len(),
+                replacements: change.replacements,
+            }),
+        }
+    }
+
+    pub fn inline(&self) -> Self {
+        let mut view = self.clone();
+        view.rows = cap_rows(view.rows, INLINE_DIFF_CAP);
+        view
+    }
+
     /// 由工具参数构造。`cap = Some(n)`：聊天区内联（截断到 n 行改动、跳过纯空白行）；
     /// `None`：确认弹窗（完整保留）。非 edit/write 或无改动返回 None
     pub fn from_tool(tool_id: &str, name: &str, args: &Value, cap: Option<usize>) -> Option<Self> {
@@ -93,16 +158,24 @@ impl DiffView {
                     &mut rows,
                 ),
             },
-            "write" => push_pair("", str_field(args, "content"), &mut rows),
+            "write" => {
+                rows.extend(
+                    str_field(args, "content")
+                        .lines()
+                        .filter(|line| !skip_blank || !line.trim().is_empty())
+                        .map(|line| DiffRow::Change(DiffKind::Proposed, line.to_owned())),
+                );
+            }
             _ => return None,
         }
-        if additions == 0 && deletions == 0 {
+        if additions == 0 && deletions == 0 && rows.is_empty() {
             return None;
         }
         if let Some(cap) = cap {
             rows = cap_rows(rows, cap);
         }
         Some(Self {
+            file: None,
             tool_id: tool_id.to_string(),
             path,
             replace_all,
@@ -123,7 +196,18 @@ fn diff_lines(old: &str, new: &str, skip_blank: bool) -> (Vec<DiffRow>, usize, u
     // 末行补换行：避免 "x" → "x\ny" 被判为 "-x +x +y"
     let old = with_trailing_newline(old);
     let new = with_trailing_newline(new);
-    let diff = TextDiff::from_lines(old.as_str(), new.as_str());
+    compare_lines(&old, &new, skip_blank, false)
+}
+
+fn compare_lines(
+    old: &str,
+    new: &str,
+    skip_blank: bool,
+    numbered: bool,
+) -> (Vec<DiffRow>, usize, usize) {
+    let diff = TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(150))
+        .diff_lines(old, new);
     let mut rows = Vec::new();
     let (mut add, mut del) = (0usize, 0usize);
     for change in diff.iter_all_changes() {
@@ -142,7 +226,20 @@ fn diff_lines(old: &str, new: &str, skip_blank: bool) -> (Vec<DiffRow>, usize, u
         if skip_blank && text.trim().is_empty() {
             continue;
         }
-        rows.push(DiffRow::Change(kind, text.to_string()));
+        let text = if numbered {
+            let number = change.old_index().or(change.new_index()).unwrap_or(0) + 1;
+            let raw = change.value();
+            let line = raw.strip_suffix('\n').unwrap_or(raw).replace('\r', "␍");
+            let ending = if raw.ends_with('\n') {
+                ""
+            } else {
+                " ⟨no LF⟩"
+            };
+            format!("{number}  {line}{ending}")
+        } else {
+            text.to_string()
+        };
+        rows.push(DiffRow::Change(kind, text));
     }
     (rows, add, del)
 }
@@ -224,14 +321,38 @@ pub fn render(
         ""
     };
     let path_budget = width.saturating_sub(3 + suffix.width());
-    out.push(Line::from(vec![
-        Span::styled("┌─ ", frame),
-        Span::styled(
-            truncate_middle_display(&view.path, path_budget),
-            Style::default().fg(theme.user),
-        ),
-        Span::styled(suffix.to_string(), frame),
-    ]));
+    let path = crate::markdown::sanitize(&view.path);
+    if opts.wrap {
+        for line in crate::markdown::hard_wrap(&format!("┌─ {path}{suffix}"), width) {
+            out.push(Line::styled(line, Style::default().fg(theme.user)));
+        }
+    } else {
+        out.push(Line::from(vec![
+            Span::styled("┌─ ", frame),
+            Span::styled(
+                truncate_middle_display(&path, path_budget),
+                Style::default().fg(theme.user),
+            ),
+            Span::styled(suffix.to_string(), frame),
+        ]));
+    }
+    if let Some(file) = view.file {
+        let detail = match (file.before_bytes, file.replacements) {
+            (None, _) => fill(strings.file_create, &[&file.after_bytes]),
+            (Some(n), None) => fill(strings.file_overwrite, &[&n, &file.after_bytes]),
+            (Some(n), Some(count)) => fill(strings.file_edit, &[&count, &n, &file.after_bytes]),
+        };
+        let style = Style::default().fg(
+            if file.before_bytes.is_some() && file.replacements.is_none() {
+                theme.error
+            } else {
+                theme.accent
+            },
+        );
+        for line in crate::markdown::hard_wrap(&detail, width) {
+            out.push(Line::styled(line, style));
+        }
+    }
 
     // `│ ` + `- `/`+ ` 共 4 列前缀
     let text_width = width.saturating_sub(4).max(1);
@@ -241,6 +362,7 @@ pub fn render(
                 let (sign, style) = match kind {
                     DiffKind::Add => ("+ ", add_style),
                     DiffKind::Del => ("- ", del_style),
+                    DiffKind::Proposed => ("  ", frame),
                 };
                 if opts.wrap {
                     for (i, piece) in crate::markdown::hard_wrap(text, text_width)
@@ -271,12 +393,20 @@ pub fn render(
     }
 
     // └─ +A -D（失败：· ✗ not applied）
-    let mut footer = vec![
-        Span::styled("└─ ", frame),
-        Span::styled(format!("+{}", view.additions), add_style),
-        Span::styled(" ", frame),
-        Span::styled(format!("-{}", view.deletions), del_style),
-    ];
+    let mut footer = vec![Span::styled("└─ ", frame)];
+    if view
+        .rows
+        .iter()
+        .any(|row| matches!(row, DiffRow::Change(DiffKind::Proposed, _)))
+    {
+        footer.push(Span::styled(strings.file_proposed, frame));
+    } else {
+        footer.extend([
+            Span::styled(format!("+{}", view.additions), add_style),
+            Span::styled(" ", frame),
+            Span::styled(format!("-{}", view.deletions), del_style),
+        ]);
+    }
     if view.failed {
         footer.push(Span::styled(
             format!(" · {}", strings.diff_failed),
@@ -302,10 +432,28 @@ mod tests {
             .map(|r| match r {
                 DiffRow::Change(DiffKind::Add, t) => format!("+{t}"),
                 DiffRow::Change(DiffKind::Del, t) => format!("-{t}"),
+                DiffRow::Change(DiffKind::Proposed, t) => t.to_string(),
                 DiffRow::Separator => "~".to_string(),
                 DiffRow::Elided(n) => format!("…{n}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn disk_preview_preserves_line_endings_and_deletions() {
+        let mut change = baiji_agent::FileChange {
+            path: "test.txt".into(),
+            before: Some("unchanged\r\nold\r\n".into()),
+            after: "unchanged\r\nnew".into(),
+            replacements: Some(1),
+        };
+        let edit = DiffView::from_change("id", &change, &json!({}));
+        assert_eq!(changes(&edit), ["-2  old␍", "+2  new ⟨no LF⟩"]);
+        change.after.clear();
+        change.replacements = None;
+        let overwrite = DiffView::from_change("id", &change, &json!({}));
+        assert_eq!((overwrite.additions, overwrite.deletions), (0, 2));
+        assert_eq!(changes(&overwrite), ["-1  unchanged␍", "-2  old␍"]);
     }
 
     #[test]
@@ -355,9 +503,9 @@ mod tests {
             Some(INLINE_DIFF_CAP),
         )
         .unwrap();
-        // 统计含空行，内联展示跳过纯空白行
-        assert_eq!(changes(&view), vec!["+a", "+b"]);
-        assert_eq!((view.additions, view.deletions), (3, 0));
+        // 无快照的历史只显示请求内容，不能把所有行都当作新增。
+        assert_eq!(changes(&view), vec!["a", "b"]);
+        assert_eq!((view.additions, view.deletions), (0, 0));
         // 弹窗模式完整保留
         let full = DiffView::from_tool(
             "t",
@@ -366,7 +514,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(changes(&full), vec!["+a", "+", "+b"]);
+        assert_eq!(changes(&full), vec!["a", "", "b"]);
     }
 
     #[test]
@@ -381,12 +529,12 @@ mod tests {
         .unwrap();
         let rows = changes(&view);
         assert_eq!(rows.len(), INLINE_DIFF_CAP + 1);
-        assert_eq!(rows[0], "+line1");
-        assert_eq!(rows[5], "+line6");
+        assert_eq!(rows[0], "line1");
+        assert_eq!(rows[5], "line6");
         assert_eq!(rows[6], "…28");
-        assert_eq!(rows[7], "+line35");
-        assert_eq!(rows[12], "+line40");
-        assert_eq!(view.additions, 40);
+        assert_eq!(rows[7], "line35");
+        assert_eq!(rows[12], "line40");
+        assert_eq!(view.additions, 0);
 
         // 刚好 cap 行：不截断
         let content: String = (1..=12).map(|i| format!("l{i}\n")).collect();
@@ -445,7 +593,7 @@ mod tests {
         let wrapped = render(&view, 20, &theme, &strings, DiffStyle { wrap: true });
         let body: String = wrapped[1..wrapped.len() - 1]
             .iter()
-            .map(|l| text_of(l)["│ + ".len()..].to_string())
+            .map(|l| text_of(l)["│   ".len()..].to_string())
             .collect();
         assert_eq!(body, long);
         assert!(wrapped.iter().all(|l| l.width() <= 20));

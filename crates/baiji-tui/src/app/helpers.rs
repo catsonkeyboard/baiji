@@ -1,4 +1,4 @@
-//! app 辅助：字节格式化、粘贴净化、git 分支读取、斜杠命令注册表与补全。
+//! app 辅助：字节格式化、粘贴净化、斜杠命令注册表与补全。
 //! 从 app.rs 拆出的自由函数与常量。
 
 /// 字节数人性化展示
@@ -22,53 +22,37 @@ pub fn sanitize_paste(text: &str) -> String {
         .to_string()
 }
 
-/// 从 `dir`（含父目录，≤8 层）读取 git 分支名。
-/// worktree 的 `.git` 是文件，`join(".git/HEAD")` 读取失败按"此层无仓库"继续向上。
-pub(crate) fn read_git_branch(dir: &std::path::Path) -> Option<String> {
-    let mut current = Some(dir);
-    for _ in 0..8 {
-        let dir = current?;
-        current = dir.parent();
-        let Ok(head) = std::fs::read_to_string(dir.join(".git/HEAD")) else {
-            continue;
-        };
-        let head = head.trim();
-        if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
-            return Some(branch.to_string());
-        }
-        if head.starts_with("gitdir:") {
-            return None; // worktree：不追 gitdir 文件
-        }
-        return head
-            .split_whitespace()
-            .next()
-            .map(|sha| sha.chars().take(7).collect::<String>()); // detached HEAD
-    }
-    None
-}
-
-/// 未提交变更条数（`git status --porcelain` 行数）。
-/// 非 git 仓库 / 命令失败 → None。同步子进程调用，调用方须放 spawn_blocking。
-pub(crate) fn read_git_dirty(dir: &std::path::Path) -> Option<usize> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Some(text.lines().filter(|l| !l.trim().is_empty()).count())
-}
-
-/// 斜杠命令注册表：(名称, 英文用法, 中文用法)。字典序——ghost 补全取首个前缀匹配
+/// 斜杠命令注册表。保留 /btw 作为裸斜杠的首选，其他内置命令按名称排列。
 pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "btw",
-        "Side-channel one-off question, not written to session history (planned)",
-        "旁路提问：一次性问答，不写入当前会话历史（规划中）",
+        "/btw [--no-context] <question> · Ask in a temporary panel",
+        "/btw [--no-context] <问题> · 临时问答，不写入主会话或输入历史",
+    ),
+    (
+        "blame",
+        "/blame <path>[#L10-20] · Show line authors and commits",
+        "/blame <路径>[#L10-20] · 查看逐行修改来源和提交",
+    ),
+    (
+        "branch",
+        "/branch [list|create <name>|switch <name>] · Manage local branches",
+        "/branch [list|create <名称>|switch <名称>] · 查看、创建和切换本地分支",
+    ),
+    (
+        "changes",
+        "/changes [history|task-id|op ID] · Browse changes and line blocks",
+        "/changes [history|任务号|op 操作号] · 查看任务历史与变更块",
+    ),
+    (
+        "checkpoint",
+        "/checkpoint [name|list|storage|persist on/off|limit MiB|drop name]",
+        "/checkpoint [名称|list|storage|persist on/off|limit MiB|drop 名称] 管理检查点与本地存储",
+    ),
+    (
+        "commit",
+        "/commit [split] [en|zh] · Preview bilingual messages and feature groups",
+        "/commit [split] [en|zh] · 预览中英文提交建议和业务分组",
     ),
     (
         "compact",
@@ -81,6 +65,21 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "打开配置向导：选厂商 → 端点 → API Key → 模型（热生效）",
     ),
     (
+        "context",
+        "/context [pin|unpin|exclude|include @path] · Inspect tokens and manage attachments",
+        "/context [pin|unpin|exclude|include @路径] · 上下文用量、固定引用和排除路径",
+    ),
+    (
+        "continue",
+        "Continue an unfinished task after reviewing saved progress",
+        "确认继续上次未完成的任务",
+    ),
+    (
+        "diff",
+        "Review recorded differences with /diff [path]",
+        "查看本次任务差异 /diff [路径]",
+    ),
+    (
         "experts",
         "Experts mode: orchestrate expert subagents (architect/developer/reviewer)",
         "Experts 模式：主代理编排专家子代理（架构/实现/评审）",
@@ -91,11 +90,25 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "分叉会话：/fork 继承全部历史；/fork <n> 回到 n 轮之前重来（原会话保留）",
     ),
     (
+        "git",
+        "/git [status|diff [path]|staged [path]] · Inspect workspace and index",
+        "/git [status|diff [路径]|staged [路径]] · 仓库状态、工作区与暂存区差异",
+    ),
+    (
         "goal",
         "Goal mode: /goal <objective> drives autonomously until the todos complete",
         "Goal 模式：/goal <目标> 自主推进直到 todo 完成",
     ),
-    ("help", "Show command help", "显示命令帮助"),
+    (
+        "help",
+        "Search commands with /help [text] or F1",
+        "用 /help [关键词] 或 F1 搜索命令",
+    ),
+    (
+        "history",
+        "/history [path|show <commit>] · Browse recent commits or a patch",
+        "/history [路径|show <提交号>] · 查看最近提交或指定提交的差异",
+    ),
     (
         "kill",
         "Stop a background job: /kill <id> (list via /tasks)",
@@ -112,20 +125,55 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "开新会话（当前会话完整保留在磁盘）",
     ),
     (
+        "pause",
+        "Pause work and save progress for /continue",
+        "暂停当前任务并保存进度，使用 /continue 继续",
+    ),
+    (
+        "permissions",
+        "/permissions · Review approvals, revoke grants and manage project MCP trust",
+        "/permissions · 查看审批记录、撤销授权、管理项目 MCP 信任",
+    ),
+    (
         "plan",
-        "Plan mode: /plan toggles read-only planning; /plan <goal> starts planning; Enter approves",
-        "计划模式：/plan 切换只读规划态；/plan <目标> 开始规划；计划给出后 Enter 批准执行",
+        "/plan toggles read-only mode. /plan <goal> drafts a plan. Review it before /plan approve.",
+        "/plan 切换只读模式，/plan <目标> 起草计划，审阅后用 /plan approve 执行",
+    ),
+    (
+        "progress",
+        "Inspect the active task, budget and blockers",
+        "查看任务状态、进度、预算和阻塞原因",
     ),
     ("quit", "Exit baiji", "退出 baiji"),
     (
+        "redo",
+        "Preview the last undone batch before reapplying",
+        "预览并重做最近撤销的一组修改",
+    ),
+    (
+        "restore",
+        "Preview changes since a checkpoint with /restore <name>",
+        "预览并恢复检查点 /restore <名称>",
+    ),
+    (
         "resume",
-        "Resume another session (opens the session picker)",
-        "恢复其它会话（打开会话选择器）",
+        "Open sessions or search with /resume <text>",
+        "打开会话选择器，/resume <关键词> 可直接搜索",
+    ),
+    (
+        "review",
+        "/review [diff|staged|<commit>] · Inspect the patch before asking for review",
+        "/review [diff|staged|<提交号>] · 预览补丁后审查代码和测试遗漏",
     ),
     (
         "session",
         "Show current session info and stats",
         "显示当前会话信息与统计",
+    ),
+    (
+        "route",
+        "/route [auto|chat|coding|architecture] · View destinations and choose the conversation route",
+        "/route [auto|chat|coding|architecture] · 查看模型路由、冷却和预算，切换会话任务类型",
     ),
     (
         "spec",
@@ -138,6 +186,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "查看当前 vendor / endpoint / model / session",
     ),
     (
+        "stop",
+        "Cancel this task without rolling back files",
+        "终止任务，保留已完成的文件修改",
+    ),
+    (
         "subagents",
         "Manage subagent roles: inspect / hot-reload (agents/*.md)",
         "管理子代理角色：查看/热重载（agents/*.md 定义的角色）",
@@ -148,11 +201,26 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "Set the thinking level: /thinking <minimal|low|medium|high|off>, hot-applied",
         "设置思考级别：/thinking <minimal|low|medium|high|off>，热生效",
     ),
+    (
+        "todo",
+        "Manage tasks with /todo add|edit|done|remove",
+        "管理待办 /todo add|edit|done|remove",
+    ),
     ("todos", "Show the current todo list", "显示当前任务清单"),
+    (
+        "undo",
+        "Preview /undo [path|all|task ID|op ID|hunk ID N]",
+        "预览撤销 /undo [路径|all|task 任务号|op 操作号|hunk 操作号 块号]",
+    ),
     (
         "usage",
         "Usage stats: context / compression savings / tool calls",
         "显示用量统计：上下文 / 压缩节省 / 工具调用",
+    ),
+    (
+        "verify",
+        "/verify [plan|scope|affected|last|history|compare|budget|on|off]",
+        "/verify [plan|scope|affected|last|history|compare|budget|on|off] 验证、历史和对比",
     ),
 ];
 
@@ -182,8 +250,8 @@ pub fn slash_hints(
     let rest = input.strip_prefix('/')?.trim_start();
     let commands = slash_commands(lang);
     // 空格后进入参数区：不再列命令，但保留精确命令的用法提示
-    if rest.contains(' ') {
-        let name = rest.split(' ').next().unwrap_or("");
+    if rest.contains(char::is_whitespace) {
+        let name = rest.split_whitespace().next().unwrap_or("");
         return Some(
             commands
                 .iter()
@@ -209,11 +277,52 @@ pub fn split_slash(input: &str) -> Option<(&str, &str)> {
     if rest.is_empty() {
         return None;
     }
-    let (cmd, a) = match rest.split_once(' ') {
+    let (cmd, a) = match rest.split_once(char::is_whitespace) {
         Some((c, a)) => (c, a.trim()),
         None => (rest, ""),
     };
     Some((cmd, a))
+}
+
+/// 只识别顶层计划标题下的有序步骤。引用、代码块和普通说明不构成可批准的计划。
+pub(super) fn has_plan_steps(answer: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut depth = 0usize;
+    let mut title = None;
+    let mut in_plan = false;
+    let mut in_steps = false;
+    for event in Parser::new(answer) {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    if matches!(tag, Tag::Heading { .. }) {
+                        title = Some(String::new());
+                    }
+                    in_steps = in_plan && matches!(tag, Tag::List(Some(_)));
+                }
+                depth += 1;
+            }
+            Event::End(tag) => {
+                depth -= 1;
+                if depth == 0 && matches!(tag, TagEnd::Heading(_)) {
+                    let heading = title.take().unwrap_or_default();
+                    in_plan = matches!(
+                        heading.trim().to_ascii_lowercase().as_str(),
+                        "plan" | "implementation plan" | "计划" | "实施计划" | "执行计划"
+                    );
+                }
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(title) = &mut title {
+                    title.push_str(&text);
+                } else if in_steps && !text.trim().is_empty() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// 输入框灰色补全（fish-style ghost）：命令输入态（`/` 开头、未进参数区）时
@@ -231,7 +340,16 @@ pub fn ghost_completion(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    fn read_git_dirty(dir: &std::path::Path) -> Option<usize> {
+        Some(
+            baiji_app::git::Repository::open(dir)
+                .ok()?
+                .status()
+                .ok()?
+                .changes
+                .len(),
+        )
+    }
 
     #[test]
     fn test_read_git_dirty_counts_entries() {

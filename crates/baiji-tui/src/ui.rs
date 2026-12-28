@@ -8,6 +8,10 @@
 //!   模型·目录·分支在输入框 footer 行，运行台账在状态栏半行
 //! - todo 清单悬浮在聊天区右上角（标题 + 完成计数），有任务时才出现
 
+mod advice;
+mod commands;
+mod git;
+mod references;
 use crate::app::{App, ChatLine, ConfirmBody};
 use crate::i18n::{Lang, Strings};
 use crate::theme::Theme;
@@ -69,6 +73,26 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_todo_panel(frame, app, chat);
     draw_input(frame, app, chunks[1]);
     draw_status(frame, app, chunks[2]);
+    references::draw(frame, app, chat);
+    draw_changes(frame, app);
+    if let Some(prompt) = &app.storage_prompt {
+        let area = centered_rect(frame.area(), 86, 54);
+        let text = wrap_by_width(
+            &prompt.text,
+            usize::from(area.width.saturating_sub(2).max(1)),
+        );
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" /checkpoint ")
+            .title_bottom(app.strings().lang.histories().confirm);
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(text.join("\n"))
+                .block(block)
+                .style(Style::default().fg(app.theme().error)),
+            area,
+        );
+    }
 
     if let Some(rows) = app.picker_rows() {
         draw_picker(frame, app, rows);
@@ -79,8 +103,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.wizard_title().is_some() {
         draw_wizard(frame, app);
     }
-    // 确认弹窗最后绘制：盖在所有内容之上
-    if app.pending_confirm().is_some() {
+    // Keep keyboard focus in a live search or side panel. Announce a pending
+    // approval there so typed search text cannot accidentally grant it.
+    if app.advice.is_some() {
+        advice::draw(frame, app);
+    } else if app.git.panel.is_some() {
+        git::draw(frame, app);
+    } else if app.permissions_panel.is_some() {
+        draw_permissions(frame, app);
+    } else if app.menu.is_some() || app.btw.is_some() {
+        commands::draw(frame, app);
+    } else if app.reference_panel.is_none() && app.pending_confirm().is_some() {
         draw_confirm(frame, app, frame.area());
     }
 }
@@ -768,7 +801,7 @@ fn draw_input(frame: &mut Frame, app: &mut App, area: Rect) {
     lines.push(footer_line(
         &theme,
         Footer {
-            hint: app.hint(),
+            hint: &app.hint(),
             spinner: running.then(|| spinner(app.frame())),
             workdir: &app.workdir_display(),
             branch: app.git_branch(),
@@ -827,14 +860,116 @@ fn input_ghost(app: &App, input: &str, budget: usize) -> Option<String> {
 fn ghost_remainder(app: &App, typed: &str) -> Option<String> {
     let (name, _) = app.slash_ghost()?;
     let full = format!("/{name} ");
-    if full.to_lowercase().starts_with(&typed.to_lowercase()) {
-        Some(full[typed.len()..].to_string())
-    } else {
-        None
-    }
+    full.get(..typed.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(typed))
+        .map(|_| full[typed.len()..].to_string())
 }
 
-/// 状态栏一行：左侧运行状态（旋转指示器），右侧会话台账（暗色退后）。
+/// 本地变更审查与反向操作确认，按当前文件和终端宽度复用折行结果。
+fn draw_changes(frame: &mut Frame, app: &mut App) {
+    let theme = app.theme();
+    let strings = *app.strings();
+    let Some(panel) = app.changes.as_mut() else {
+        return;
+    };
+    let s = strings.lang.changes();
+    let files = panel.set.files();
+    let popup = centered_rect(frame.area(), 94, 88);
+    let blocked = !panel.set.can_restore();
+    let warn = Style::default()
+        .fg(theme.error)
+        .add_modifier(Modifier::BOLD);
+    let accent = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let border = if blocked || panel.reverse {
+        warn
+    } else {
+        accent
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(format!(" {} ", crate::markdown::sanitize(&panel.title)))
+        .border_style(border);
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    let width = inner.width.max(1) as usize;
+    let keys = if panel.reverse && blocked {
+        s.blocked_keys
+    } else if panel.reverse {
+        s.confirm_keys
+    } else {
+        s.review_keys
+    };
+    let keys = wrap_by_width(keys, width);
+    let message = if panel.set.incomplete() {
+        s.expired
+    } else if blocked {
+        s.conflict
+    } else {
+        ""
+    };
+    let notices = if message.is_empty() {
+        Vec::new()
+    } else {
+        wrap_by_width(message, width)
+    };
+    let [paths, details, warning, footer] = Layout::vertical([
+        Constraint::Length((files.len() as u16).min(6).min((inner.height / 3).max(1))),
+        Constraint::Min(1),
+        Constraint::Length(notices.len() as u16),
+        Constraint::Length(keys.len() as u16),
+    ])
+    .areas(inner);
+    let items = files.iter().enumerate().map(|(i, file)| {
+        let (action, style) = if file.created() && panel.reverse && !panel.set.is_redo() {
+            (s.remove, warn)
+        } else if file.created() {
+            (s.created, Style::default().fg(theme.diff_add))
+        } else {
+            (s.edited, Style::default().fg(theme.code))
+        };
+        let status = if file.conflict() { "! " } else { "" };
+        ListItem::new(Line::from(vec![
+            Span::styled(
+                format!("{status}{}  {action}  ", i + 1),
+                if file.conflict() { warn } else { style },
+            ),
+            Span::raw(crate::markdown::sanitize(file.path())),
+        ]))
+    });
+    let list = List::new(items).highlight_symbol("▸ ").highlight_style(
+        Style::default()
+            .bg(theme.highlight)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default().with_selected(Some(panel.selected));
+    frame.render_stateful_widget(list, paths, &mut state);
+    if panel.rendered.as_ref().is_some_and(|(w, _)| *w != width) {
+        panel.rendered = None;
+    }
+    let (_, rows) = panel.rendered.get_or_insert_with(|| {
+        (
+            width,
+            crate::diff::render(
+                &panel.view,
+                width,
+                &theme,
+                &strings,
+                crate::diff::DiffStyle { wrap: true },
+            ),
+        )
+    });
+    panel.page = usize::from(details.height.max(1));
+    panel.max = rows.len().saturating_sub(panel.page);
+    panel.scroll = panel.scroll.min(panel.max);
+    let visible = rows[panel.scroll..(panel.scroll + panel.page).min(rows.len())].to_vec();
+    frame.render_widget(Paragraph::new(visible), details);
+    frame.render_widget(Paragraph::new(notices.join("\n")).style(warn), warning);
+    frame.render_widget(Paragraph::new(keys.join("\n")).style(accent), footer);
+}
+
 /// 命令输入态时右侧临时换成 ghost 命令的用法说明
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let theme = app.theme();
@@ -849,7 +984,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     };
     let right = match app.slash_ghost() {
         Some((_, usage)) => Line::styled(usage.to_string(), dim),
-        None => Line::styled(app.status_right(), dim),
+        None => Line::styled(
+            app.argument_hint().unwrap_or_else(|| app.status_right()),
+            dim,
+        ),
     };
     let cols =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
@@ -857,13 +995,69 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(right).right_aligned(), cols[1]);
 }
 
+fn draw_permissions(frame: &mut Frame, app: &mut App) {
+    let theme = app.theme();
+    let pending = app.pending_confirm().is_some();
+    let words = app.strings().lang.commands();
+    let Some(panel) = &mut app.permissions_panel else {
+        return;
+    };
+    let area = centered_rect(frame.area(), 92, 82);
+    let accent = Style::default()
+        .fg(if panel.confirming() {
+            theme.error
+        } else {
+            theme.accent
+        })
+        .add_modifier(Modifier::BOLD);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(accent)
+        .title(format!(" {} ", panel.title));
+    let inner = block.inner(area);
+    let width = usize::from(inner.width.max(1));
+    let body = wrap_by_width(&panel.body, width);
+    let help = if pending && !panel.from_approval {
+        words.approval
+    } else {
+        panel.keys
+    };
+    let keys = wrap_by_width(help, width);
+    let [view, footer] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(keys.len().min(3) as u16),
+    ])
+    .areas(inner);
+    panel.height = usize::from(view.height.max(1));
+    panel.max = body.len().saturating_sub(panel.height);
+    panel.scroll = panel.scroll.min(panel.max);
+    let visible = body[panel.scroll..(panel.scroll + panel.height).min(body.len())].join("\n");
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        block.title_bottom(format!(" {}/{} ", panel.scroll + 1, panel.max + 1)),
+        area,
+    );
+    frame.render_widget(Paragraph::new(visible), view);
+    frame.render_widget(Paragraph::new(keys.join("\n")).style(accent), footer);
+}
+
 /// HITL 确认对话框：居中弹窗，完整展示待执行内容（按显示宽度折行）——
 /// bash 命令原文（保留换行）/ edit·write 的完整 diff（不截断）/ 其它工具 pretty JSON。
 /// 放不下时明确标出被隐藏的行数——用户不会在不知情的情况下批准看不到的内容。
-fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_confirm(frame: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme();
-    let strings = app.strings();
-    let Some(pending) = app.pending_confirm() else {
+    let strings = *app.strings();
+    let control = app.approval_command();
+    let confirm_keys = if app.pending_confirm().is_some_and(|p| p.reason.is_some()) {
+        strings
+            .lang
+            .permission(crate::i18n::permissions::Word::OnlyOnce)
+    } else if app.verifying() {
+        strings.lang.verification().approve
+    } else {
+        strings.confirm_keys
+    };
+    let Some(pending) = app.pending_confirm_mut() else {
         return;
     };
     let popup = centered_rect(area, 90, 70);
@@ -894,34 +1088,55 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    let body: Vec<Line<'static>> = match &pending.body {
-        ConfirmBody::Text(text) => wrap_by_width(text, inner_width)
-            .into_iter()
-            .map(Line::raw)
-            .collect(),
-        ConfirmBody::Diff(view) => crate::diff::render(
-            view,
-            inner_width,
-            &theme,
-            strings,
-            crate::diff::DiffStyle { wrap: true },
-        ),
-    };
+    // 折行可能较贵，只在宽度改变时重新生成正文。每帧只复制可见部分。
+    if pending
+        .rendered
+        .as_ref()
+        .is_none_or(|(width, _)| *width != inner_width)
+    {
+        let body: Vec<Line<'static>> = match &pending.body {
+            ConfirmBody::Text(text) => wrap_by_width(text, inner_width)
+                .into_iter()
+                .map(Line::raw)
+                .collect(),
+            ConfirmBody::Diff(view) => crate::diff::render(
+                view,
+                inner_width,
+                &theme,
+                &strings,
+                crate::diff::DiffStyle { wrap: true },
+            ),
+        };
+        pending.rendered = Some((inner_width, body));
+    }
+    let (_, body) = pending.rendered.as_ref().unwrap();
     // 边框 2 行 + 标题/附注行 + 操作提示行
     let body_height = (popup.height as usize).saturating_sub(2 + lines.len() + 1);
     let total = body.len();
+    let page = if total > body_height {
+        body_height.saturating_sub(1)
+    } else {
+        body_height
+    };
+    pending.page = page.max(1);
+    pending.max_scroll = total.saturating_sub(pending.page);
+    pending.scroll = pending.scroll.min(pending.max_scroll);
+    let end = (pending.scroll + page).min(total);
+    lines.extend_from_slice(&body[pending.scroll..end]);
     if total > body_height {
-        // 留一行给溢出提示
-        let shown = body_height.saturating_sub(1);
-        lines.extend(body.into_iter().take(shown));
         lines.push(Line::styled(
-            crate::i18n::fill(strings.confirm_hidden_tpl, &[&(total - shown)]),
+            crate::i18n::fill(
+                strings.confirm_hidden_tpl,
+                &[&(pending.scroll + 1), &end, &total],
+            ),
             warn,
         ));
-    } else {
-        lines.extend(body);
     }
-    lines.push(Line::styled(strings.confirm_keys, warn));
+    let scopes = strings
+        .lang
+        .permission(crate::i18n::permissions::Word::ScopeKeys);
+    let keys = control.unwrap_or_else(|| format!("{confirm_keys} · {scopes} · /pause /stop"));
+    lines.push(Line::styled(crate::markdown::sanitize(&keys), warn));
 
     let widget = Paragraph::new(lines).block(
         Block::new()
@@ -1049,32 +1264,60 @@ fn draw_subagents(frame: &mut Frame, app: &App, rows: Vec<String>) {
 /// 会话选择器：居中 overlay
 fn draw_picker(frame: &mut Frame, app: &App, rows: Vec<String>) {
     let theme = app.theme();
-    let area = centered_rect(frame.area(), 70, 60);
+    let Some(picker) = app.picker() else { return };
+    let strings = app.strings();
+    let area = centered_rect(frame.area(), 92, 80);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(crate::markdown::sanitize(&picker.title(strings)))
+        .border_style(Style::default().fg(theme.accent));
+    let inner = block.inner(area);
+    let footer = crate::markdown::sanitize(&picker.footer(strings));
+    let width = usize::from(inner.width.max(1));
+    let help = wrap_by_width(&footer, width);
+    let details = if picker.note.is_empty() {
+        vec![]
+    } else {
+        picker
+            .note
+            .lines()
+            .flat_map(|line| wrap_by_width(&crate::markdown::sanitize(line), width))
+            .collect()
+    };
+    let [list_area, notes, keys] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(details.len().min(7) as u16),
+        Constraint::Length(help.len().min(4) as u16),
+    ])
+    .areas(inner);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(help.join("\n")).style(Style::default().fg(theme.system)),
+        keys,
+    );
+    frame.render_widget(
+        Paragraph::new(details.join("\n")).style(Style::default().fg(theme.accent)),
+        notes,
+    );
+    if rows.is_empty() {
+        frame.render_widget(Paragraph::new(strings.picker_empty), list_area);
+        return;
+    }
 
     let items: Vec<ListItem> = rows
         .into_iter()
         .map(|row| ListItem::new(Line::from(row)))
         .collect();
-    let list = List::new(items)
-        .block(
-            Block::new()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .title(" Sessions (Enter=switch b=fork Esc=close) ")
-                .border_style(Style::default().fg(theme.accent)),
-        )
-        .highlight_style(
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        );
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    );
 
-    frame.render_widget(Clear, area);
     let mut state = ListState::default();
-    if let Some(picker) = app.picker() {
-        state.select(Some(picker.selected));
-    }
-    frame.render_stateful_widget(list, area, &mut state);
+    state.select(Some(picker.selected));
+    frame.render_stateful_widget(list, list_area, &mut state);
 }
 
 /// 配置向导 overlay：列表步骤居中列表，输入步骤居中对话框

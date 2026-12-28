@@ -610,6 +610,65 @@ async fn test_render_cache_follows_resize_and_session_switch() {
 }
 
 #[tokio::test]
+async fn overwrite_shows_the_reviewed_disk_diff_and_distinguishes_empty_files() {
+    use baiji_agent::AgentTool;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Api.rs");
+    std::fs::write(&path, "stable\nremoveMe\n").unwrap();
+    let mut app = test_app(dir.path());
+    let tool =
+        baiji_tools::tools::WriteTool::new(Arc::new(baiji_tools::ExecutionEnv::new(dir.path())));
+    let args = json!({"path":"Api.rs","content":"stable\naddMe\n"});
+    let prepared = tool.prepare_file_change(&args).await.unwrap().unwrap();
+    let mut request = ConfirmationRequest::new("write", args.clone());
+    request.call_id = Some("file".into());
+    request.file_change = Some(prepared.preview.clone());
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    app.push_tool_started("file", "write", &args);
+    app.show_confirmation(crate::confirm::ConfirmDialog { request, reply });
+    let mut terminal = Terminal::new(TestBackend::new(88, 30)).unwrap();
+    let rows = draw(&mut app, &mut terminal);
+    assert!(rows.iter().any(|r| r.contains("Overwrite existing file")));
+    assert!(rows.iter().any(|r| r.contains("- 2  removeMe")));
+    assert!(rows.iter().any(|r| r.contains("+ 2  addMe")));
+    assert!(!rows.iter().any(|r| r.contains("+ stable")));
+    app.handle_confirm_key(KeyEvent::from(KeyCode::Char('n')));
+    assert!(matches!(rx.await.unwrap(), ConfirmationDecision::Deny(_)));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "stable\nremoveMe\n");
+    let diff = app
+        .lines
+        .iter()
+        .find_map(|line| match line {
+            ChatLine::Diff(diff) if diff.tool_id == "file" => Some(diff),
+            _ => None,
+        })
+        .expect("missing diff");
+    assert_eq!((diff.additions, diff.deletions), (1, 1));
+    for (before, expected) in [
+        (None, "Create"),
+        (Some(String::new()), "Overwrite existing file"),
+    ] {
+        let mut request = ConfirmationRequest::new("write", json!({"path":"empty"}));
+        request.file_change = Some(Arc::new(baiji_agent::FileChange {
+            path: "empty".into(),
+            before,
+            after: String::new(),
+            replacements: None,
+        }));
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        app.pending = Some(PendingConfirm::from_dialog(crate::confirm::ConfirmDialog {
+            request,
+            reply,
+        }));
+        assert!(
+            draw(&mut app, &mut terminal)
+                .iter()
+                .any(|r| r.contains(expected))
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = test_app(dir.path());
@@ -662,7 +721,17 @@ async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
     assert_eq!(view.rows.len(), 100, "dialog diff is uncapped");
     app.pending = Some(pending);
     let rows = draw(&mut app, &mut terminal);
-    assert!(rows.iter().any(|r| r.contains("more lines hidden")));
+    assert!(rows.iter().any(|r| r.contains("PgUp/PgDn")));
+    assert!(!rows.iter().any(|r| r.contains("line 100")));
+    app.handle_confirm_key(KeyEvent::from(KeyCode::End));
+    let rows = draw(&mut app, &mut terminal);
+    assert!(rows.iter().any(|r| r.contains("line 100")));
+    app.handle_confirm_key(KeyEvent::from(KeyCode::Home));
+    assert!(
+        draw(&mut app, &mut terminal)
+            .iter()
+            .any(|r| r.contains("big.txt"))
+    );
 
     // bash：命令原文（多行保留）+ 后台运行附注
     let (reply, _rx3) = tokio::sync::oneshot::channel();

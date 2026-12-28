@@ -45,25 +45,34 @@ impl ChatLine {
     }
 }
 
+pub(crate) mod advice;
+pub(crate) mod btw;
+pub(crate) mod changes;
+pub(crate) mod commands;
+pub(crate) mod git;
 mod helpers;
 mod history;
 mod input;
+mod lifecycle;
+pub(crate) mod permissions;
 mod pickers;
+pub(crate) mod references;
 mod setup;
 mod slash;
 mod terminal;
+mod verification;
 mod wizard;
 
 /// 聊天渲染（工具摘要 / 内联 diff / Markdown / 渲染缓存 / 确认弹窗 diff）的 App 级测试
 #[cfg(test)]
 mod chat_tests;
 #[cfg(test)]
+mod command_tests;
+#[cfg(test)]
 mod input_tests;
 #[cfg(test)]
 mod tests;
 
-use helpers::read_git_branch;
-use helpers::read_git_dirty;
 pub use helpers::{format_bytes, ghost_completion, sanitize_paste, slash_commands, split_slash};
 pub(crate) use history::PromptHistory;
 use input::InputBuffer;
@@ -90,6 +99,11 @@ pub(crate) enum UiEvent {
     Key(KeyEvent),
     Paste(String),
     Agent(AgentEvent),
+    Verifying(String),
+    Verified {
+        manual: bool,
+        report: baiji_app::verification::Report,
+    },
 }
 
 /// 只读历史只占用显示区，退出后原样恢复本项目的聊天和滚动位置。
@@ -102,7 +116,12 @@ struct HistoryPreview {
 
 pub struct App {
     preview: Option<HistoryPreview>,
+    pub(crate) btw: Option<btw::Panel>,
+    pub(crate) menu: Option<commands::Menu>,
+    pub(crate) permissions_panel: Option<permissions::Panel>,
     session: SessionManager,
+    verification: verification::State,
+    lifecycle: lifecycle::Lifecycle,
     /// 与 todo 工具共享存储，渲染时不再争用运行期间持有的 harness 锁。
     todos: Option<Arc<baiji_harness::TodoStore>>,
     /// 最近一次 LLM 调用的真实上下文占用（厂商上报；0 = 尚无数据）
@@ -164,6 +183,11 @@ pub struct App {
     wizard: Option<ConfigWizard>,
     /// 会话选择器打开时为 Some
     picker: Option<SessionPicker>,
+    pub(crate) changes: Option<changes::Panel>,
+    pub(crate) storage_prompt: Option<changes::StoragePrompt>,
+    pub(crate) selection: baiji_app::references::Selection,
+    active_attachments: usize,
+    pub(crate) reference_panel: Option<references::Panel>,
     /// 子代理角色面板打开时为 Some
     subagents_panel: Option<SubagentsPanel>,
     /// 待裁决的 HITL 确认
@@ -174,10 +198,12 @@ pub struct App {
     workdir: std::path::PathBuf,
     /// 启动时的 git 分支（向上查找 .git/HEAD）
     git_branch: Option<String>,
+    pub(crate) advice: Option<advice::Panel>,
+    pub(crate) git: git::State,
     /// 未提交变更条数（footer 行 `*N`；run 结束后异步刷新；None = 未知/非 git）
     git_dirty: Option<usize>,
     /// 未提交变更刷新结果的回送通道（事件循环注入，见 dirty_rx）
-    dirty_tx: Option<UnboundedSender<Option<usize>>>,
+    dirty_tx: Option<UnboundedSender<git::Refresh>>,
     /// 渲染帧计数（驱动运行中指示器的旋转动画）
     frame: u64,
     /// 后台任务注册表（/tasks、/kill；headless 装配为 None）
@@ -188,7 +214,7 @@ pub struct App {
     strings: crate::i18n::Strings,
     /// 计划模式展示镜像（真值在 runtime；每帧渲染免锁）
     plan_mode: bool,
-    /// 计划已给出、等待用户 Enter 批准执行（Enter=退出计划模式并执行）
+    /// 结构化计划已给出，等待用户输入 /plan approve。
     awaiting_plan: bool,
 }
 
@@ -210,9 +236,14 @@ impl App {
             .workdir()
             .map(std::path::Path::to_owned)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let git_branch = read_git_branch(&workdir);
         let status_hint = settings::status_hint(&settings);
-        let templates = session.template_list();
+        // Workspace templates must not intercept local recovery commands.
+        let mut templates = session.template_list();
+        templates.retain(|(name, _)| {
+            !helpers::SLASH_COMMANDS
+                .iter()
+                .any(|(cmd, _, _)| name.eq_ignore_ascii_case(cmd))
+        });
         let external_commands = session
             .external_agent_names()
             .into_iter()
@@ -226,6 +257,14 @@ impl App {
         let context_budget = session.context_budget() as u64;
         Self {
             preview: None,
+            btw: None,
+            menu: None,
+            permissions_panel: None,
+            lifecycle: Default::default(),
+            verification: verification::State {
+                automatic: session.verification().automatic,
+                ..Default::default()
+            },
             session,
             todos,
             context_tokens: 0,
@@ -263,11 +302,18 @@ impl App {
             bytes_saved: 0,
             tokens_saved: 0,
             picker: None,
+            changes: None,
+            storage_prompt: None,
+            selection: Default::default(),
+            active_attachments: 0,
+            reference_panel: None,
             subagents_panel: None,
             pending: None,
             confirm_rx,
             workdir,
-            git_branch,
+            git_branch: None,
+            advice: None,
+            git: Default::default(),
             git_dirty: None,
             dirty_tx: None,
             frame: 0,
@@ -284,7 +330,15 @@ impl App {
     }
 
     pub async fn run(&mut self) -> Result<()> {
-        let mut terminal = ratatui::init();
+        {
+            let history = self.session.history().await;
+            if !history.is_empty() {
+                self.rebuild_lines(&history);
+            }
+        }
+        self.load_checkpoints();
+        self.show_task_progress();
+        let mut terminal = ratatui::try_init()?;
         // bracketed paste（粘贴以事件送达）+ kitty 键盘协议（Shift+Enter 可区分）；
         // 退出与 panic 路径都会恢复（见 terminal.rs）
         terminal::enable_input_modes();
@@ -323,14 +377,18 @@ impl App {
             Inputs,
             Dialog(ConfirmDialog),
             Models,
+            Sessions,
+            References(anyhow::Result<references::Loaded>),
             /// 未提交变更数刷新结果（Some(n) / None=非 git 或失败）
-            Dirty(Option<usize>),
+            Dirty(git::Refresh),
+            Git(baiji_app::git::Result<git::Loaded>),
+            Advice(baiji_app::git::Result<advice::Update>),
         }
 
         // 确认通道移到局部：None 时该分支恒 pending
         let mut confirm_rx = self.confirm_rx.take();
         // 未提交变更数通道：启动时与每次 run 结束后各刷一次
-        let (dirty_tx, mut dirty_rx) = mpsc::unbounded_channel::<Option<usize>>();
+        let (dirty_tx, mut dirty_rx) = mpsc::unbounded_channel::<git::Refresh>();
         self.dirty_tx = Some(dirty_tx);
         self.spawn_dirty_refresh();
 
@@ -350,6 +408,7 @@ impl App {
 
             let event = tokio::select! {
                 _ = tick => LoopEvent::Tick,
+                _ = btw::Panel::receive(&mut self.btw) => LoopEvent::Tick,
                 count = ui_rx.recv_many(&mut inputs, FRAME_BATCH) => {
                     if count == 0 { return Ok(()); }
                     LoopEvent::Inputs
@@ -359,6 +418,10 @@ impl App {
                     // 审批人已退出（通道关闭）：不再关注
                     None => LoopEvent::Tick,
                 },
+                result = advice::Panel::receive(&mut self.advice) => LoopEvent::Advice(result),
+                result = Self::receive_git(&mut self.git) => LoopEvent::Git(result),
+                result = Self::receive_references(&mut self.reference_panel) => LoopEvent::References(result),
+                _ = SessionPicker::receive_search(&mut self.picker) => LoopEvent::Sessions,
                 _ = ConfigWizard::receive_models(&mut self.wizard) => LoopEvent::Models,
                 dirty = next_dirty => match dirty {
                     Some(count) => LoopEvent::Dirty(count),
@@ -382,6 +445,13 @@ impl App {
                                 }
                             }
                             UiEvent::Paste(text) => self.handle_paste(text),
+                            UiEvent::Verifying(cmd) => {
+                                self.lines.push(ChatLine::System(format!("→ {cmd}")));
+                                self.scroll_to_bottom();
+                            }
+                            UiEvent::Verified { manual, report } => {
+                                self.finish_verification(manual, report, &ui_tx)
+                            }
                             UiEvent::Agent(event) => {
                                 let delta = matches!(
                                     event,
@@ -400,20 +470,35 @@ impl App {
                     }
                 }
                 LoopEvent::Dialog(dialog) => {
+                    if dialog.reply.is_closed() {
+                        continue;
+                    }
                     // 新请求顶掉未裁决的旧请求（按 Deny 处理）
                     self.dismiss_pending(ConfirmationDecision::Deny(
                         "superseded by another request".to_string(),
                     ));
-                    self.pending = Some(PendingConfirm::from_dialog(dialog));
+                    self.show_confirmation(dialog);
                     terminal.draw(|frame| crate::ui::draw(frame, self)).ok();
                 }
-                LoopEvent::Models => {
+                LoopEvent::References(result) => {
+                    self.show_references(result);
+                    terminal.draw(|frame| crate::ui::draw(frame, self))?;
+                }
+                LoopEvent::Models | LoopEvent::Sessions => {
                     if terminal.draw(|frame| crate::ui::draw(frame, self)).is_err() {
                         return Ok(());
                     }
                 }
-                LoopEvent::Dirty(count) => {
-                    self.git_dirty = count;
+                LoopEvent::Advice(result) => {
+                    self.show_advice(result);
+                    terminal.draw(|frame| crate::ui::draw(frame, self))?;
+                }
+                LoopEvent::Git(result) => {
+                    self.show_git(result);
+                    terminal.draw(|frame| crate::ui::draw(frame, self))?;
+                }
+                LoopEvent::Dirty(refresh) => {
+                    self.refreshed(refresh);
                     if terminal.draw(|frame| crate::ui::draw(frame, self)).is_err() {
                         return Ok(());
                     }
@@ -426,10 +511,31 @@ impl App {
     async fn handle_key(&mut self, key: KeyEvent, ui_tx: &mpsc::Sender<UiEvent>) -> bool {
         // Ctrl+C 全局退出
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.control.cancel.cancel();
             self.dismiss_pending(ConfirmationDecision::Deny("app exit".to_string()));
             return true;
         }
 
+        if self.advice.is_some() {
+            self.advice_key(key);
+            return false;
+        }
+        if self.git.panel.is_some() {
+            self.git_key(key);
+            return false;
+        }
+        if self.permissions_panel.is_some() {
+            self.permission_key(key);
+            return false;
+        }
+        if self.btw.is_some() {
+            self.btw_key(key.code);
+            return false;
+        }
+        if self.menu.is_some() {
+            self.menu_key(key);
+            return false;
+        }
         if self.preview.is_some() {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
@@ -448,6 +554,18 @@ impl App {
                 _ => {}
             }
             return false;
+        }
+
+        if self.storage_prompt.is_some() {
+            self.storage_key(key);
+            return false;
+        }
+        if self.changes.is_some() {
+            self.handle_changes_key(key).await;
+            return false;
+        }
+        if self.reference_panel.is_some() {
+            return self.handle_reference_key(key, ui_tx).await;
         }
 
         // 会话选择器模式
@@ -471,10 +589,20 @@ impl App {
 
         // 确认对话框优先拦截
         if self.pending.is_some() {
+            if self.approval_command_key(key) {
+                return false;
+            }
+            if self.verification.running && key.code == KeyCode::Esc {
+                self.control.cancel.cancel();
+            }
             self.handle_confirm_key(key);
             return false;
         }
 
+        if key.code == KeyCode::F(1) {
+            self.open_help("");
+            return false;
+        }
         // 粘贴守卫：部分终端在 bracketed paste 之后补发一个回车——
         // 紧随粘贴到达的 Enter 属于粘贴内容，按换行处理而非提交
         let after_paste = self
@@ -517,12 +645,14 @@ impl App {
             // Ctrl+J（LF）：不依赖修饰键上报的换行
             KeyCode::Char('j') if ctrl => self.input.insert_newline(),
             KeyCode::Char('o') if ctrl => {
-                self.open_picker().await;
+                self.open_picker("");
             }
             KeyCode::Tab => {
                 // Tab 接受输入框里的灰色补全（ghost）——补全为完整命令 + 尾随空格
                 if let Some((name, _)) = self.slash_ghost() {
                     self.input.set(format!("/{name} "));
+                } else if !self.complete_argument() {
+                    self.complete_reference();
                 }
             }
             // 聊天区滚动：Shift+↑↓ 一行、PageUp/PageDown 一页、Ctrl+Home/End 顶/底
@@ -544,17 +674,66 @@ impl App {
 
     /// Enter 提交：斜杠命令分发 / 运行中转 steering / 否则发起新 run。返回 true = 退出
     async fn submit_input(&mut self, ui_tx: &mpsc::Sender<UiEvent>) -> bool {
-        // 占位符展开回粘贴原文后再提交
-        let text = self.input.expanded().trim().to_string();
-        if text.is_empty() {
-            // 计划等待态：空回车 = 批准执行（退出计划模式并发起执行 run）
-            if self.awaiting_plan {
-                self.approve_plan(ui_tx.clone()).await;
-                self.jump_to_bottom();
-            }
+        if (self.verification.running || self.lifecycle.pending.is_some())
+            && !split_slash(self.input.text().trim()).is_some_and(|(cmd, _)| {
+                lifecycle::local(cmd)
+                    || git::local(cmd)
+                    || matches!(cmd, "btw" | "help" | "context" | "permissions")
+            })
+        {
+            self.lines
+                .push(ChatLine::System(self.strings.cmd_blocked_running.into()));
             return false;
         }
-        self.awaiting_plan = false; // 任何输入都视为继续对话，批准作废
+        // 占位符展开回粘贴原文后再提交
+        let text = self.input.expanded().trim().to_string();
+        if text == "/" {
+            self.input.clear();
+            self.open_help("");
+            return false;
+        }
+        if text.is_empty() || self.review_references(&text) {
+            return false;
+        }
+        self.submit_prepared(ui_tx, text, None).await
+    }
+
+    async fn submit_prepared(
+        &mut self,
+        ui_tx: &mpsc::Sender<UiEvent>,
+        text: String,
+        references: Option<baiji_app::references::References>,
+    ) -> bool {
+        if let Some((cmd, args)) = split_slash(&text) {
+            // Never record side questions (including invalid ones) in prompt
+            // history. Looking up a command also preserves a pending plan.
+            if advice::local(cmd)
+                || git::local(cmd)
+                || matches!(cmd, "btw" | "help" | "context" | "permissions" | "route")
+            {
+                let quit = self.dispatch_slash(cmd, args, ui_tx, None).await;
+                if self.btw.is_some() || self.menu.is_some() {
+                    self.input.clear();
+                } else {
+                    self.jump_to_bottom();
+                }
+                return quit;
+            }
+            if self.invalid_arguments(cmd, args) {
+                self.jump_to_bottom();
+                return false;
+            }
+            if !self.command_names().iter().any(|name| name == cmd) {
+                self.unknown_command(cmd);
+                self.jump_to_bottom();
+                return false;
+            }
+        }
+        if !matches!(split_slash(&text), Some(("progress", "")))
+            && !matches!(split_slash(&text), Some(("plan", arg)) if arg.eq_ignore_ascii_case("approve"))
+        {
+            self.awaiting_plan = false;
+        }
         self.history.record(&text);
         // 斜杠命令（/model /config /status /help …）。
         // 用户 prompt 模板（/name 参数）不在此处理：当作普通消息交给 Harness 展开
@@ -562,7 +741,7 @@ impl App {
             .is_some_and(|(cmd, _)| self.templates.iter().any(|(name, _)| name == cmd));
         if let Some((cmd, args)) = split_slash(&text).filter(|_| !is_template) {
             self.input.clear();
-            let quit = self.handle_slash(cmd, args, ui_tx).await;
+            let quit = self.dispatch_slash(cmd, args, ui_tx, references).await;
             self.jump_to_bottom();
             return quit; // /quit 请求退出
         }
@@ -577,7 +756,7 @@ impl App {
         } else {
             self.lines.push(ChatLine::user(&text));
             self.auto_turns = 0; // 用户手动输入 = 新的接力链
-            self.spawn_run(text, ui_tx.clone());
+            self.spawn_referenced(text, ui_tx.clone(), references);
         }
         self.jump_to_bottom();
         false
@@ -670,6 +849,28 @@ impl App {
 
     /// 确认对话框按键：y 允许 / a 全部允许 / n 或 Esc 拒绝
     fn handle_confirm_key(&mut self, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return;
+        }
+        if let Some(pending) = &mut self.pending {
+            let offset = match key.code {
+                KeyCode::Up => pending.scroll.saturating_sub(1),
+                KeyCode::Down => pending.scroll.saturating_add(1),
+                KeyCode::PageUp => pending.scroll.saturating_sub(pending.page),
+                KeyCode::PageDown => pending.scroll.saturating_add(pending.page),
+                KeyCode::Home => 0,
+                KeyCode::End => pending.max_scroll,
+                _ => pending.scroll,
+            };
+            pending.scroll = offset.min(pending.max_scroll);
+        }
+        if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::NONE {
+            self.permissions_command("");
+            return;
+        }
         let decision = match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(ConfirmationDecision::Allow),
             KeyCode::Char('a') | KeyCode::Char('A') => Some(ConfirmationDecision::AllowAll),
@@ -678,28 +879,49 @@ impl App {
             }
             _ => None,
         };
-        if let Some(decision) = decision {
-            let name = self
-                .pending
-                .as_ref()
-                .map(|p| p.tool_name.clone())
-                .unwrap_or_default();
-            self.dismiss_pending(decision.clone());
-            let note = match decision {
-                ConfirmationDecision::Allow
-                | ConfirmationDecision::AllowTask
-                | ConfirmationDecision::AllowDirectory
-                | ConfirmationDecision::AllowCommand => "allowed",
-                ConfirmationDecision::AllowAll => "allowed (no more prompts this run)",
-                ConfirmationDecision::Deny(_) => "denied",
-            };
-            self.lines
-                .push(ChatLine::System(format!("⚠ {name}: {note}")));
-            self.scroll_to_bottom();
+        if let Some(mut decision) = decision {
+            if (self.verification.running
+                || self.pending.as_ref().is_some_and(|p| p.reason.is_some()))
+                && matches!(decision, ConfirmationDecision::AllowAll)
+            {
+                decision = ConfirmationDecision::Allow;
+            }
+            self.resolve_confirmation(decision);
         }
     }
 
+    fn show_confirmation(&mut self, dialog: ConfirmDialog) {
+        let pending = PendingConfirm::from_dialog(dialog);
+        // 两条通道到达顺序不固定。工具先到时，用审批快照替换建议中的差异。
+        if let ConfirmBody::Diff(view) = &pending.body
+            && view.file.is_some()
+            && !view.tool_id.is_empty()
+            && let Some(index) = self
+                .lines
+                .iter()
+                .rposition(|l| matches!(l, ChatLine::ToolCall { id, .. } if *id == view.tool_id))
+        {
+            if let Some(ChatLine::Diff(current)) = self.lines.get_mut(index + 1)
+                && current.tool_id == view.tool_id
+            {
+                *current = view.inline();
+            } else {
+                self.lines.insert(index + 1, ChatLine::Diff(view.inline()));
+            }
+        }
+        self.pending = Some(pending);
+    }
+
     fn dismiss_pending(&mut self, decision: ConfirmationDecision) {
+        if self
+            .permissions_panel
+            .as_ref()
+            .is_some_and(|p| p.from_approval)
+        {
+            self.permissions_panel = None;
+        }
+        self.lifecycle.approval_input = None;
+        self.lifecycle.approval_note = None;
         if let Some(pending) = self.pending.take() {
             let _ = pending.reply.send(decision);
         }
@@ -720,9 +942,13 @@ impl App {
         }
     }
 
-    /// Enter 批准执行计划：退出计划模式并以固定指令发起执行 run
+    /// 只接受当前会话待审批计划的显式批准。工具的逐项授权仍由运行时执行。
     async fn approve_plan(&mut self, ui_tx: mpsc::Sender<UiEvent>) {
-        self.awaiting_plan = false;
+        if self.agent_running || !self.plan_mode || !self.awaiting_plan {
+            self.lines
+                .push(ChatLine::System(self.strings.plan_not_ready.into()));
+            return;
+        }
         self.set_plan_mode(false).await;
         self.lines.push(ChatLine::System(crate::i18n::fill(
             self.strings.plan_execute_tpl,
@@ -736,16 +962,22 @@ impl App {
 
     // ---- 会话选择器 ----
 
-    async fn open_picker(&mut self) {
-        let Ok(sessions) = self.session.list_sessions() else {
-            return;
-        };
-        if sessions.is_empty() {
+    fn open_picker(&mut self, query: &str) {
+        if self.agent_running {
             self.lines
-                .push(ChatLine::System("(no previous sessions)".to_string()));
+                .push(ChatLine::System(self.strings.busy_picker.to_string()));
             return;
         }
-        self.picker = Some(SessionPicker::from_metas(sessions, &self.session_id));
+        match self.session.session_library() {
+            Ok(lib) => {
+                let tagged = self
+                    .session
+                    .info()
+                    .is_some_and(|info| info.meta.project.is_some());
+                self.picker = Some(SessionPicker::open(lib, &self.session_id, tagged, query));
+            }
+            Err(error) => self.lines.push(ChatLine::System(error.to_string())),
+        }
     }
 
     /// 子代理面板按键：↑↓ 选择 · r 热重载 · Esc/Enter/q 关闭
@@ -792,34 +1024,18 @@ impl App {
         self.session.subagents().len()
     }
 
-    async fn handle_picker_key(&mut self, key: KeyEvent) -> bool {
-        let Some(picker) = &mut self.picker else {
-            return false;
-        };
-        match key.code {
-            KeyCode::Esc => {
-                self.picker = None;
-            }
-            KeyCode::Char('a') => picker.toggle_project_filter(),
-            KeyCode::Up | KeyCode::Char('k') => picker.move_up(),
-            KeyCode::Down | KeyCode::Char('j') => picker.move_down(),
-            KeyCode::Enter => {
-                let selected = picker.selected_meta().cloned();
-                self.picker = None;
-                if let Some(meta) = selected {
-                    self.switch_session(&meta.id).await;
-                }
-            }
-            KeyCode::Char('b') => {
-                self.picker = None;
-                self.branch_session().await;
-            }
-            _ => {}
-        }
-        false
-    }
-
     fn reset_session_state(&mut self) {
+        self.control.permissions = None;
+        self.selection = Default::default();
+        self.active_attachments = 0;
+        self.lifecycle = Default::default();
+        self.verification.last = None;
+        self.verification.repairs = 0;
+        self.verification.denied = false;
+        if let Some(history) = self.session.change_history() {
+            history.reset();
+        }
+        self.load_checkpoints();
         self.awaiting_plan = false;
         self.auto_turns = 0;
         self.context_tokens = 0;
@@ -854,6 +1070,7 @@ impl App {
                     self.strings.cmd_session_switched_tpl,
                     &[&self.session_id, &title],
                 )));
+                self.show_task_progress();
             }
             Err(e) => {
                 self.lines.push(ChatLine::System(crate::i18n::fill(
@@ -969,6 +1186,9 @@ impl App {
     fn handle_agent_event(&mut self, event: AgentEvent, ui_tx: &mpsc::Sender<UiEvent>) {
         match event {
             AgentEvent::TurnStarted { turn } => {
+                if self.verification.repairs > 0 {
+                    self.verification.repair_turns += 1;
+                }
                 self.auto_turns += 1; // 接力链预算（用户手动提交时清零）
                 self.current_turn = turn;
             }
@@ -1040,9 +1260,10 @@ impl App {
                     self.lines.push(ChatLine::assistant(&answer));
                 }
                 self.finish_run();
-                // 计划模式跑完一轮：非空回答视为待批准的计划
-                if self.plan_mode && !answer.is_empty() {
-                    self.awaiting_plan = true;
+                self.awaiting_plan = self.plan_mode
+                    && !self.control.cancel.is_cancelled()
+                    && helpers::has_plan_steps(&answer);
+                if self.awaiting_plan {
                     self.lines
                         .push(ChatLine::System(self.strings.plan_awaiting.to_string()));
                 }
@@ -1081,11 +1302,21 @@ impl App {
                 format!("● {name}({summary})")
             },
         });
-        if self.preview.is_none()
-            && let Some(diff) =
-                crate::diff::DiffView::from_tool(id, name, args, Some(crate::diff::INLINE_DIFF_CAP))
-        {
-            self.lines.push(ChatLine::Diff(diff));
+        if self.preview.is_none() {
+            let diff = match self.pending.as_ref().map(|p| &p.body) {
+                Some(ConfirmBody::Diff(view)) if view.file.is_some() && view.tool_id == id => {
+                    Some(view.inline())
+                }
+                _ => crate::diff::DiffView::from_tool(
+                    id,
+                    name,
+                    args,
+                    Some(crate::diff::INLINE_DIFF_CAP),
+                ),
+            };
+            if let Some(diff) = diff {
+                self.lines.push(ChatLine::Diff(diff));
+            }
         }
     }
 
@@ -1124,27 +1355,21 @@ impl App {
 
     fn finish_run(&mut self) {
         self.agent_running = false;
+        if self.session.routing_report().is_some() {
+            if let Some(report) = self.session.routing_report()
+                && report.fallbacks > 0
+            {
+                self.lines
+                    .push(ChatLine::System(self.strings.lang.route_result(&report)));
+            }
+            self.context_tokens = 0;
+            self.context_budget = self.session.context_budget() as u64;
+        }
         self.current_turn = 0;
         self.tool_calls = 0;
         self.scroll_to_bottom();
         // run 可能改动了工作区：异步刷新未提交变更数（不阻塞渲染）
         self.spawn_dirty_refresh();
-    }
-
-    /// 异步刷新未提交变更数：spawn_blocking 跑 `git status`，结果经通道回事件循环。
-    /// dirty_tx 未注入（测试）时静默跳过
-    fn spawn_dirty_refresh(&self) {
-        let Some(tx) = self.dirty_tx.clone() else {
-            return;
-        };
-        let workdir = self.workdir.clone();
-        tokio::spawn(async move {
-            let dirty = tokio::task::spawn_blocking(move || read_git_dirty(&workdir))
-                .await
-                .ok()
-                .flatten();
-            let _ = tx.send(dirty);
-        });
     }
 
     /// 自动接力（T4）：run 正常结束且 todo 仍有未完成项、轮次未超上限时，
@@ -1161,6 +1386,9 @@ impl App {
             Continuation::Stop => return,
             Continuation::Continue(prompt) => prompt,
             Continuation::BudgetExhausted => {
+                if let Err(error) = self.session.record_turn_limit() {
+                    self.task_error(error);
+                }
                 self.lines.push(ChatLine::System(crate::i18n::fill(
                     self.strings.auto_stopped_tpl,
                     &[&self.auto.max_turns.to_string()],
@@ -1225,9 +1453,43 @@ impl App {
     /// Agent 事件入口（事件循环调用）：先渲染/更新状态，run 结束时再做 steering 兜底
     fn on_agent_event(&mut self, event: AgentEvent, ui_tx: &mpsc::Sender<UiEvent>) {
         let ends_run = event.is_terminal();
-        self.handle_agent_event(event, ui_tx);
+        if matches!(&event, AgentEvent::ToolStarted{name,..} if matches!(name.as_str(),"write"|"edit"))
+        {
+            self.verification.attempted = true;
+        }
+        let completed = matches!(&event,AgentEvent::RunCompleted{answer} if !answer.is_empty());
+        if matches!(&event,AgentEvent::ToolFinished{status,..} if status.is_denied()) {
+            self.verification.denied = true;
+        }
+        if ends_run && self.lifecycle.pending.is_some() && matches!(event, AgentEvent::Interrupted)
+        {
+            self.streaming.clear();
+            self.thinking.clear();
+            self.finish_run();
+        } else {
+            self.handle_agent_event(event, ui_tx);
+        }
         if ends_run {
+            if self.finish_intervention() {
+                self.control.permissions = None;
+                return;
+            }
+
+            if !self.agent_running
+                && let Some(count) = self.session.change_history().and_then(|h| h.take_summary())
+            {
+                self.lines.push(ChatLine::System(crate::i18n::fill(
+                    self.strings.lang.changes().hint,
+                    &[&count],
+                )));
+                self.scroll_to_bottom();
+            }
+            self.storage_warning();
+            self.after_task(completed, ui_tx);
             self.resubmit_leftover_steering(ui_tx);
+            if !self.agent_running {
+                self.control.permissions = None;
+            }
         }
     }
 
@@ -1237,6 +1499,19 @@ impl App {
     /// 已因自动接力等开了新 run 时无事可做（spawn_run 已把遗留消息转入新队列）
     fn resubmit_leftover_steering(&mut self, ui_tx: &mpsc::Sender<UiEvent>) -> bool {
         if self.agent_running {
+            return false;
+        }
+        if self.session.task_progress().is_some_and(|p| {
+            matches!(
+                p.blocker,
+                Some(
+                    baiji_harness::TaskBlock::TokenLimit
+                        | baiji_harness::TaskBlock::RepeatedTools
+                        | baiji_harness::TaskBlock::NoProgress
+                )
+            )
+        }) {
+            self.restore_steering_draft();
             return false;
         }
         let pending = self.control.steering.drain();
@@ -1254,7 +1529,22 @@ impl App {
     }
 
     fn spawn_run(&mut self, text: String, ui_tx: mpsc::Sender<UiEvent>) {
-        self.spawn_action(SessionAction::Conversation(RunRequest::text(text)), ui_tx);
+        self.spawn_referenced(text, ui_tx, None);
+    }
+
+    fn spawn_referenced(
+        &mut self,
+        text: String,
+        ui_tx: mpsc::Sender<UiEvent>,
+        references: Option<baiji_app::references::References>,
+    ) {
+        self.spawn_action(
+            SessionAction::Conversation(RunRequest {
+                references,
+                ..RunRequest::text(text)
+            }),
+            ui_tx,
+        );
     }
 
     /// 本地命令和对话复用事件转发、取消令牌与终结状态。禁止替换正在运行的任务。
@@ -1268,9 +1558,42 @@ impl App {
         self.run_interrupted = false;
         self.awaiting_plan = false; // 新一轮开始，旧的批准待办作废
 
+        self.lifecycle.snapshot = self.session.workflow_snapshot();
+        let inherited = self.control.permissions.take();
         let mut control = self.control.next_run();
-        if matches!(action, SessionAction::Conversation(_)) {
-            control.turn_limit = self.session.remaining_turns(self.auto, self.auto_turns);
+        self.active_attachments = match &action {
+            SessionAction::Conversation(request) => request
+                .references
+                .as_ref()
+                .filter(|refs| !refs.items().is_empty())
+                .map_or(0, |refs| refs.tokens()),
+            SessionAction::ExternalAgent { .. } => 0,
+        };
+        self.verification.conversation = matches!(action, SessionAction::Conversation(_));
+        if self.verification.conversation {
+            if self.auto_turns == 0 {
+                self.verification.denied = false;
+                self.verification.attempted = false;
+                self.verification.repairs = 0;
+                self.verification.repair_turns = 0;
+                if let Some(history) = self.session.change_history() {
+                    history.begin_task();
+                }
+            }
+            control.followup = self.auto_turns > 0;
+            if self.verification.repairs == 0 {
+                control.permissions = Some(if control.followup {
+                    inherited.unwrap_or_default()
+                } else {
+                    Default::default()
+                });
+                self.control.permissions = control.permissions.clone();
+            }
+            control.turn_limit = if self.verification.repairs > 0 {
+                Some(self.remaining_repairs())
+            } else {
+                self.session.remaining_turns(self.auto, self.auto_turns)
+            };
         }
         let session = self.session.clone();
         let internal_error = self.strings.run_internal_error;
@@ -1294,7 +1617,14 @@ impl App {
     }
 
     /// 状态栏左半：运行状态（旋转指示器由 ui 按帧计数拼上）
+    pub(crate) fn verifying(&self) -> bool {
+        self.verification.running
+    }
+
     pub(crate) fn status_left(&self) -> String {
+        if self.verification.running {
+            return self.strings.lang.verification().running.into();
+        }
         if self.agent_running {
             format!("Turn {} · {} tools", self.current_turn, self.tool_calls)
         } else {
@@ -1355,7 +1685,7 @@ impl App {
         self.plan_mode
     }
 
-    /// 计划已给出、等待空回车批准执行
+    /// 计划已给出，等待 /plan approve
     pub(crate) fn awaiting_plan(&self) -> bool {
         self.awaiting_plan
     }
@@ -1396,7 +1726,11 @@ impl App {
 
     /// 是否有覆盖层（会话选择器 / 子代理面板 / 向导 / 确认弹窗）：此时不显示输入框光标
     pub(crate) fn overlay_active(&self) -> bool {
-        self.picker.is_some()
+        self.advice.is_some()
+            || self.git.panel.is_some()
+            || self.btw.is_some()
+            || self.menu.is_some()
+            || self.picker.is_some()
             || self.subagents_panel.is_some()
             || self.wizard.is_some()
             || self.pending.is_some()
@@ -1416,8 +1750,17 @@ impl App {
     }
 
     /// 输入框 footer 行的设置提示（"智谱 GLM · glm-4.7"）
-    pub(crate) fn hint(&self) -> &str {
-        &self.status_hint
+    pub(crate) fn hint(&self) -> std::borrow::Cow<'_, str> {
+        let task = self.session.route_purpose(false);
+        let actual = if self.agent_running {
+            self.session.routing_report().and_then(|r| r.selected)
+        } else {
+            None
+        };
+        if let Some(d) = actual.or_else(|| self.session.route_destination(task)) {
+            return format!("{} · {} / {}", task.name(), d.vendor, d.model).into();
+        }
+        self.status_hint.as_str().into()
     }
 
     /// 启动时的工作目录（~ 缩写后的展示串）
@@ -1493,6 +1836,10 @@ impl App {
         self.pending.as_ref()
     }
 
+    pub(crate) fn pending_confirm_mut(&mut self) -> Option<&mut PendingConfirm> {
+        self.pending.as_mut()
+    }
+
     /// 子代理面板展示行（手风琴式：选中角色附描述与提示词预览）
     pub(crate) fn subagents_rows(&self) -> Option<Vec<String>> {
         let panel = self.subagents_panel.as_ref()?;
@@ -1561,7 +1908,32 @@ impl App {
     /// 粘贴并入输入框（光标处）：保留多行结构；≥5 行显示为占位符、提交时展开。
     /// 向导输入步骤（API Key / 模型名）保持单行净化语义
     pub(crate) fn handle_paste(&mut self, text: String) {
-        if self.preview.is_some() {
+        if let Some(panel) = self.advice.as_mut() {
+            panel.paste(&text);
+            return;
+        }
+        if self.git.panel.is_some() || self.permissions_panel.is_some() || self.btw.is_some() {
+            return;
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.paste(&text);
+            return;
+        }
+        if self.pending.is_some() {
+            if let Some(input) = &mut self.lifecycle.approval_input {
+                input.insert_str(&sanitize_paste(&text));
+            }
+            return;
+        }
+        if self.storage_prompt.is_some()
+            || self.changes.is_some()
+            || self.reference_panel.is_some()
+            || self.preview.is_some()
+        {
+            return;
+        }
+        if let Some(picker) = &mut self.picker {
+            picker.paste(&text);
             return;
         }
         if let Some(wizard) = &mut self.wizard {
@@ -1591,6 +1963,7 @@ impl App {
             .map(|(n, _)| n.to_string())
             .collect();
         names.extend(self.external_commands.iter().cloned());
+        names.extend(self.templates.iter().map(|(name, _)| name.clone()));
         names
     }
 
@@ -1624,7 +1997,14 @@ impl App {
                 crate::i18n::fill(self.strings.external_usage_tpl, &[name, name]),
             ));
         }
-        ghost_completion(input, self.strings.lang).map(|(n, u)| (n.to_string(), u.to_string()))
+        ghost_completion(input, self.strings.lang)
+            .map(|(n, u)| (n.to_string(), u.to_string()))
+            .or_else(|| {
+                self.templates
+                    .iter()
+                    .find(|(name, _)| name.to_ascii_lowercase().starts_with(&lower))
+                    .cloned()
+            })
     }
 
     /// 向导标题（按步骤）
@@ -1650,34 +2030,11 @@ impl App {
     pub(crate) fn wizard_rows(&self) -> Option<Vec<String>> {
         let wizard = self.wizard.as_ref()?;
         match wizard.step {
-            WizardStep::Vendor => Some(
-                baiji_ai::all_vendors()
-                    .iter()
-                    .map(|v| format!("{} — {}（key: {}）", v.id, v.display_name, v.api_key_env))
-                    .collect(),
-            ),
-            WizardStep::Endpoint => {
-                let preset = baiji_ai::find_vendor(&wizard.vendor)?;
-                Some(
-                    preset
-                        .endpoint_names()
-                        .iter()
-                        .map(|name| {
-                            if *name == "api" {
-                                crate::i18n::fill(
-                                    self.strings.wizard_api_endpoint_tpl,
-                                    &[&preset.base_url],
-                                )
-                            } else if let Some(v) = preset.variants.iter().find(|v| v.name == *name)
-                            {
-                                format!("{} — {} · {}", v.name, v.note, v.base_url)
-                            } else {
-                                name.to_string()
-                            }
-                        })
-                        .collect(),
-                )
-            }
+            WizardStep::Vendor => Some(wizard::vendor_rows()),
+            WizardStep::Endpoint => Some(wizard::endpoint_rows(
+                baiji_ai::find_vendor(&wizard.vendor)?,
+                &self.strings,
+            )),
             WizardStep::Model => {
                 let mut rows: Vec<String> = Vec::new();
                 if wizard.discovery.is_some() {

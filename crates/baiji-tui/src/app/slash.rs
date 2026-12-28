@@ -1,13 +1,39 @@
 //! 斜杠命令分发：App::handle_slash 巨型 match（从 mod.rs 拆出）。
-//! 19 个静态命令 + 外部 agent 动态命令。
+//! 静态命令与外部 agent 动态命令。
 
-use super::helpers::{format_bytes, slash_commands};
+use super::helpers::format_bytes;
 use super::pickers::SubagentsPanel;
 use super::wizard::{ConfigWizard, WizardStep};
 use super::{App, ChatLine, UiEvent};
 use tokio::sync::mpsc;
 
 impl App {
+    pub(super) fn route_command(&mut self, args: &str) {
+        self.input.clear();
+        let lang = self.strings.lang;
+        if !args.is_empty() {
+            if self.agent_running || self.lifecycle.pending.is_some() || self.verification.running {
+                self.lines
+                    .push(ChatLine::System(self.strings.cmd_blocked_running.into()));
+                return;
+            }
+            let selection = if args == "auto" {
+                None
+            } else if let Some(task) = baiji_app::routing::Purpose::parse_task(args) {
+                Some(task)
+            } else {
+                self.lines.push(ChatLine::System(lang.route_usage().into()));
+                return;
+            };
+            if self.session.set_route(selection).is_err() {
+                return;
+            }
+        }
+        let text = lang.routes(&self.session, &self.settings);
+        self.lines.push(ChatLine::System(text));
+        self.jump_to_bottom();
+    }
+
     pub(super) fn task_error(&mut self, error: anyhow::Error) {
         self.lines.push(ChatLine::System(crate::i18n::fill(
             self.strings.lang.task_error(),
@@ -15,14 +41,41 @@ impl App {
         )));
     }
 
+    pub(super) fn show_task_progress(&mut self) {
+        if let Some(task) = self.session.task_progress() {
+            self.lines
+                .push(ChatLine::System(self.strings.lang.task_summary(&task)));
+        }
+    }
+    #[cfg(test)]
     pub(crate) async fn handle_slash(
         &mut self,
         cmd: &str,
         args: &str,
         ui_tx: &mpsc::Sender<UiEvent>,
     ) -> bool {
+        self.dispatch_slash(cmd, args, ui_tx, None).await
+    }
+
+    pub(super) async fn dispatch_slash(
+        &mut self,
+        cmd: &str,
+        args: &str,
+        ui_tx: &mpsc::Sender<UiEvent>,
+        references: Option<baiji_app::references::References>,
+    ) -> bool {
+        if super::lifecycle::local(cmd)
+            || (cmd == "goal"
+                && (args.starts_with("edit ")
+                    || (self.agent_running
+                        && !args.is_empty()
+                        && !matches!(args.to_ascii_lowercase().as_str(), "off" | "done"))))
+        {
+            self.lifecycle_command(cmd, args);
+            return false;
+        }
         // 运行中不能在事件循环里排队等待会话写锁，否则审批和 Esc 都收不到。
-        if self.agent_running && matches!(cmd, "goal" | "experts" | "spec") {
+        if self.agent_running && matches!(cmd, "goal" | "experts" | "spec" | "continue") {
             self.lines.push(ChatLine::System(
                 self.strings.cmd_blocked_running.to_string(),
             ));
@@ -30,35 +83,34 @@ impl App {
         }
         match cmd {
             "quit" => return true,
-            "help" => {
-                let list: Vec<String> = slash_commands(self.strings.lang)
-                    .iter()
-                    .map(|(name, _)| format!("/{name}"))
-                    .collect();
-                self.lines.push(ChatLine::System(crate::i18n::fill(
-                    self.strings.cmd_help_tpl,
-                    &[&list.join(" · ")],
-                )));
-                self.lines
-                    .push(ChatLine::System(self.strings.cmd_help_keys.to_string()));
-                if !self.templates.is_empty() {
-                    let list: Vec<String> = self
-                        .templates
-                        .iter()
-                        .map(|(name, desc)| {
-                            if desc.is_empty() {
-                                format!("/{name}")
-                            } else {
-                                format!("/{name}（{desc}）")
-                            }
-                        })
-                        .collect();
-                    self.lines.push(ChatLine::System(crate::i18n::fill(
-                        self.strings.cmd_templates_tpl,
-                        &[&list.join(" · ")],
-                    )));
+            _ if super::advice::local(cmd) => self.advice_command(cmd, args),
+            _ if super::git::local(cmd) => self.git_command(cmd, args),
+            "context" => self.open_context(args),
+            "route" => self.route_command(args),
+            "permissions" => self.permissions_command(args),
+            "continue" => {
+                if !args.trim().is_empty() {
+                    self.lines
+                        .push(ChatLine::System(self.strings.lang.continue_usage().into()));
+                } else if self.session.task_progress().is_some_and(|p| {
+                    matches!(
+                        p.status,
+                        baiji_harness::TaskStatus::Paused | baiji_harness::TaskStatus::Interrupted
+                    ) && p.blocker == Some(baiji_harness::TaskBlock::Verification)
+                }) {
+                    self.verify_command("", ui_tx);
+                } else {
+                    match self.session.continue_task().await {
+                        Ok(prompt) => {
+                            self.lines.push(ChatLine::user("/continue"));
+                            self.auto_turns = 0;
+                            self.spawn_run(prompt.into(), ui_tx.clone());
+                        }
+                        Err(e) => self.task_error(e),
+                    }
                 }
             }
+            "help" => self.open_help(args),
             "fork" => {
                 if self.agent_running {
                     self.lines.push(ChatLine::System(
@@ -146,14 +198,9 @@ impl App {
                     self.apply_wizard().await;
                 }
             }
-            "resume" => {
-                if self.agent_running {
-                    self.lines
-                        .push(ChatLine::System(self.strings.busy_picker.to_string()));
-                } else {
-                    self.open_picker().await;
-                }
-            }
+            "verify" => self.verify_command(args, ui_tx),
+            cmd if super::changes::is_command(cmd) => self.review_changes(cmd, args),
+            "resume" => self.open_picker(args.trim()),
             "new" => {
                 if self.agent_running {
                     self.lines.push(ChatLine::System(
@@ -203,6 +250,7 @@ impl App {
                             &todos.to_string(),
                         ],
                     )));
+                    self.show_task_progress();
                 }
                 None => self
                     .lines
@@ -400,7 +448,9 @@ impl App {
                     "" => self.set_plan_mode(!self.plan_mode).await,
                     "on" => self.set_plan_mode(true).await,
                     "off" => self.set_plan_mode(false).await,
-                    goal => {
+                    "approve" => self.approve_plan(ui_tx.clone()).await,
+                    _ => {
+                        let goal = arg;
                         if !self.plan_mode {
                             self.set_plan_mode(true).await;
                         }
@@ -415,7 +465,7 @@ impl App {
                         } else {
                             self.lines.push(ChatLine::user(goal));
                             self.auto_turns = 0;
-                            self.spawn_run(goal.to_string(), ui_tx.clone());
+                            self.spawn_referenced(goal.to_string(), ui_tx.clone(), references);
                         }
                     }
                 }
@@ -436,6 +486,9 @@ impl App {
                     "" => self
                         .lines
                         .push(ChatLine::System(self.strings.cmd_spec_usage.to_string())),
+                    "approve" if self.plan_mode => self
+                        .lines
+                        .push(ChatLine::System(self.strings.cmd_spec_read_only.into())),
                     "approve" => match self.session.approve_spec_status().await {
                         Ok(baiji_harness::SpecApproval::Approved(slug)) => {
                             self.lines.push(ChatLine::System(crate::i18n::fill(
@@ -494,8 +547,12 @@ impl App {
                         self.lines
                             .push(ChatLine::System(self.strings.cmd_spec_cleared.to_string()));
                     }
-                    description => match self.session.draft_spec(description).await {
+                    _ if self.plan_mode => self
+                        .lines
+                        .push(ChatLine::System(self.strings.cmd_spec_read_only.into())),
+                    _ => match self.session.draft_spec(arg).await {
                         Ok(slug) => {
+                            let description = arg;
                             self.lines
                                 .push(ChatLine::user(format!("/spec {description}")));
                             self.lines.push(ChatLine::System(crate::i18n::fill(
@@ -503,9 +560,10 @@ impl App {
                                 &[&slug, &slug],
                             )));
                             self.auto_turns = 0;
-                            self.spawn_run(
+                            self.spawn_referenced(
                                 format!("Draft the specification for: {description}"),
                                 ui_tx.clone(),
+                                references,
                             );
                         }
                         Err(e) => self.lines.push(ChatLine::System(crate::i18n::fill(
@@ -543,7 +601,11 @@ impl App {
                     }
                     self.lines.push(ChatLine::user(format!("/goal {arg}")));
                     self.auto_turns = 0;
-                    self.spawn_run(format!("Pursue this goal: {arg}"), ui_tx.clone());
+                    self.spawn_referenced(
+                        format!("Pursue this goal: {arg}"),
+                        ui_tx.clone(),
+                        references,
+                    );
                 }
             }
             // experts 编排：主代理作为 orchestrator 委派专家子代理
@@ -566,9 +628,7 @@ impl App {
                     .to_string(),
                 ));
             }
-            "btw" => self
-                .lines
-                .push(ChatLine::System(self.strings.cmd_btw_stub.to_string())),
+            "btw" => self.start_btw(args),
             other => {
                 // 外部 coding agent 动态命令：/codex <任务> /claude <任务> …
                 if self.external_commands.iter().any(|name| name == other) {
@@ -594,17 +654,7 @@ impl App {
                     }
                     return false;
                 }
-                let mut list: Vec<String> = slash_commands(self.strings.lang)
-                    .iter()
-                    .map(|(name, _)| format!("/{name}"))
-                    .collect();
-                for name in &self.external_commands {
-                    list.push(format!("/{name}"));
-                }
-                self.lines.push(ChatLine::System(crate::i18n::fill(
-                    self.strings.cmd_unknown_tpl,
-                    &[&other.to_string(), &list.join(" ")],
-                )));
+                self.unknown_command(other);
             }
         }
         false

@@ -58,6 +58,13 @@ impl InputBuffer {
         self.cursor = pos;
     }
 
+    /// Replace just a completion token, keeping unrelated paste placeholders valid.
+    pub(crate) fn replace(&mut self, range: std::ops::Range<usize>, text: &str) {
+        self.cursor = range.start;
+        self.text.replace_range(range, "");
+        self.insert_str(text);
+    }
+
     pub(crate) fn insert_char(&mut self, c: char) {
         if c == '\t' {
             self.insert_str("    ");

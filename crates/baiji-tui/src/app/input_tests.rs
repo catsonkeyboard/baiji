@@ -57,11 +57,14 @@ impl baiji_ai::Provider for Pending {
 }
 
 /// 英文包 App（纯内存历史：不碰真实家目录）
-fn test_app(dir: &std::path::Path) -> App {
+pub(super) fn test_app(dir: &std::path::Path) -> App {
     app_with_provider(dir, Arc::new(Echo))
 }
 
-fn app_with_provider(dir: &std::path::Path, provider: Arc<dyn baiji_ai::Provider>) -> App {
+pub(super) fn app_with_provider(
+    dir: &std::path::Path,
+    provider: Arc<dyn baiji_ai::Provider>,
+) -> App {
     let runtime = Arc::new(
         baiji_agent::AgentRuntime::new(provider).with_tools(baiji_agent::ToolRegistry::new()),
     );
@@ -268,6 +271,63 @@ fn tui_uses_the_sessions_working_directory() {
 }
 
 #[tokio::test]
+async fn slash_keeps_the_original_case_of_plan_and_spec_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "修复 Src/APIClient.rs 中的 getURL";
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    let mut app = external_app(dir.path());
+    app.agent_running = true;
+    app.handle_slash("plan", text, &tx).await;
+    assert_eq!(app.control.steering.drain(), vec![text]);
+    app.agent_running = false;
+    app.handle_slash("plan", "OFF", &tx).await;
+    app.handle_slash("spec", text, &tx).await;
+    while app.agent_running {
+        if let UiEvent::Agent(event) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            app.on_agent_event(event, &tx);
+        }
+    }
+    assert!(
+        app.session
+            .history()
+            .await
+            .iter()
+            .any(|m| m.content.contains(text))
+    );
+    assert!(
+        app.lines
+            .iter()
+            .any(|l| matches!(l, ChatLine::User(s) if s.contains(text)))
+    );
+}
+
+#[tokio::test]
+async fn planning_does_not_start_spec_writes_or_accept_an_old_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = external_app(dir.path());
+    let (tx, _rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.handle_slash("plan", "on", &tx).await;
+    app.handle_slash("spec", "MyAPI", &tx).await;
+    assert!(!dir.path().join(".baiji/specs").exists());
+    assert!(!app.agent_running);
+    app.handle_agent_event(
+        AgentEvent::RunCompleted {
+            answer: "## Plan\n1. A".into(),
+        },
+        &tx,
+    );
+    app.input.set("/plan off");
+    app.submit_input(&tx).await;
+    app.input.set("/plan approve");
+    app.submit_input(&tx).await;
+    assert!(!app.agent_running && !app.awaiting_plan() && !app.plan_mode());
+}
+
+#[tokio::test]
 async fn chinese_spec_uses_a_readable_filename_in_its_own_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = external_app(dir.path());
@@ -378,11 +438,11 @@ async fn terminal_event_observes_released_harness() {
     panic!("missing terminal event");
 }
 
-async fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
+pub(super) async fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     app.handle_key(KeyEvent::new(code, mods), &tx()).await
 }
 
-async fn type_str(app: &mut App, s: &str) {
+pub(super) async fn type_str(app: &mut App, s: &str) {
     for c in s.chars() {
         press(app, K::Char(c), M::NONE).await;
     }
@@ -950,4 +1010,558 @@ async fn test_esc_in_wizard_input_step_discards_the_typed_text() {
             "{step:?}: nothing is submitted"
         );
     }
+}
+
+async fn finish_picker_search(app: &mut App) {
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        SessionPicker::receive_search(&mut app.picker),
+    )
+    .await
+    .expect("session query should finish");
+}
+
+#[tokio::test]
+async fn picker_edits_and_filters_without_consuming_the_chat_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = external_app(dir.path());
+    app.input.set("keep this draft");
+    app.agent_running = true;
+    press(&mut app, K::Char('o'), M::CONTROL).await;
+    assert!(app.picker().is_none());
+    app.agent_running = false;
+    press(&mut app, K::Char('o'), M::CONTROL).await;
+    finish_picker_search(&mut app).await;
+    press(&mut app, K::Char('x'), M::CONTROL).await;
+    assert_eq!(app.picker_rows().unwrap().len(), 1);
+    app.handle_paste("ignore this paste".into());
+    press(&mut app, K::Char('r'), M::NONE).await;
+    app.handle_paste("验收记录".into());
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(
+        app.session.info().unwrap().meta.title.as_deref(),
+        Some("验收记录")
+    );
+    type_str(&mut app, "F").await;
+    assert!(app.picker_rows().unwrap().is_empty());
+    type_str(&mut app, "FfpF").await;
+    let rows = app.picker_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].contains("↑ ★ ") && rows[0].contains("验收记录"));
+    type_str(&mut app, "x").await;
+    assert!(app.picker_rows().unwrap().is_empty());
+    type_str(&mut app, "v").await;
+    assert_eq!(app.picker_rows().unwrap().len(), 1);
+    type_str(&mut app, "xvs").await;
+    assert!(app.picker().unwrap().note.contains("questions"));
+    type_str(&mut app, "e").await;
+    app.handle_paste("copy.json".into());
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(dir.path().join("copy.json").exists());
+    press(&mut app, K::Esc, M::NONE).await;
+    assert!(app.picker().is_none());
+    assert_eq!(app.input(), "keep this draft");
+}
+
+#[tokio::test]
+async fn resume_search_can_be_cleared_and_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.handle_slash("resume", "absent", &tx()).await;
+    finish_picker_search(&mut app).await;
+    assert!(app.picker_rows().unwrap().is_empty());
+    type_str(&mut app, "/").await;
+    press(&mut app, K::Char('u'), M::CONTROL).await;
+    press(&mut app, K::Enter, M::NONE).await;
+    finish_picker_search(&mut app).await;
+    assert_eq!(app.picker_rows().unwrap().len(), 1);
+    type_str(&mut app, "/no match").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Esc, M::NONE).await;
+    assert_eq!(app.picker_rows().unwrap().len(), 1);
+    press(&mut app, K::Esc, M::NONE).await;
+    assert!(app.picker().is_none());
+}
+
+pub(super) async fn finish_references(app: &mut App) {
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        App::receive_references(&mut app.reference_panel),
+    )
+    .await
+    .expect("reference operation should finish");
+    app.show_references(result);
+}
+
+#[tokio::test]
+async fn reference_completion_preserves_paste_cursor_and_unicode_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = external_app(dir.path());
+    std::fs::create_dir(dir.path().join("my docs")).unwrap();
+    for file in ["a.txt", "说明 文档.md"] {
+        std::fs::write(dir.path().join("my docs").join(file), "text").unwrap();
+    }
+    app.handle_paste("1\n2\n3\n4\n5".into());
+    type_str(&mut app, " 资料 @my 继续").await;
+    app.input.set_cursor(app.input().find(" 继续").unwrap());
+    press(&mut app, K::Tab, M::NONE).await;
+    finish_references(&mut app).await;
+    assert!(
+        app.input().contains("@\"my docs/\" 继续"),
+        "{}",
+        app.input()
+    );
+    press(&mut app, K::Tab, M::NONE).await;
+    finish_references(&mut app).await;
+    press(&mut app, K::Down, M::NONE).await;
+    press(&mut app, K::Tab, M::NONE).await;
+    assert_eq!(
+        app.input.expanded(),
+        "1\n2\n3\n4\n5 资料 @\"my docs/说明 文档.md\" 继续"
+    );
+    assert!(app.reference_panel.is_none());
+    assert!(!app.agent_running);
+}
+
+#[tokio::test]
+async fn reference_preview_scroll_cancel_and_confirmation_are_separate_from_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = external_app(dir.path());
+    std::fs::write(dir.path().join("demo.md"), "example\n".repeat(3000)).unwrap();
+    let draft = "/plan inspect @demo.md";
+    app.input.set(draft);
+    press(&mut app, K::Enter, M::NONE).await;
+    finish_references(&mut app).await;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let screen = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(
+        screen.contains("truncated")
+            && screen.contains("example")
+            && screen.contains("y send once")
+    );
+    press(&mut app, K::PageDown, M::NONE).await;
+    assert!(matches!(app.reference_panel,Some(references::Panel::Review{scroll,..}) if scroll>0));
+    app.handle_paste("y".into());
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Esc, M::NONE).await;
+    assert_eq!(app.input(), draft);
+    assert!(!app.agent_running && !app.plan_mode && !app.history.contains(draft));
+    press(&mut app, K::Enter, M::NONE).await;
+    finish_references(&mut app).await;
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.handle_key(KeyEvent::new(K::Char('y'), M::NONE), &tx)
+        .await;
+    assert!(app.agent_running && app.plan_mode && app.history.contains(draft));
+    assert!(app.input.is_empty() && app.reference_panel.is_none());
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(e) = rx.recv().await {
+            if matches!(e,UiEvent::Agent(ref event) if event.is_terminal()) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.session.history().await[0].content, "inspect @demo.md");
+}
+
+#[tokio::test]
+async fn reference_errors_cancellation_and_busy_runs_keep_the_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = external_app(dir.path());
+    let draft = "review @missing";
+    app.input.set(draft);
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Esc, M::NONE).await;
+    assert!(app.reference_panel.is_none());
+    press(&mut app, K::Enter, M::NONE).await;
+    finish_references(&mut app).await;
+    assert!(app.reference_panel.is_none() && !app.agent_running);
+    assert_eq!(app.input(), draft);
+    app.agent_running = true;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.control.steering.drain().is_empty());
+    assert_eq!(app.input(), draft);
+    assert!(!app.history.contains(draft));
+}
+
+pub(super) async fn changes_app(root: &std::path::Path) -> App {
+    use baiji_agent::AgentTool;
+    let mut app = test_app(root);
+    let env = Arc::new(baiji_tools::ExecutionEnv::new(root));
+    let history = env.change_history();
+    app.session = app.session.with_change_history(history.clone());
+    app.handle_slash("checkpoint", "before work", &tx()).await;
+    history.begin_task();
+    let tool = baiji_tools::tools::WriteTool::new(env);
+    std::fs::write(root.join("a.rs"), "from user\n").unwrap();
+    for (path, text) in [("a.rs", "from agent\n"), ("new file.rs", "x\n")] {
+        let out = tool
+            .execute(serde_json::json!({"path":path,"content":text}))
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+    }
+    app
+}
+
+#[tokio::test]
+async fn changes_panel_review_needs_a_separate_explicit_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = changes_app(root.path()).await;
+    let file = root.path().join("a.rs");
+    let new_file = root.path().join("new file.rs");
+    app.input.set("/changes");
+    press(&mut app, K::Enter, M::NONE).await;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(96, 24)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let screen = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    for word in [
+        "Task changes",
+        "a.rs",
+        "new file.rs",
+        "from user",
+        "from agent",
+    ] {
+        assert!(screen.contains(word), "{word} missing from {screen}");
+    }
+    app.handle_paste("y".into());
+    assert!(app.input.is_empty());
+    press(&mut app, K::Char('y'), M::NONE).await;
+    press(&mut app, K::Down, M::NONE).await;
+    assert_eq!(app.changes.as_ref().unwrap().view.path, "new file.rs");
+    press(&mut app, K::Char('u'), M::NONE).await;
+    let panel = app.changes.as_ref().unwrap();
+    assert!(panel.reverse && panel.set.files().len() == 1 && panel.title.contains("Removals 1"));
+    assert_eq!(panel.view.deletions, 1);
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Char('y'), M::CONTROL).await;
+    press(&mut app, K::Esc, M::NONE).await;
+    assert!(new_file.exists());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "from agent\n");
+    app.handle_slash("undo", "new file.rs", &tx()).await;
+    press(&mut app, K::Char('y'), M::NONE).await;
+    assert!(!new_file.exists());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "from agent\n");
+    app.handle_slash("restore", "before work", &tx()).await;
+    press(&mut app, K::Char('y'), M::NONE).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "from user\n");
+    assert!(app.session.history().await.is_empty());
+    assert!(!app.agent_running);
+}
+
+#[tokio::test]
+async fn changes_panel_rejects_busy_plan_mode_and_late_conflicts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = changes_app(root.path()).await;
+    app.agent_running = true;
+    app.handle_slash("undo", "all", &tx()).await;
+    assert!(app.changes.is_none());
+    app.agent_running = false;
+    app.set_plan_mode(true).await;
+    app.handle_slash("restore", "before work", &tx()).await;
+    assert!(app.changes.is_none());
+    app.handle_slash("diff", "a.rs", &tx()).await;
+    assert!(!app.changes.as_ref().unwrap().reverse);
+    press(&mut app, K::Char('u'), M::NONE).await;
+    assert!(app.changes.is_none());
+    app.set_plan_mode(false).await;
+    app.handle_slash("undo", "all", &tx()).await;
+    assert!(app.changes.as_ref().unwrap().set.can_restore());
+    let file = root.path().join("new file.rs");
+    std::fs::write(&file, "later edits").unwrap();
+    press(&mut app, K::Char('y'), M::NONE).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "later edits");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("a.rs")).unwrap(),
+        "from agent\n"
+    );
+    app.handle_slash("undo", "", &tx()).await;
+    assert!(!app.changes.as_ref().unwrap().set.can_restore());
+    press(&mut app, K::Esc, M::NONE).await;
+    app.handle_slash("new", "", &tx()).await;
+    let history = app.session.change_history().unwrap();
+    assert!(history.checkpoints().is_empty());
+    assert!(
+        history
+            .review(baiji_app::changes::Selection::Task)
+            .unwrap()
+            .files()
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verification_auto_runs_after_edits_and_manual_checks_stay_out_of_history() {
+    use baiji_agent::AgentTool;
+    use baiji_app::verification::{Settings, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut app = test_app(root);
+    let env = Arc::new(baiji_tools::ExecutionEnv::new(root));
+    let mut tools = baiji_agent::ToolRegistry::new();
+    tools.register(Arc::new(baiji_tools::tools::BashTool::new(env.clone())));
+    let runtime = Arc::new(baiji_agent::AgentRuntime::new(Arc::new(Echo)).with_tools(tools));
+    let mut h = AgentHarness::new(runtime, root.join("verification-sessions")).unwrap();
+    h.set_workdir(root);
+    std::fs::create_dir_all(root.join(".baiji")).unwrap();
+    std::fs::write(
+        root.join(".baiji/verify.json"),
+        r#"{"commands":["test -f check.txt"]}"#,
+    )
+    .unwrap();
+    let settings = Settings::load(root, &Default::default());
+    let changes = env.change_history();
+    changes.begin_task();
+    app.session = SessionManager::from(h)
+        .with_change_history(changes)
+        .with_verification(settings);
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.handle_slash("verify", "on", &tx).await;
+    app.verification.conversation = true;
+    app.agent_running = true;
+    app.on_agent_event(
+        AgentEvent::RunCompleted {
+            answer: "read only".into(),
+        },
+        &tx,
+    );
+    assert!(!app.verifying());
+    let tool = baiji_tools::tools::WriteTool::new(env);
+    let output = tool
+        .execute(serde_json::json!({"path":"check.txt","content":"line\n"}))
+        .await
+        .unwrap();
+    assert!(!output.is_error);
+    app.verification.conversation = true;
+    app.agent_running = true;
+    app.auto_turns = 1;
+    app.on_agent_event(
+        AgentEvent::RunCompleted {
+            answer: "done".into(),
+        },
+        &tx,
+    );
+    for manual in [false, true] {
+        if manual {
+            app.handle_slash("verify", "", &tx).await;
+        }
+        assert!(app.verifying() && app.agent_running);
+        app.input.set("draft");
+        press(&mut app, K::Enter, M::NONE).await;
+        assert_eq!(app.input(), "draft");
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some(event) = rx.recv().await {
+                if let UiEvent::Verified {
+                    manual: was_manual,
+                    report,
+                } = event
+                {
+                    assert_eq!(was_manual, manual);
+                    assert_eq!(report.status, Status::Passed);
+                    if !manual {
+                        assert_eq!(report.lines, Some((1, 0)));
+                    }
+                    app.finish_verification(was_manual, report, &tx);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!app.verifying() && !app.agent_running);
+    }
+    app.handle_slash("verify", "last", &tx).await;
+    assert!(app.session.history().await.is_empty());
+    app.handle_slash("verify", "off", &tx).await;
+    app.verification.conversation = true;
+    app.after_task(true, &tx);
+    assert!(!app.verifying());
+    assert_eq!(
+        app.verification.last.as_ref().unwrap().status,
+        Status::Unverified
+    );
+    app.handle_slash("new", "", &tx).await;
+    assert!(app.verification.last.is_none());
+}
+
+#[tokio::test]
+async fn verification_cannot_start_from_plan_interruption_or_denial() {
+    use baiji_app::verification::Status;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = changes_app(dir.path()).await;
+    let (tx, _rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.handle_slash("verify", "on", &tx).await;
+    app.set_plan_mode(true).await;
+    app.handle_slash("verify", "", &tx).await;
+    assert!(!app.verifying());
+    app.set_plan_mode(false).await;
+    app.verification.conversation = true;
+    app.verification.denied = true;
+    app.after_task(true, &tx);
+    assert_eq!(
+        app.verification.last.as_ref().unwrap().status,
+        Status::Blocked
+    );
+    app.verification.denied = false;
+    app.verification.conversation = true;
+    app.control.cancel.cancel();
+    app.after_task(true, &tx);
+    assert_eq!(
+        app.verification.last.as_ref().unwrap().status,
+        Status::Interrupted
+    );
+    assert!(!app.verifying());
+}
+
+pub(super) fn controlled_app(dir: &std::path::Path) -> App {
+    let mut app = test_app(dir);
+    let runtime = Arc::new(baiji_agent::AgentRuntime::new(Arc::new(Pending)));
+    let mut h = AgentHarness::new(runtime, dir.join("controlled")).unwrap();
+    h.set_workdir(dir);
+    h.set_todos(Arc::new(baiji_harness::TodoStore::new()));
+    h.goal_set("Initial Goal").unwrap();
+    app.session = h.into();
+    app.todos = app.session.todo_store();
+    app.session_id = app.session.info().unwrap().meta.id;
+    app
+}
+
+pub(super) async fn wait_for_start(rx: &mut mpsc::Receiver<UiEvent>) {
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap(),
+        Some(UiEvent::Agent(AgentEvent::TurnStarted { .. }))
+    ));
+}
+
+pub(super) async fn wait_for_control(
+    app: &mut App,
+    tx: &mpsc::Sender<UiEvent>,
+    rx: &mut mpsc::Receiver<UiEvent>,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.agent_running {
+            let event = rx.recv().await.unwrap();
+            if let UiEvent::Agent(event) = event {
+                app.on_agent_event(event, tx);
+            }
+        }
+    })
+    .await
+    .expect("control blocked on the active harness");
+}
+
+#[tokio::test]
+async fn lifecycle_progress_pause_continue_stop_and_steering_are_independent() {
+    use baiji_harness::TaskStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = controlled_app(dir.path());
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.handle_slash("todo", "add first item", &tx).await;
+    app.spawn_run("work".into(), tx.clone());
+    wait_for_start(&mut rx).await;
+    assert!(app.session.info().is_none());
+    app.handle_slash("progress", "", &tx).await;
+    assert!(app.lines.iter().any(|l|matches!(l,ChatLine::System(t) if t.contains("Initial Goal")&&t.contains("Running")&&t.contains("first item"))));
+    app.control.steering.push("preserve this");
+    app.handle_slash("pause", "", &tx).await;
+    wait_for_control(&mut app, &tx, &mut rx).await;
+    assert_eq!(app.input(), "preserve this");
+    assert!(app.control.steering.is_empty());
+    assert_eq!(
+        app.session.task_progress().unwrap().status,
+        TaskStatus::Paused
+    );
+    let id = app.session_id.clone();
+    app.switch_session(&id).await;
+    app.handle_slash("continue", "", &tx).await;
+    wait_for_start(&mut rx).await;
+    app.handle_slash("stop", "", &tx).await;
+    wait_for_control(&mut app, &tx, &mut rx).await;
+    app.switch_session(&id).await;
+    assert_eq!(
+        app.session.task_progress().unwrap().status,
+        TaskStatus::Cancelled
+    );
+    app.handle_slash("continue", "", &tx).await;
+    assert!(!app.agent_running);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn lifecycle_todo_and_goal_changes_safely_pause_the_current_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = controlled_app(dir.path());
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.handle_slash("todo", "add original", &tx).await;
+    app.spawn_run("work".into(), tx.clone());
+    wait_for_start(&mut rx).await;
+    for invalid in ["done 99", "edit 1", "remove 1 trailing", "add"] {
+        app.handle_slash("todo", invalid, &tx).await;
+        assert!(!app.control.cancel.is_cancelled());
+    }
+    app.handle_slash("todo", "edit 1 修复 ApiClient", &tx).await;
+    wait_for_control(&mut app, &tx, &mut rx).await;
+    let task = app.session.task_progress().unwrap();
+    assert_eq!(task.next.as_deref(), Some("修复 ApiClient"));
+    assert!(task.paused && task.can_continue);
+    app.handle_slash("continue", "", &tx).await;
+    wait_for_start(&mut rx).await;
+    app.handle_slash("goal", "Replace Current Goal", &tx).await;
+    wait_for_control(&mut app, &tx, &mut rx).await;
+    assert_eq!(
+        app.session.info().unwrap().goal.as_deref(),
+        Some("Replace Current Goal")
+    );
+    assert!(!app.agent_running);
+}
+
+#[tokio::test]
+async fn lifecycle_approval_keys_are_isolated_from_pause_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = controlled_app(dir.path());
+    let (tx, mut rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.spawn_run("work".into(), tx.clone());
+    wait_for_start(&mut rx).await;
+    let (reply, mut response) = tokio::sync::oneshot::channel();
+    app.show_confirmation(crate::confirm::ConfirmDialog {
+        request: baiji_agent::ConfirmationRequest::new(
+            "write",
+            serde_json::json!({"path":"x","content":"y"}),
+        ),
+        reply,
+    });
+    type_str(&mut app, "/progress").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(
+        app.approval_command()
+            .unwrap()
+            .contains("Awaiting approval")
+    );
+    type_str(&mut app, "/pause").await;
+    assert!(response.try_recv().is_err());
+    assert!(app.pending.is_some());
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(matches!(
+        response.await.unwrap(),
+        baiji_agent::ConfirmationDecision::Deny(_)
+    ));
+    wait_for_control(&mut app, &tx, &mut rx).await;
+    assert!(app.pending.is_none() && app.session.task_progress().unwrap().paused);
 }

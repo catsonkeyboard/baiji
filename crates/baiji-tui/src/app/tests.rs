@@ -493,11 +493,28 @@ async fn test_render_all_layouts_no_panic() {
     assert!(!app.plan_mode());
     assert!(!app.session.plan_mode());
 
-    // 批准流：开启 → 模拟计划回答完成 → awaiting → 空回车批准执行
+    // 普通说明、引用和代码示例都不能触发计划审批。
     app.handle_slash("plan", "on", &ui_tx).await;
+    for text in [
+        "请问要改哪个文件？",
+        "说明\n1. A\n2. B",
+        "```md\n## Plan\n1. Example\n```",
+        "> ## Plan\n> 1. Example",
+    ] {
+        app.handle_agent_event(
+            AgentEvent::RunCompleted {
+                answer: text.into(),
+            },
+            &ui_tx,
+        );
+        assert!(!app.awaiting_plan(), "{text}");
+    }
+    app.input.set("/plan approve");
+    app.submit_input(&ui_tx).await;
+    assert!(app.plan_mode() && !app.agent_running);
     app.handle_agent_event(
         AgentEvent::RunCompleted {
-            answer: "计划：三步实施".to_string(),
+            answer: "## 计划\n1. 修改 ApiClient.rs\n2. 运行测试".to_string(),
         },
         &ui_tx,
     );
@@ -506,6 +523,18 @@ async fn test_render_all_layouts_no_panic() {
     app.input.clear();
     app.handle_key(KeyEvent::new(K::Enter, M::NONE), &ui_tx)
         .await;
+    assert!(app.awaiting_plan() && app.plan_mode() && !app.agent_running);
+    app.handle_key(KeyEvent::new(K::Esc, M::NONE), &ui_tx).await;
+    assert!(app.plan_mode() && !app.awaiting_plan());
+    app.handle_agent_event(
+        AgentEvent::RunCompleted {
+            answer: "## Plan\n1. Fix API\n2. Test".into(),
+        },
+        &ui_tx,
+    );
+    assert!(app.awaiting_plan());
+    app.input.set("/plan APPROVE");
+    app.submit_input(&ui_tx).await;
     assert!(!app.plan_mode(), "approval exits plan mode");
     assert!(!app.awaiting_plan());
     assert!(app.agent_running, "approval spawns the execute run");

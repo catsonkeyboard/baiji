@@ -3,6 +3,11 @@
 //! Strings 持有全部用户可见文案（模板用位置 `{}`，调用点 `format!` 填参）；
 //! 斜杠命令用法在 [`crate::app::SLASH_COMMANDS`] 三元组（name, en, zh）里。
 
+mod advice;
+mod git;
+mod history;
+pub(crate) mod permissions;
+mod routing;
 use serde::{Deserialize, Serialize};
 
 /// 界面语言
@@ -15,17 +20,433 @@ pub enum Lang {
 }
 
 impl Lang {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "en" | "english" => Some(Self::En),
+            "zh" | "cn" | "chinese" | "中文" => Some(Self::Zh),
+            _ => None,
+        }
+    }
+}
+
+impl Lang {
+    pub(crate) fn continue_usage(self) -> &'static str {
+        match self {
+            Self::Zh => "用法 /continue",
+            Self::En => "Use /continue without arguments.",
+        }
+    }
     pub(crate) fn task_error(self) -> &'static str {
         match self {
             Self::Zh => "任务操作未完成 · {}",
             Self::En => "Task action failed · {}",
         }
     }
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "en" | "english" => Some(Self::En),
-            "zh" | "cn" | "chinese" | "中文" => Some(Self::Zh),
-            _ => None,
+    pub(crate) fn saved_check(self, check: &baiji_harness::VerificationSummary) -> String {
+        use baiji_harness::VerificationStatus as V;
+        let s = self.verification();
+        let label = match check.status {
+            V::Passed => s.passed,
+            V::Blocked => s.blocked,
+            V::Unverified => s.unverified,
+            V::Failed => s.failed,
+            V::Checking | V::Interrupted => s.interrupted,
+        };
+        let prefix = if self == Self::Zh {
+            "上次验证"
+        } else {
+            "Last verification"
+        };
+        let mut line = format!("{prefix} · {label} · {}/{}", check.passed, check.planned);
+        if let Some((added, removed)) = check.lines {
+            line.push_str(&format!(" · +{added} -{removed}"));
+        }
+        line
+    }
+
+    pub(crate) fn task_summary(self, task: &baiji_harness::TaskProgress) -> String {
+        use baiji_harness::{SpecPhase, TaskBlock as B, TaskStatus as S};
+        let text = |en: &'static str, zh: &'static str| if self == Self::Zh { zh } else { en };
+        let label = match task.status {
+            S::Idle => text("Idle", "空闲"),
+            S::Pending => text("Pending", "待继续"),
+            S::Running => text("Running", "运行中"),
+            S::Paused => text("Paused", "已暂停"),
+            S::Cancelled => text("Cancelled", "已终止"),
+            S::Verifying => text("Verifying", "验证中"),
+            S::AwaitingApproval => text("Awaiting approval", "等待批准"),
+            S::Blocked => text("Blocked", "受阻"),
+            S::Interrupted => text("Interrupted", "已中断"),
+            S::Failed => text("Failed", "失败"),
+            S::Completed => text("Completed", "已完成"),
+        };
+        let mut parts = vec![format!("{} · {label}", text("Task", "任务"))];
+        let short = |v: &str| crate::markdown::sanitize(&v.chars().take(180).collect::<String>());
+        if let Some(goal) = &task.goal {
+            parts.push(format!("{}  {}", text("Goal", "目标"), short(goal)));
+        }
+        if let Some(slug) = &task.spec {
+            let phase = if task.phase == Some(SpecPhase::Draft) {
+                text("draft", "草稿")
+            } else {
+                text("implementation", "实施")
+            };
+            parts.push(format!("Spec  {} · {phase}", short(slug)));
+        }
+        if task.experts {
+            parts.push(text("Experts on", "专家模式开启").into());
+        }
+        if task.total > 0 {
+            parts.push(format!(
+                "{}  {}/{}",
+                text("Progress", "进度"),
+                task.done,
+                task.total
+            ));
+        }
+        if let Some(next) = &task.next {
+            parts.push(format!("{}  {}", text("Next", "下一项"), short(next)));
+        }
+        if let Some(note) = &task.next_note {
+            parts.push(format!("{}  {}", text("Note", "备注"), short(note)));
+        }
+        if task.turns > 0 || task.tokens > 0 {
+            parts.push(format!(
+                "{} {} · {}{} tokens",
+                text("Turns", "轮次"),
+                task.turns,
+                if task.estimated { "~" } else { "" },
+                task.tokens
+            ));
+        }
+        if task.stagnant_runs > 0 {
+            parts.push(format!(
+                "{} {}",
+                text("Stalled follow-ups", "无进展接力次数"),
+                task.stagnant_runs
+            ));
+        }
+        if let Some(reason) = task.blocker {
+            parts.push(
+                match reason {
+                    B::Denied => text("Approval declined", "用户拒绝了操作"),
+                    B::Policy => text("Blocked by policy", "策略阻止了操作"),
+                    B::Hook => text("Blocked by hook", "钩子阻止了操作"),
+                    B::TokenLimit => text("Token budget exhausted", "Token 预算耗尽"),
+                    B::RepeatedTools => {
+                        text("Repeated tool calls and results", "工具调用及结果连续重复")
+                    }
+                    B::NoProgress => text(
+                        "No progress across consecutive steps",
+                        "连续多步没有实质进展",
+                    ),
+                    B::TurnLimit => text("Turn budget exhausted", "已用完轮次预算"),
+                    B::RunError => text("The last run failed", "上次运行失败"),
+                    B::SpecChanged => text(
+                        "Spec missing or changed. Review with /spec show before /spec approve.",
+                        "规格文件缺失或变化，请先用 /spec show 复核，再用 /spec approve 批准。",
+                    ),
+                    B::MissingTodo => text("Spec task IDs are missing", "规格关联的待办已缺失"),
+                    B::Verification => text("Review /verify last", "请查看 /verify last"),
+                }
+                .into(),
+            );
+        }
+        if let Some(v) = &task.verification {
+            parts.push(self.saved_check(v));
+        } else {
+            parts.push(self.verification().unverified.into());
+        }
+        if task.can_continue {
+            parts.push(
+                text(
+                    "Review existing work, then use /continue to proceed.",
+                    "检查已有改动后，输入 /continue 继续执行。",
+                )
+                .into(),
+            );
+        } else if task.status == S::AwaitingApproval && task.phase == Some(SpecPhase::Draft) {
+            parts.push(
+                text(
+                    "Review /spec show before /spec approve.",
+                    "请先用 /spec show 审阅，再用 /spec approve 批准。",
+                )
+                .into(),
+            );
+        }
+        parts.join("\n")
+    }
+}
+
+pub(crate) struct CommandStrings {
+    pub groups: [&'static str; 10],
+    pub arguments: &'static str,
+    pub search: &'static str,
+    pub empty: &'static str,
+    pub navigation: &'static str,
+    pub arg_keys: &'static str,
+    pub suggest: &'static str,
+    pub bad_args: &'static str,
+    pub search_help: &'static str,
+    pub checkpoint: &'static str,
+    pub all_changes: &'static str,
+    pub tracked: &'static str,
+    pub btw_title: &'static str,
+    pub btw_usage: &'static str,
+    pub btw_loading: &'static str,
+    pub btw_close: &'static str,
+    pub failed: &'static str,
+    pub timeout: &'static str,
+    pub truncated: &'static str,
+    pub approval: &'static str,
+}
+
+impl Lang {
+    pub(crate) fn commands(self) -> CommandStrings {
+        match self {
+            Self::En => CommandStrings {
+                groups: [
+                    "All",
+                    "Task",
+                    "Session",
+                    "Files",
+                    "Model",
+                    "Tools",
+                    "Git",
+                    "General",
+                    "Templates",
+                    "External",
+                ],
+                arguments: "Arguments",
+                search: "Search",
+                empty: "No matches · Ctrl+U clears the search",
+                navigation: "Type to filter · ←→ category · ↑↓ select · Enter/Tab insert · Esc close",
+                arg_keys: "↑↓ select · Enter/Tab insert · Esc cancel",
+                suggest: "Did you mean /{}?",
+                bad_args: "Invalid arguments · {}",
+                search_help: "Use /help to search commands.",
+                checkpoint: "Saved checkpoint",
+                all_changes: "All tracked files in the last editing task",
+                tracked: "File from the last editing task",
+                btw_title: "Side question · {} recent messages · not saved",
+                btw_usage: "/btw [--no-context] <question> · up to 8 KiB",
+                btw_loading: "Answering · Esc cancels this question",
+                btw_close: "↑↓ PgUp/PgDn scroll · Esc close",
+                failed: "No answer available. Check your connection or model settings.",
+                timeout: "Side question timed out.",
+                truncated: "Answer truncated",
+                approval: "The main task needs approval · Esc to return",
+            },
+            Self::Zh => CommandStrings {
+                groups: [
+                    "全部",
+                    "任务",
+                    "会话",
+                    "文件",
+                    "模型",
+                    "工具",
+                    "Git",
+                    "通用",
+                    "模板",
+                    "外部代理",
+                ],
+                arguments: "参数补全",
+                search: "搜索",
+                empty: "没有匹配项，按 Ctrl+U 清空搜索",
+                navigation: "输入搜索 · ←→ 分类 · ↑↓ 选择 · Enter/Tab 填入 · Esc 关闭",
+                arg_keys: "↑↓ 选择 · Enter/Tab 填入 · Esc 取消",
+                suggest: "是否想用 /{}？",
+                bad_args: "参数错误 · {}",
+                search_help: "输入 /help 搜索命令。",
+                checkpoint: "已保存的检查点",
+                all_changes: "最近一次编辑任务的全部文件",
+                tracked: "最近编辑任务中的文件",
+                btw_title: "临时问答 · 引用最近 {} 条消息 · 不写入会话",
+                btw_usage: "用法 /btw [--no-context] <问题>，问题最多 8 KiB",
+                btw_loading: "正在回答 · Esc 仅取消本次临时问答",
+                btw_close: "↑↓ PgUp/PgDn 滚动 · Esc 关闭",
+                failed: "未取得回答，请检查网络或模型设置。",
+                timeout: "临时问答超时。",
+                truncated: "回答已截断",
+                approval: "主任务等待审批 · 按 Esc 返回",
+            },
+        }
+    }
+}
+
+pub(crate) struct LifecycleStrings {
+    pub idle: &'static str,
+    pub limit: &'static str,
+    pub run_limit: &'static str,
+    pub chain_limit: &'static str,
+    pub waiting: &'static str,
+    pub todo_usage: &'static str,
+    pub usage: &'static str,
+    pub invalid: &'static str,
+    pub retained: &'static str,
+    pub no_todos: &'static str,
+}
+impl Lang {
+    pub(crate) fn lifecycle(self) -> LifecycleStrings {
+        match self {
+            Self::En => LifecycleStrings {
+                idle: "No current task",
+                limit: "Token budget",
+                run_limit: "Run turn limit",
+                chain_limit: "Continuation cap",
+                waiting: "Stopping current work… waiting for the checkpoint.",
+                todo_usage: "/todo add <text> · edit <id> <text> · done <id> · remove <id>",
+                usage: "/progress · /pause · /stop · /todo",
+                invalid: "Task change rejected",
+                retained: "Unsent instructions moved back to the draft.",
+                no_todos: "No todos left.",
+            },
+            Self::Zh => LifecycleStrings {
+                idle: "暂无任务",
+                limit: "Token 预算",
+                run_limit: "单次轮次上限",
+                chain_limit: "接力轮次上限",
+                waiting: "正在停止当前操作，等待进度保存。",
+                todo_usage: "/todo add <内容> · edit <编号> <内容> · done <编号> · remove <编号>",
+                usage: "/progress · /pause · /stop · /todo",
+                invalid: "任务调整失败",
+                retained: "未发送的补充指令已放回草稿。",
+                no_todos: "待办清单已空。",
+            },
+        }
+    }
+}
+
+pub(crate) struct VerificationStrings {
+    pub passed: &'static str,
+    pub failed: &'static str,
+    pub unverified: &'static str,
+    pub blocked: &'static str,
+    pub interrupted: &'static str,
+    pub running: &'static str,
+    pub approve: &'static str,
+    pub files: &'static str,
+    pub repair: &'static str,
+    pub empty: &'static str,
+    pub on: &'static str,
+    pub off: &'static str,
+    pub plan: &'static str,
+    pub usage: &'static str,
+}
+
+impl Lang {
+    pub(crate) fn verification(self) -> VerificationStrings {
+        match self {
+            Self::En => VerificationStrings {
+                passed: "Verification passed",
+                failed: "Verification failed",
+                unverified: "Not verified",
+                blocked: "Verification needs attention",
+                interrupted: "Verification interrupted",
+                running: "Verifying · Esc cancel",
+                approve: "y allow this check · n deny · Esc cancel",
+                files: "Files changed {}",
+                repair: "Repair {}/{} · sending failure diagnostics to the model",
+                empty: "No verification report in this session.",
+                on: "Automatic verification on",
+                off: "Automatic verification off",
+                plan: "Leave plan mode with /plan off before running checks.",
+                usage: "Use /verify [plan|scope|affected|last|history|compare|budget|on|off].",
+            },
+            Self::Zh => VerificationStrings {
+                passed: "验证通过",
+                failed: "验证失败",
+                unverified: "尚未验证",
+                blocked: "验证待处理",
+                interrupted: "验证已中断",
+                running: "正在验证 · Esc 取消",
+                approve: "y 允许本项检查 · n 拒绝 · Esc 取消",
+                files: "变更 {} 个文件",
+                repair: "自动修复 {}/{} · 将失败诊断交给模型",
+                empty: "当前会话暂无验证报告。",
+                on: "自动验证已开启",
+                off: "自动验证已关闭",
+                plan: "请先用 /plan off 退出计划模式再执行验证。",
+                usage: "用法 /verify [plan|scope|affected|last|history|compare|budget|on|off]。",
+            },
+        }
+    }
+}
+
+/// Local workspace review and explicit undo. These strings never enter a model request.
+pub(crate) struct ChangeStrings {
+    pub title: &'static str,
+    pub undo: &'static str,
+    pub restore: &'static str,
+    pub created: &'static str,
+    pub remove: &'static str,
+    pub edited: &'static str,
+    pub conflict: &'static str,
+    pub expired: &'static str,
+    pub empty: &'static str,
+    pub unavailable: &'static str,
+    pub review_keys: &'static str,
+    pub confirm_keys: &'static str,
+    pub blocked_keys: &'static str,
+    pub plan: &'static str,
+    pub saved: &'static str,
+    pub marks: &'static str,
+    pub no_marks: &'static str,
+    pub done: &'static str,
+    pub error: &'static str,
+    pub hint: &'static str,
+    pub usage: &'static str,
+}
+
+impl Lang {
+    pub(crate) fn changes(self) -> ChangeStrings {
+        match self {
+            Self::En => ChangeStrings {
+                title: "Task changes · Files {}",
+                undo: "Undo · Files {} · Removals {}",
+                restore: "Restore {} · Files {} · Removals {}",
+                created: "Created",
+                remove: "Remove",
+                edited: "Modified",
+                conflict: "Conflict · files changed outside Baiji. Restore blocked.",
+                expired: "History limit reached. Full restore unavailable.",
+                empty: "No matching write or edit operations in this task.",
+                unavailable: "Change tracking is unavailable in this client.",
+                review_keys: "↑↓ file · PgUp/PgDn scroll · u undo file · Esc close",
+                confirm_keys: "↑↓ file · PgUp/PgDn scroll · y confirm all · n/Esc cancel",
+                blocked_keys: "↑↓ file · PgUp/PgDn scroll · Esc close",
+                plan: "Undo and restore are disabled in plan mode. Leave it with /plan off.",
+                saved: "Checkpoint {} saved in this session. Use /restore {} to review later edits.",
+                marks: "Checkpoints · {}",
+                no_marks: "No checkpoints. Use /checkpoint [name] before a task.",
+                done: "Files restored {} · /changes to review remaining edits",
+                error: "Workspace changes · {}",
+                hint: "Files changed {} · /changes review · /undo revert last edit",
+                usage: "/changes [history|task-id|op ID] · /undo [path|all|task ID|op ID|hunk ID N] · /redo · /checkpoint [name|list|storage|persist on/off|limit MiB|drop name] · /restore <name>",
+            },
+            Self::Zh => ChangeStrings {
+                title: "任务变更 · {} 个文件",
+                undo: "撤销 · {} 个文件 · 将删除 {} 个新文件",
+                restore: "恢复 {} · {} 个文件 · 将删除 {} 个新文件",
+                created: "新增",
+                remove: "删除",
+                edited: "修改",
+                conflict: "存在外部改动或路径冲突，已阻止恢复。",
+                expired: "历史记录达到上限，无法完整恢复。",
+                empty: "本次任务没有匹配的 write 或 edit 变更。",
+                unavailable: "当前客户端没有启用文件变更记录。",
+                review_keys: "↑↓ 选文件 · PgUp/PgDn 滚动 · u 撤销此文件 · Esc 关闭",
+                confirm_keys: "↑↓ 选文件 · PgUp/PgDn 滚动 · y 确认全部 · n/Esc 取消",
+                blocked_keys: "↑↓ 选文件 · PgUp/PgDn 滚动 · Esc 关闭",
+                plan: "计划模式下禁止撤销或恢复，使用 /plan off 退出计划模式。",
+                saved: "已保存会话检查点 {}，可用 /restore {} 预览此后的变更。",
+                marks: "检查点 · {}",
+                no_marks: "暂无检查点，可在任务开始前使用 /checkpoint [名称] 创建。",
+                done: "已恢复 {} 个文件，使用 /changes 查看剩余变更。",
+                error: "文件变更 · {}",
+                hint: "write/edit 涉及 {} 个文件 · /changes 审查 · /undo 撤销最近一次编辑",
+                usage: "/changes [history|任务号|op 操作号] · /undo [路径|all|task 任务号|op 操作号|hunk 操作号 块号] · /redo · /checkpoint [名称|list|storage|persist on/off|limit MiB|drop 名称] · /restore <名称>",
+            },
         }
     }
 }
@@ -136,6 +557,14 @@ pub struct Strings {
     pub lang: Lang,
     // ---- 输入框 ----
     pub input_placeholder: &'static str,
+    pub refs_title: &'static str,
+    pub refs_paths: &'static str,
+    pub refs_loading: &'static str,
+    pub refs_keys: &'static str,
+    pub refs_truncated: &'static str,
+    pub refs_empty: &'static str,
+    pub refs_error: &'static str,
+    pub refs_busy: &'static str,
     pub input_running_title: &'static str,
     pub input_plan_title: &'static str,
     pub input_plan_await_title: &'static str,
@@ -170,8 +599,12 @@ pub struct Strings {
     pub confirm_title: &'static str,
     /// "⚠ Run tool {name}"
     pub confirm_warn_tpl: &'static str,
-    /// "… {n} lines hidden (window too small); press n if unsure"
+    /// 当前显示的行号范围和总数
     pub confirm_hidden_tpl: &'static str,
+    pub file_proposed: &'static str,
+    pub file_create: &'static str,
+    pub file_overwrite: &'static str,
+    pub file_edit: &'static str,
     pub confirm_keys: &'static str,
     /// 后台 bash 的确认附注："runs in background (no timeout)"
     pub confirm_bg_note: &'static str,
@@ -187,6 +620,17 @@ pub struct Strings {
     pub diff_failed: &'static str,
     // ---- 会话选择器 ----
     pub picker_title: &'static str,
+    pub picker_archived: &'static str,
+    pub picker_all: &'static str,
+    pub picker_project: &'static str,
+    pub picker_keys: &'static str,
+    pub picker_rename: &'static str,
+    pub picker_search: &'static str,
+    pub picker_searching: &'static str,
+    pub picker_export: &'static str,
+    pub picker_exported: &'static str,
+    pub picker_summary: &'static str,
+    pub picker_empty: &'static str,
     pub picker_no_title: &'static str,
     // ---- 子代理面板 ----
     pub subagents_title: &'static str,
@@ -219,6 +663,7 @@ pub struct Strings {
     pub plan_on: &'static str,
     pub plan_off: &'static str,
     pub plan_awaiting: &'static str,
+    pub plan_not_ready: &'static str,
     /// "⏩ executing plan: {prompt}"
     pub plan_execute_tpl: &'static str,
     pub plan_confirm_cancelled: &'static str,
@@ -227,11 +672,9 @@ pub struct Strings {
     pub plan_on_label: &'static str,
     pub plan_off_label: &'static str,
     // ---- 命令输出 ----
-    /// "Commands (ghost hint while typing /, Tab accepts): {list}"
+    /// "Commands · {group}"
     pub cmd_help_tpl: &'static str,
-    /// "prompt templates: {list}"
-    pub cmd_templates_tpl: &'static str,
-    /// "unknown command /{cmd} (available: {list} · Tab completes)"
+    /// "Unknown command /{cmd} · {hint}"
     pub cmd_unknown_tpl: &'static str,
     pub cmd_blocked_config: &'static str,
     pub cmd_blocked_running: &'static str,
@@ -293,8 +736,9 @@ pub struct Strings {
     pub cmd_spec_approved_tpl: &'static str,
     pub cmd_spec_already_approved: &'static str,
     /// "the spec has no '- [ ] task' lines yet — draft them first (/spec show)"
-    pub cmd_spec_complete: &'static str,
     pub cmd_spec_no_tasks: &'static str,
+    pub cmd_spec_complete: &'static str,
+    pub cmd_spec_read_only: &'static str,
     /// "✗ spec approve failed: {err}"
     pub cmd_spec_approve_fail_tpl: &'static str,
     /// "spec:\n{head}"
@@ -323,7 +767,6 @@ pub struct Strings {
     pub cmd_applied_tpl: &'static str,
     /// "usage: /{name} `<task>` (delegate to the external {name} agent CLI)"
     pub cmd_external_usage_tpl: &'static str,
-    pub cmd_btw_stub: &'static str,
     // ---- 外部 agent ----
     /// "Delegate a task to the external {name} agent: /{name} `<task>`"
     pub external_usage_tpl: &'static str,
@@ -375,14 +818,22 @@ impl Strings {
     pub fn en() -> Self {
         Self {
             lang: Lang::En,
-            input_placeholder: "Type a message; / for commands…",
+            input_placeholder: "Message · / commands · @path + Tab for files…",
+            refs_title: "Review {} references · ~{} tokens",
+            refs_paths: "↑↓ choose · Space mark · Tab insert · Esc cancel",
+            refs_loading: "Reading references… Esc cancel",
+            refs_keys: "y send once · Esc edit · ←→ pick · p pin · d drop · x exclude · c context",
+            refs_truncated: "truncated",
+            refs_empty: "No matching paths. Use a project-relative path.",
+            refs_error: "Cannot attach {}. Check the path or use @@ for literal text.",
+            refs_busy: "Finish or cancel the current run before attaching files. Draft kept.",
             input_running_title: " Esc to cancel · typing steers ",
             input_plan_title: " ⏸ Plan mode (read-only) · /plan off exits ",
-            input_plan_await_title: " ⏸ Plan ready: Enter executes · typing refines ",
+            input_plan_await_title: " ⏸ /plan approve to execute · Esc to dismiss ",
             input_paste_placeholder_tpl: "[pasted {} lines]",
             input_send_hint: "⏎ send",
             steering_resubmit: "↻ sending the messages typed during the run as the next prompt",
-            cmd_help_keys: "Keys: Enter send · Shift+Enter / Alt+Enter / Ctrl+J / trailing \\ newline · ←→ Home/End Ctrl+A/E/U/K/W edit · ↑↓ history (Alt+↑ keeps the draft) · Shift+↑↓ PgUp/PgDn scroll · Ctrl+End bottom · Esc cancel run / clear draft / quit",
+            cmd_help_keys: "Keys: @path Tab complete · Enter review references · y send · Enter send · Shift+Enter / Alt+Enter / Ctrl+J / trailing \\ newline · ←→ Home/End Ctrl+A/E/U/K/W edit · ↑↓ history (Alt+↑ keeps the draft) · Shift+↑↓ PgUp/PgDn scroll · Ctrl+End bottom · Esc cancel run / clear draft / quit",
             status_ready: "ready",
             status_plan_readonly: "plan·RO",
             status_plan_await: "plan·go?",
@@ -391,12 +842,16 @@ impl Strings {
             status_session_tpl: "session {}",
             welcome_tagline: "terminal AI coding agent",
             welcome_hint1: "Enter send · Shift+Enter newline · typing during a run steers · Esc cancel",
-            welcome_hint2: "↑↓ history · PgUp/PgDn scroll · Ctrl+O sessions · /help · Ctrl+C quit",
+            welcome_hint2: "↑↓ history · PgUp/PgDn scroll · Ctrl+O sessions · F1 /help · Ctrl+C quit",
             todo_title: "Todos",
             todo_overflow_tpl: "… +{} more",
             confirm_title: " Confirm execution? ",
             confirm_warn_tpl: "⚠ Run tool {}",
-            confirm_hidden_tpl: "… {} more lines hidden (window too small); press n if unsure",
+            confirm_hidden_tpl: "↑↓ PgUp/PgDn · {}–{} / {}",
+            file_create: "Create · {} B",
+            file_proposed: "Proposed content",
+            file_overwrite: "Overwrite existing file · {} → {} B",
+            file_edit: "Edit · {} replacements · {} → {} B",
             confirm_keys: "y=allow  a=allow all this run  n=deny",
             confirm_bg_note: "runs in background (no timeout)",
             confirm_reason_title: "⚠ Irreversible — always asks (a = allow once):",
@@ -404,7 +859,18 @@ impl Strings {
             tool_edits_tpl: "({} edits)",
             diff_more_tpl: "… {} more changes …",
             diff_failed: "✗ not applied",
-            picker_title: " Sessions (Enter=switch b=fork Esc=close) ",
+            picker_title: "Sessions",
+            picker_archived: "Archive",
+            picker_all: "all projects",
+            picker_project: "this project",
+            picker_keys: "Enter open · / search · a projects · r rename · f star · F starred · p pin · x archive/restore · v archives · s summary · e export · b fork current · Esc close",
+            picker_rename: "Rename (Enter save, Esc cancel)",
+            picker_search: "Search (Enter apply, clear to reset)",
+            picker_searching: "Searching… Esc cancels",
+            picker_export: "Export to .md or .json (Enter save, Esc cancel)",
+            picker_exported: "Exported {} messages",
+            picker_summary: "{} questions · {} tools · {}/{} tasks done\nFirst question  {}\nLatest answer  {}",
+            picker_empty: "No sessions match these filters",
             picker_no_title: "(untitled)",
             subagents_title: " Subagents (↑↓ select · r reload · Esc close) ",
             subagents_inherit: "inherit",
@@ -425,15 +891,15 @@ impl Strings {
             auto_continue_tpl: "⏩ auto-continue ({}/{}): todos open, continuing (Esc stops)",
             plan_on: "⏸ plan mode ON (read-only) — write/edit/bash disabled; /plan off exits",
             plan_off: "▶ plan mode OFF, full tools restored",
-            plan_awaiting: "⏸ plan ready — empty Enter exits plan mode and executes · type to refine · /plan off to just exit",
+            plan_awaiting: "⏸ Review the steps, then use /plan approve to execute. Type to refine or press Esc to dismiss.",
+            plan_not_ready: "No plan is ready for approval. Ask for a ## Plan heading with numbered steps.",
             plan_execute_tpl: "⏩ executing the plan: {}",
             plan_confirm_cancelled: "approval cancelled (still in plan mode)",
             plan_steering_tpl: "(steering·plan) {}",
             plan_on_label: "on (read-only)",
             plan_off_label: "off",
-            cmd_help_tpl: "Commands (ghost hint after /, Tab accepts): {}",
-            cmd_templates_tpl: "prompt templates: {}",
-            cmd_unknown_tpl: "unknown command /{} (available: {} · Tab completes)",
+            cmd_help_tpl: "Commands · {}",
+            cmd_unknown_tpl: "Unknown command /{} · {}",
             cmd_blocked_config: "cannot change config while running — wait or press Esc",
             cmd_blocked_running: "cannot do this while running — press Esc first",
             cmd_fork_usage: "usage: /fork or /fork <turns-to-rewind>",
@@ -466,9 +932,10 @@ impl Strings {
             cmd_thinking_usage: "usage: /thinking <minimal|low|medium|high|off>",
             cmd_config_save_fail_tpl: "✗ failed to save config: {}",
             cmd_spec_usage: "usage: /spec <feature> | /spec approve | /spec show | /spec list | /spec done | /spec off",
-            cmd_spec_approved_tpl: "Spec '{}' approved. Tasks added to the todo list. Starting implementation.",
-            cmd_spec_already_approved: "This spec has already been approved. Task progress is unchanged.",
+            cmd_spec_approved_tpl: "Spec '{}' approved. Tasks merged with existing progress. Starting implementation.",
             cmd_spec_complete: "These tasks are already complete. Nothing was started.",
+            cmd_spec_read_only: "Use /plan off before drafting or approving a spec.",
+            cmd_spec_already_approved: "This spec has already been approved. Task progress is unchanged.",
             cmd_spec_no_tasks: "the spec has no '- [ ] task' lines yet — draft them first (/spec show)",
             cmd_spec_approve_fail_tpl: "✗ spec approve failed: {}",
             cmd_spec_show_tpl: "spec:\n{}",
@@ -486,7 +953,6 @@ impl Strings {
             cmd_custom_url_vendor: "Custom base_url in use. Change vendor and base_url together in ~/.baiji/config.json.",
             cmd_applied_tpl: "✓ config applied: {} · endpoint={} · model={} (written to config)",
             cmd_external_usage_tpl: "usage: /{} <task> (delegates to the external {} agent CLI)",
-            cmd_btw_stub: "side-channel questions are not implemented yet (planned: one-off Q&A outside session history)",
             external_usage_tpl: "Delegate a task to the external {} agent: /{} <task>",
             external_interrupted: "[cancelled] external agent interrupted by the user",
             busy_picker: "cannot open the session picker while running — press Esc first",
@@ -511,14 +977,22 @@ impl Strings {
     pub fn zh() -> Self {
         Self {
             lang: Lang::Zh,
-            input_placeholder: "输入消息，/ 开头为命令…",
+            input_placeholder: "输入消息 · / 命令 · @路径 + Tab 引用文件…",
+            refs_title: "预览 {} 项引用 · 约 {} tokens",
+            refs_paths: "↑↓ 选择 · 空格多选 · Tab 插入 · Esc 取消",
+            refs_loading: "正在读取引用… Esc 取消",
+            refs_keys: "y 发送 · Esc 编辑 · ←→ 选择 · p 固定 · d 移除 · x 排除 · c 用量",
+            refs_truncated: "已截断",
+            refs_empty: "没有匹配的路径，请使用项目内相对路径。",
+            refs_error: "无法引用 {}。请检查路径，或用 @@ 保留普通文本。",
+            refs_busy: "本轮结束或取消后才能添加引用，已保留草稿。",
             input_running_title: " Esc 取消 · 输入即 steering ",
             input_plan_title: " ⏸ 计划模式（只读） · /plan off 退出 ",
-            input_plan_await_title: " ⏸ 计划待批准：空回车=开始执行 · 输入=继续改计划 ",
+            input_plan_await_title: " ⏸ /plan approve 执行计划 · Esc 取消审批 ",
             input_paste_placeholder_tpl: "[已粘贴 {} 行]",
             input_send_hint: "⏎ 发送",
             steering_resubmit: "↻ 运行期间输入的消息作为下一条提问发送",
-            cmd_help_keys: "按键：Enter 发送 · Shift+Enter / Alt+Enter / Ctrl+J / 行尾 \\ 换行 · ←→ Home/End Ctrl+A/E/U/K/W 编辑 · ↑↓ 历史（Alt+↑ 保留草稿） · Shift+↑↓ PgUp/PgDn 滚动 · Ctrl+End 回底 · Esc 取消运行/清空草稿/退出",
+            cmd_help_keys: "按键：@路径 Tab 补全 · Enter 预览引用 · y 确认 · Enter 发送 · Shift+Enter / Alt+Enter / Ctrl+J / 行尾 \\ 换行 · ←→ Home/End Ctrl+A/E/U/K/W 编辑 · ↑↓ 历史（Alt+↑ 保留草稿） · Shift+↑↓ PgUp/PgDn 滚动 · Ctrl+End 回底 · Esc 取消运行/清空草稿/退出",
             status_ready: "就绪",
             status_plan_readonly: "计划·只读",
             status_plan_await: "计划·待执行",
@@ -527,12 +1001,16 @@ impl Strings {
             status_session_tpl: "session {}",
             welcome_tagline: "terminal AI coding agent · 终端 AI 编程助手",
             welcome_hint1: "Enter 发送 · Shift+Enter 换行 · 运行中输入为 steering · Esc 取消",
-            welcome_hint2: "↑↓ 历史 · PgUp/PgDn 滚动 · Ctrl+O 会话 · /help 帮助 · Ctrl+C 退出",
+            welcome_hint2: "↑↓ 历史 · PgUp/PgDn 滚动 · Ctrl+O 会话 · F1 /help 帮助 · Ctrl+C 退出",
             todo_title: "任务清单",
             todo_overflow_tpl: "… 还有 {} 项",
             confirm_title: " 确认执行? ",
             confirm_warn_tpl: "⚠ 执行工具 {}",
-            confirm_hidden_tpl: "… 还有 {} 行未显示（窗口太小）；不确定请按 n 拒绝",
+            confirm_hidden_tpl: "↑↓ 翻阅 PgUp/PgDn · {}–{} / {}",
+            file_create: "新建文件 · {} 字节",
+            file_proposed: "拟写入内容",
+            file_overwrite: "覆盖已有文件 · {} → {} 字节",
+            file_edit: "编辑文件 · 替换 {} 处 · {} → {} 字节",
             confirm_keys: "y=允许  a=本次全部允许  n=拒绝",
             confirm_bg_note: "后台运行（无超时）",
             confirm_reason_title: "⚠ 不可逆操作——每次都会确认（a 仅本次允许）：",
@@ -540,7 +1018,18 @@ impl Strings {
             tool_edits_tpl: "({} 处修改)",
             diff_more_tpl: "… 另有 {} 处改动 …",
             diff_failed: "✗ 未应用",
-            picker_title: " 会话 (Enter=切换 b=分叉 Esc=关闭) ",
+            picker_title: "会话",
+            picker_archived: "归档",
+            picker_all: "全部项目",
+            picker_project: "当前项目",
+            picker_keys: "Enter 打开 · / 搜索 · a 切换项目 · r 改名 · f 收藏 · F 只看收藏 · p 置顶 · x 归档/还原 · v 查看归档 · s 摘要 · e 导出 · b 分叉当前会话 · Esc 关闭",
+            picker_rename: "重命名（Enter 保存，Esc 取消）",
+            picker_search: "搜索（Enter 应用，清空重置）",
+            picker_searching: "搜索中… Esc 取消",
+            picker_export: "导出到 .md 或 .json（Enter 保存，Esc 取消）",
+            picker_exported: "已导出 {} 条消息",
+            picker_summary: "提问 {} · 工具 {} · 已完成待办 {}/{}\n首问  {}\n最近回答  {}",
+            picker_empty: "没有符合条件的会话",
             picker_no_title: "(无标题)",
             subagents_title: " Subagents (↑↓ 选择 · r 热重载 · Esc 关闭) ",
             subagents_inherit: "继承",
@@ -561,15 +1050,15 @@ impl Strings {
             auto_continue_tpl: "⏩ 自动接力（轮次 {}/{}）：todo 未完成，继续任务（Esc 可停）",
             plan_on: "⏸ 计划模式已开启（只读）— 写/编辑/bash 被禁用；/plan off 退出",
             plan_off: "▶ 计划模式已关闭，恢复完整工具",
-            plan_awaiting: "⏸ 计划已给出 — 空回车退出计划模式并开始执行 · 或直接输入继续修改计划 · /plan off 仅退出",
+            plan_awaiting: "⏸ 审阅后用 /plan approve 执行，输入新要求可修改计划，Esc 取消审批。",
+            plan_not_ready: "当前没有待批准的计划。请让模型在“## 计划”标题下列出编号步骤。",
             plan_execute_tpl: "⏩ 执行计划：{}",
             plan_confirm_cancelled: "已取消执行确认（仍处于计划模式）",
             plan_steering_tpl: "（steering·规划）{}",
             plan_on_label: "开启（只读）",
             plan_off_label: "关闭",
-            cmd_help_tpl: "命令（输入 / 后输入框灰色提示补全，Tab 接受）：{}",
-            cmd_templates_tpl: "prompt 模板：{}",
-            cmd_unknown_tpl: "未知命令 /{}（可用: {} · Tab 可补全）",
+            cmd_help_tpl: "命令 · {}",
+            cmd_unknown_tpl: "未知命令 /{} · {}",
             cmd_blocked_config: "运行中不可修改配置，请先等待或 Esc 取消",
             cmd_blocked_running: "运行中无法操作，先按 Esc 取消",
             cmd_fork_usage: "用法：/fork 或 /fork <回退轮数>",
@@ -602,9 +1091,10 @@ impl Strings {
             cmd_thinking_usage: "用法：/thinking <minimal|low|medium|high|off>",
             cmd_config_save_fail_tpl: "✗ 配置保存失败: {}",
             cmd_spec_usage: "用法：/spec <特性描述> | /spec approve | /spec show | /spec list | /spec done | /spec off",
-            cmd_spec_approved_tpl: "规格「{}」已批准，任务已加入待办清单，开始实施。",
-            cmd_spec_already_approved: "该规格已批准，原有任务进度保持不变。",
+            cmd_spec_approved_tpl: "规格「{}」已批准，待办已合并并保留原有进度，开始实施。",
             cmd_spec_complete: "这些任务已全部完成，未启动实施。",
+            cmd_spec_read_only: "请先用 /plan off 退出只读模式，再起草或批准规格。",
+            cmd_spec_already_approved: "该规格已批准，原有任务进度保持不变。",
             cmd_spec_no_tasks: "spec 中还没有 '- [ ] task' 任务行 — 请先起草（/spec show 查看）",
             cmd_spec_approve_fail_tpl: "✗ spec 批准失败: {}",
             cmd_spec_show_tpl: "spec 内容：\n{}",
@@ -622,7 +1112,6 @@ impl Strings {
             cmd_custom_url_vendor: "正在使用自定义地址，请在 ~/.baiji/config.json 中一起调整 vendor 和 base_url。",
             cmd_applied_tpl: "✓ 配置已生效：{} · endpoint={} · model={}（已写入配置文件）",
             cmd_external_usage_tpl: "用法：/{} <任务描述>（委托给外部 {} agent CLI）",
-            cmd_btw_stub: "旁路提问尚未实现（规划中：不写入当前会话历史的一次性问答）",
             external_usage_tpl: "委托任务给外部 {} agent：/{} <任务描述>",
             external_interrupted: "[已取消] 外部 agent 被用户中断",
             busy_picker: "运行中无法打开会话选择器，先按 Esc 取消",
@@ -642,6 +1131,172 @@ impl Strings {
             wizard_api_endpoint_tpl: "api — 默认端点（按量付费）· {}",
             wizard_models_error_tpl: "模型列表获取失败：{}",
         }
+    }
+}
+
+impl Lang {
+    pub(crate) fn refs_removed(self) -> &'static str {
+        match self {
+            Self::En => {
+                "All attachments removed. y sends the original text, including any @paths. Esc returns to editing."
+            }
+            Self::Zh => "附件已全部移除。按 y 仅发送原始文字（仍含原有 @路径），Esc 返回编辑。",
+        }
+    }
+
+    pub(crate) fn context_usage(self) -> &'static str {
+        match self {
+            Self::En => "/context · /context pin|unpin|exclude|include @path",
+            Self::Zh => "/context · /context pin|unpin|exclude|include @路径",
+        }
+    }
+
+    pub(crate) fn context_title(self) -> &'static str {
+        match self {
+            Self::En => "Context · token estimates",
+            Self::Zh => "上下文 · Token 估算",
+        }
+    }
+
+    pub(crate) fn context_close(self, review: bool) -> &'static str {
+        match (self, review) {
+            (Self::En, true) => "c back to review · Esc edit",
+            (Self::Zh, true) => "c 返回预览 · Esc 编辑草稿",
+            (Self::En, false) => "↑↓ PgUp/PgDn scroll · Esc close",
+            (Self::Zh, false) => "↑↓ PgUp/PgDn 滚动 · Esc 关闭",
+        }
+    }
+
+    pub(crate) fn context_summary(
+        self,
+        report: Option<baiji_harness::ContextReport>,
+        cost: Option<usize>,
+        rules: &baiji_app::references::Selection,
+        observed: u64,
+        saved: u64,
+    ) -> String {
+        let t = |en: &'static str, zh: &'static str| if self == Self::En { en } else { zh };
+        let mut rows = vec![];
+        let number = |n: Option<usize>| n.map_or_else(|| "—".to_owned(), |v| v.to_string());
+        if let Some(r) = report {
+            let total = number(cost.map(|n| r.total(n)));
+            let remaining = number(cost.and_then(|n| r.remaining(n)));
+            let budget = number((r.budget > 0).then_some(r.budget));
+            rows.push(format!(
+                "{} {total} / {budget}    {} {remaining}",
+                t("Estimated input / run budget", "预计输入 / 运行预算"),
+                t("Available", "可用")
+            ));
+            if let Some(cost) = cost
+                && r.budget > 0
+            {
+                let blocks = (r.total(cost).saturating_mul(28) / r.budget).min(28);
+                rows.push(format!(
+                    "{}{}   {} {}",
+                    "█".repeat(blocks),
+                    "░".repeat(28 - blocks),
+                    t("Output reserve", "输出预留"),
+                    r.output_reserve
+                ));
+            }
+            rows.push(String::new());
+            for (label, tokens) in [
+                (t("System prompt", "系统提示"), r.system),
+                (t("Project instructions", "项目指令"), r.project),
+                (t("Tool definitions", "工具定义"), r.schemas),
+                (t("Chat and tool calls", "历史对话与工具调用"), r.history),
+                (t("Tool results", "工具结果"), r.results),
+            ] {
+                rows.push(format!("  {tokens:>8}   {label}"));
+            }
+        } else {
+            rows.push(
+                t(
+                    "Session busy. Reopen after the run for the full breakdown.",
+                    "会话忙，运行结束后重新打开可查看完整构成。",
+                )
+                .into(),
+            );
+        }
+        rows.push(format!(
+            "  {:>8}   {}",
+            number(cost),
+            t("Attachments", "附件")
+        ));
+        if cost.is_none() {
+            rows.push(
+                t(
+                    "Pinned files unavailable. Check paths or limits and unpin as needed.",
+                    "固定项读取失败，请检查路径、容量限制或取消固定。",
+                )
+                .into(),
+            );
+        }
+        if let Some(r) = report {
+            rows.push(
+                t(
+                    "Excludes unsent message text. Provider usage may differ.",
+                    "未计入待发送的消息正文。实际用量以供应商为准。",
+                )
+                .into(),
+            );
+            rows.push(String::new());
+            if let Some(threshold) = r.compact_at {
+                let load = number(cost.map(|n| r.compaction_load.saturating_add(n)));
+                rows.push(format!(
+                    "{} {load} / {threshold}   {} {}",
+                    t("Compaction load / threshold", "压缩计量 / 阈值"),
+                    t("Keep recent turns", "保留最近轮次"),
+                    r.keep_turns
+                ));
+            } else {
+                rows.push(t("Automatic pre-run compaction off", "运行前自动压缩已关闭").into());
+            }
+            rows.push(format!(
+                "{} {}   {} {}",
+                t("Summaries", "历史摘要"),
+                r.summaries,
+                t("Stubbed results", "已折叠工具结果"),
+                r.stubs
+            ));
+        }
+        rows.push(format!(
+            "{} {}   {} ~{saved}",
+            t("Last provider usage", "上次上报用量"),
+            number((observed > 0).then_some(observed as usize)),
+            t("Tool compression saved", "工具压缩节省")
+        ));
+        for (label, items) in [
+            (t("Pinned", "固定"), rules.pins().to_vec()),
+            (
+                t("Excluded", "排除"),
+                rules
+                    .exclusions()
+                    .iter()
+                    .map(|p| baiji_app::references::mention(&p.to_string_lossy()))
+                    .collect(),
+            ),
+            (
+                t("Recent", "最近引用"),
+                rules
+                    .recent()
+                    .iter()
+                    .map(|p| baiji_app::references::mention(p))
+                    .collect(),
+            ),
+        ] {
+            rows.push(format!("\n{label} ({})", items.len()));
+            rows.extend(items.into_iter().map(|item| format!("  {item}")));
+        }
+        rows.push(format!("\n{}", self.context_usage()));
+        rows.push(
+            t(
+                "Session only. Exclusions apply to attachments, not tools.",
+                "仅当前会话生效。排除规则只作用于附件，不限制工具读取。",
+            )
+            .into(),
+        );
+        rows.join("\n")
     }
 }
 
