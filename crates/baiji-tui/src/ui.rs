@@ -11,6 +11,8 @@
 mod advice;
 mod commands;
 mod git;
+mod preferences;
+mod profiles;
 mod references;
 use crate::app::{App, ChatLine, ConfirmBody};
 use crate::i18n::{Lang, Strings};
@@ -105,6 +107,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     // Keep keyboard focus in a live search or side panel. Announce a pending
     // approval there so typed search text cannot accidentally grant it.
+    if app.profiles.is_some() {
+        profiles::draw(frame, app);
+        return;
+    }
+    if app.preferences.is_some() {
+        preferences::draw(frame, app);
+        return;
+    }
     if app.advice.is_some() {
         advice::draw(frame, app);
     } else if app.git.panel.is_some() {

@@ -817,15 +817,24 @@ fn test_slash_hints_filtering() {
     // "/" → 全部命令
     let all = slash_hints("/", crate::i18n::Lang::Zh).unwrap();
     assert_eq!(all.len(), SLASH_COMMANDS.len());
-    // 前缀过滤
-    let hints = slash_hints("/m", crate::i18n::Lang::Zh).unwrap();
-    assert_eq!(hints.len(), 1);
-    assert_eq!(hints[0].0, "model");
-    let hints = slash_hints("/MO", crate::i18n::Lang::Zh).unwrap(); // 大小写不敏感
-    assert_eq!(hints[0].0, "model");
-    // 完整命令仍显示（用于用法提示）
-    let hints = slash_hints("/model", crate::i18n::Lang::Zh).unwrap();
-    assert_eq!(hints.len(), 1);
+    // /model 也是 /models 的前缀。精确命令仍优先，输入空格后再收窄。
+    for prefix in ["/m", "/MO", "/model"] {
+        let hints = slash_hints(prefix, crate::i18n::Lang::Zh).unwrap();
+        assert_eq!(
+            hints.iter().map(|h| h.0).collect::<Vec<_>>(),
+            ["model", "models"]
+        );
+        assert_eq!(
+            ghost_completion(prefix, crate::i18n::Lang::Zh).unwrap().0,
+            "model"
+        );
+    }
+    for text in ["/models", "/models use lab"] {
+        let hints = slash_hints(text, crate::i18n::Lang::Zh).unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].0, "models");
+        assert!(hints[0].1.contains("供应商"));
+    }
     // 参数区：只保留精确命令的用法
     let hints = slash_hints("/model glm-4.7", crate::i18n::Lang::Zh).unwrap();
     assert_eq!(hints.len(), 1);

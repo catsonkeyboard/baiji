@@ -87,6 +87,8 @@ impl App {
             _ if super::git::local(cmd) => self.git_command(cmd, args),
             "context" => self.open_context(args),
             "route" => self.route_command(args),
+            "models" => self.open_profiles(args),
+            "settings" => self.open_settings(args),
             "permissions" => self.permissions_command(args),
             "continue" => {
                 if !args.trim().is_empty() {

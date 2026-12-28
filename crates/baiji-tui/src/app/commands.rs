@@ -27,7 +27,7 @@ fn group(name: &str) -> Group {
         "new" | "session" | "resume" | "fork" | "compact" | "context" => Group::Session,
         "diff" | "changes" | "redo" | "checkpoint" | "undo" | "restore" | "verify" => Group::Files,
         "git" | "branch" | "history" | "blame" | "review" | "commit" => Group::Git,
-        "route" | "model" | "config" | "thinking" | "usage" => Group::Model,
+        "route" | "model" | "models" | "config" | "settings" | "thinking" | "usage" => Group::Model,
         "experts" | "subagents" | "tasks" | "kill" | "permissions" => Group::Tools,
         _ => Group::General,
     }
@@ -36,6 +36,11 @@ fn group(name: &str) -> Group {
 fn arguments(cmd: &str) -> &'static [&'static str] {
     match cmd {
         "route" => &["auto", "chat", "coding", "architecture"],
+        "models" => &["add", "show", "use"],
+        "settings" => &[
+            "global", "project", "model", "routing", "ui", "tools", "verify", "context", "retry",
+            "skills", "hooks", "web", "env", "mcp",
+        ],
         "review" => &["diff", "staged"],
         "commit" => &["split", "en", "zh"],
         "git" => &["status", "diff", "staged"],
@@ -324,7 +329,49 @@ impl App {
         let mut start = cursor - arg.len();
         let mut values = Vec::new();
         let mut whole = false;
-        if cmd == "commit"
+        if cmd == "models"
+            && let Some(tail) = arg
+                .strip_prefix("use ")
+                .or_else(|| arg.strip_prefix("show "))
+        {
+            start = cursor - tail.trim_start().len();
+            if let Ok(library) =
+                baiji_app::profiles::Library::open(&self.config_path, &self.workdir)
+            {
+                for name in library.names() {
+                    let Ok(card) = library.card(&name) else {
+                        continue;
+                    };
+                    values.push(Entry::argument(name, card.vendor.into()));
+                }
+            }
+        } else if cmd == "settings" {
+            let scoped = arg
+                .strip_prefix("global ")
+                .or_else(|| arg.strip_prefix("project "));
+            if let Some(rest) = scoped {
+                start = cursor - rest.trim_start().len();
+            }
+            let choices = if scoped.is_some() {
+                baiji_app::preferences::GROUPS
+            } else {
+                arguments(cmd)
+            };
+            let description = self.strings.lang.pref(super::preferences::Word::Title);
+            values.extend(
+                choices
+                    .iter()
+                    .map(|v| Entry::argument((*v).into(), description.into())),
+            );
+            values.extend(
+                baiji_app::preferences::FIELDS
+                    .iter()
+                    .filter(|f| f.editable() && f.group != "env" && !choices.contains(&f.key))
+                    .map(|f| {
+                        Entry::argument(f.key.into(), self.strings.lang.pref_group(f.group).into())
+                    }),
+            );
+        } else if cmd == "commit"
             && let Some(tail) = arg.strip_prefix("split ")
         {
             start = cursor - tail.trim_start().len();

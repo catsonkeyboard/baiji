@@ -1123,3 +1123,411 @@ async fn each_split_commit_requires_its_own_local_confirmation_and_plan_mode_blo
             .any(|c| c.path == std::path::Path::new("cart") && !c.staged() && c.unstaged())
     );
 }
+
+fn settings_app(dir: &std::path::Path) -> App {
+    let mut app = test_app(dir);
+    app.workdir = dir.to_owned();
+    std::fs::write(&app.config_path,r#"{"vendor":"glm","api_key":"initial-secret","model":"glm-4.7","ui":{"theme":"dark"},"preserve":42}"#).unwrap();
+    app
+}
+
+#[tokio::test]
+async fn settings_search_preview_confirm_and_reset_project_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    let project = dir.path().join(".baiji/config.json");
+    app.awaiting_plan = true;
+    app.input.set("/settings project ui");
+    press(&mut app, K::Enter, M::NONE).await;
+    let page = screen(&mut app, 110, 25);
+    assert!(
+        page.contains("Project") && page.contains("ui.theme") && page.contains("Running"),
+        "{page}"
+    );
+    assert!(!project.exists());
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Down, M::NONE).await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(screen(&mut app, 74, 20).contains("y save"));
+    app.handle_paste("y".into());
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Char('y'), M::CONTROL).await;
+    assert!(!project.exists());
+    assert_eq!(app.theme, Theme::dark());
+    type_str(&mut app, "y").await;
+    assert_eq!(app.theme, Theme::light());
+    let json =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&project).unwrap()).unwrap();
+    assert_eq!(json(), serde_json::json!({"ui":{"theme":"light"}}));
+    type_str(&mut app, "rn").await;
+    assert_eq!(app.theme, Theme::light());
+    type_str(&mut app, "ry").await;
+    assert_eq!(app.theme, Theme::dark());
+    assert!(json()["ui"].get("theme").is_none());
+    type_str(&mut app, "/language").await;
+    for code in [K::Enter, K::Enter, K::Down, K::Enter, K::Char('y')] {
+        press(&mut app, code, M::NONE).await;
+    }
+    assert_eq!(json()["ui"]["language"], "zh");
+    assert!(screen(&mut app, 92, 24).contains("配置中心"));
+    for _ in 0..2 {
+        press(&mut app, K::Esc, M::NONE).await;
+    }
+    assert!(app.preferences.is_none() && app.awaiting_plan);
+    assert!(!app.history.contains("/settings project ui"));
+    assert!(app.session.history().await.is_empty());
+}
+
+#[tokio::test]
+async fn settings_key_editor_is_private_and_project_restrictions_precede_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    let initial = std::fs::read(&app.config_path).unwrap();
+    app.input.set("/settings project api_key");
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(screen(&mut app, 85, 21).contains("Global only"));
+    press(&mut app, K::Tab, M::NONE).await;
+    press(&mut app, K::Enter, M::NONE).await;
+    app.handle_paste("new-secret".into());
+    for code in [K::End, K::Enter] {
+        press(&mut app, code, M::NONE).await;
+        let page = screen(&mut app, 110, 25);
+        assert!(
+            !page.contains("initial-secret")
+                && !page.contains("new-secret")
+                && page.contains("••••")
+        );
+    }
+    assert_eq!(std::fs::read(&app.config_path).unwrap(), initial);
+    type_str(&mut app, "y").await;
+    assert_eq!(app.settings.api_key, "new-secret");
+    assert!(
+        std::fs::read_to_string(&app.config_path)
+            .unwrap()
+            .contains("new-secret")
+    );
+    assert!(!screen(&mut app, 100, 24).contains("new-secret"));
+    type_str(&mut app, "e").await;
+    press(&mut app, K::Char('u'), M::CONTROL).await;
+    type_str(&mut app, "BAIJI_UNSET_FAKE_KEY").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(screen(&mut app, 94, 25).contains("Variable is missing"));
+    for _ in 0..2 {
+        press(&mut app, K::Esc, M::NONE).await;
+    }
+    let bad = "/settings api_key forbidden-secret";
+    app.input.set(bad);
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.input.text().is_empty() && !app.history.contains(bad));
+    assert!(!screen(&mut app, 110, 27).contains("secret"));
+    assert!(app.session.history().await.is_empty());
+}
+
+#[tokio::test]
+async fn settings_invalid_range_stale_file_reload_and_shortcuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    app.input.set("/settings project policy.verify_repair_at");
+    assert!(app.complete_argument());
+    assert_eq!(
+        app.input.text().trim(),
+        "/settings project policy.verify_repair_attempts"
+    );
+    app.input.set("/settings policy.verify_repair_attempts");
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Char('u'), M::CONTROL).await;
+    type_str(&mut app, "3").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(screen(&mut app, 86, 22).contains("integer in range"));
+    press(&mut app, K::Backspace, M::NONE).await;
+    type_str(&mut app, "1").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    std::fs::write(
+        &app.config_path,
+        r#"{"vendor":"glm","api_key":"initial-secret","model":"glm-4.7","preserve":77}"#,
+    )
+    .unwrap();
+    type_str(&mut app, "y").await;
+    assert!(screen(&mut app, 110, 25).contains("Settings changed"));
+    assert_eq!(app.session.verification().repairs, 0);
+    for code in [
+        K::F(5),
+        K::Enter,
+        K::Char('u'),
+        K::Char('2'),
+        K::Enter,
+        K::Char('y'),
+        K::Esc,
+    ] {
+        press(
+            &mut app,
+            code,
+            if code == K::Char('u') {
+                M::CONTROL
+            } else {
+                M::NONE
+            },
+        )
+        .await;
+    }
+    assert_eq!(app.session.verification().repairs, 2);
+    let data: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&app.config_path).unwrap()).unwrap();
+    assert_eq!(data["preserve"], 77);
+    app.input.set("/settings mcp");
+    press(&mut app, K::Enter, M::NONE).await;
+    let _ = screen(&mut app, 30, 9);
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.preferences.is_none() && app.permissions_panel.is_some());
+    press(&mut app, K::Esc, M::NONE).await;
+    app.input.set("/settings vendor");
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.wizard_active() && app.preferences.is_none());
+}
+
+#[tokio::test]
+async fn settings_saves_only_when_idle_and_preserves_plan_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    app.agent_running = true;
+    app.input.set("/settings");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.preferences.is_none());
+    app.agent_running = false;
+    app.plan_mode = true;
+    app.input.set("/settings project ui");
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(screen(&mut app, 90, 19).contains("Exit plan mode"));
+    assert!(!dir.path().join(".baiji").exists());
+    assert!(app.plan_mode);
+}
+
+#[tokio::test]
+async fn settings_hot_switches_scoped_overrides_and_json_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    for (command, value) in [
+        ("project policy.auto_continue", true),
+        ("global policy.auto_continue", true),
+        ("project policy.auto_continue", false),
+    ] {
+        app.input.set(format!("/settings {command}"));
+        for key in [K::Enter, K::Enter, K::Char('y'), K::Esc] {
+            press(&mut app, key, M::NONE).await;
+        }
+        assert_eq!(app.auto.enabled, value);
+    }
+    app.input.set("/settings hooks.tool_call");
+    for _ in 0..2 {
+        press(&mut app, K::Enter, M::NONE).await;
+    }
+    app.handle_paste("[\n{\"command\": \"never-execute\", \"timeout_secs\": 5}\n]".into());
+    press(&mut app, K::Enter, M::NONE).await;
+    let page = screen(&mut app, 110, 26);
+    assert!(page.contains("y save") && !page.contains("never-execute"));
+    type_str(&mut app, "y").await;
+    assert!(!screen(&mut app, 110, 26).contains("never-execute"));
+    let data: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&app.config_path).unwrap()).unwrap();
+    assert_eq!(data["hooks"]["tool_call"][0]["command"], "never-execute");
+    press(&mut app, K::Esc, M::NONE).await;
+    app.input.set("/settings policy.auto_verify");
+    for key in [K::Enter, K::Enter, K::Char('y'), K::Esc] {
+        press(&mut app, key, M::NONE).await;
+    }
+    assert!(!app.verification.automatic);
+    assert!(app.session.history().await.is_empty());
+}
+
+#[tokio::test]
+async fn models_form_is_private_and_only_one_plain_y_can_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    app.awaiting_plan = true;
+    let original = std::fs::read(&app.config_path).unwrap();
+    app.input.set("/models add");
+    press(&mut app, K::Enter, M::NONE).await;
+    for s in [
+        "lab",
+        "",
+        "",
+        "https://gateway.invalid/private-path",
+        "chat",
+        "private-credential",
+        "beta",
+        "",
+    ] {
+        type_str(&mut app, s).await;
+        let view = screen(&mut app, 105, 26);
+        for marker in ["private-credential", "private-path", "initial-secret"] {
+            assert!(!view.contains(marker));
+        }
+        press(&mut app, K::Enter, M::NONE).await;
+    }
+    let view = screen(&mut app, 110, 24);
+    assert!(view.contains("Save new profile") && view.contains("https://gateway.invalid"));
+    app.handle_paste("y".into());
+    press(&mut app, K::Char('y'), M::CONTROL).await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(std::fs::read(&app.config_path).unwrap(), original);
+    type_str(&mut app, "y").await;
+    assert!(screen(&mut app, 100, 24).contains("Saved locally"));
+    assert_eq!(app.settings.api_key, "k");
+    press(&mut app, K::Esc, M::NONE).await;
+    app.input.set("/models use la");
+    assert!(app.complete_argument());
+    assert_eq!(app.input.text().trim(), "/models use lab");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(screen(&mut app, 72, 20).contains("Switch globally"));
+    type_str(&mut app, "n").await;
+    assert_eq!(app.settings.model.as_deref(), Some("glm-4.7"));
+    press(&mut app, K::Enter, M::NONE).await;
+    type_str(&mut app, "y").await;
+    assert_eq!(app.session.provider().model(), "beta");
+    assert_eq!(app.settings.api_key, "private-credential");
+    assert_eq!(app.settings.vendor, "openai");
+    assert!(app.awaiting_plan);
+    assert!(!app.history.contains("/models add") && !app.history.contains("/models use lab"));
+    assert!(app.session.history().await.is_empty());
+}
+
+#[tokio::test]
+async fn models_invalid_command_busy_state_settings_entry_and_manual_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    let bad = "/models add private-secret";
+    app.input.set(bad);
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.profiles.is_none() && !app.history.contains(bad));
+    assert!(!screen(&mut app, 110, 26).contains("private-secret"));
+    app.agent_running = true;
+    app.input.set("/models");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.profiles.is_none());
+    app.agent_running = false;
+    app.input.set("/settings model");
+    for key in [K::Enter, K::End, K::Enter] {
+        press(&mut app, key, M::NONE).await;
+    }
+    assert!(app.profiles.is_some() && app.preferences.is_none());
+    let _ = screen(&mut app, 27, 8);
+    type_str(&mut app, "mmanual").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    type_str(&mut app, "y").await;
+    assert_eq!(app.settings.model.as_deref(), Some("manual"));
+    assert_eq!(app.session.provider().model(), "manual");
+    type_str(&mut app, "x").await;
+    assert!(screen(&mut app, 110, 26).contains("Switch to another profile"));
+    press(&mut app, K::Esc, M::NONE).await;
+    assert!(app.session.history().await.is_empty());
+}
+
+#[tokio::test]
+async fn models_probe_is_opt_in_and_escape_drops_an_unpolled_request() {
+    use super::profiles::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    let initial = std::fs::read(&app.config_path).unwrap();
+    app.input.set("/models");
+    press(&mut app, K::Enter, M::NONE).await;
+    for action in ["r", "t"] {
+        type_str(&mut app, action).await;
+        assert!(matches!(
+            app.profiles.as_ref().unwrap().mode,
+            Mode::Consent(_)
+        ));
+        app.handle_paste("y".into());
+        press(&mut app, K::Char('y'), M::CONTROL).await;
+        assert!(matches!(
+            app.profiles.as_ref().unwrap().mode,
+            Mode::Consent(_)
+        ));
+        type_str(&mut app, "y").await;
+        assert!(matches!(app.profiles.as_ref().unwrap().mode, Mode::Waiting));
+        press(&mut app, K::Esc, M::NONE).await;
+        assert!(matches!(app.profiles.as_ref().unwrap().mode, Mode::Browse));
+        assert_eq!(std::fs::read(&app.config_path).unwrap(), initial);
+        assert!(app.session.history().await.is_empty());
+    }
+    type_str(&mut app, "t").await;
+    std::fs::write(
+        &app.config_path,
+        r#"{"vendor":"glm","api_key":"another","model":"outside"}"#,
+    )
+    .unwrap();
+    type_str(&mut app, "y").await;
+    assert!(matches!(app.profiles.as_ref().unwrap().mode, Mode::Browse));
+    assert!(screen(&mut app, 110, 26).contains("Settings changed"));
+}
+
+#[tokio::test]
+async fn routing_is_local_completable_and_blocked_while_running() {
+    use baiji_app::routing::Purpose;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    app.awaiting_plan = true;
+    app.input.set("/route arch");
+    assert!(app.complete_argument());
+    assert_eq!(app.input.text().trim(), "/route architecture");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(app.session.route_purpose(false), Purpose::Architecture);
+    assert_eq!(app.session.route_purpose(true), Purpose::Vision);
+    assert!(app.awaiting_plan && !app.history.contains("/route architecture"));
+    assert!(app.session.history().await.is_empty());
+    app.agent_running = true;
+    app.input.set("/route chat");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(app.session.route_purpose(false), Purpose::Architecture);
+    app.agent_running = false;
+    app.input.set("/route auto");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(app.session.route_purpose(false), Purpose::Coding);
+    app.session.set_plan_mode(true);
+    assert_eq!(app.session.route_purpose(false), Purpose::Architecture);
+    app.input.set("/route secret-marker");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(!screen(&mut app, 112, 26).contains("secret-marker"));
+}
+
+#[tokio::test]
+async fn routing_settings_validate_global_rules_and_default_to_no_cross_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    let old = std::fs::read(&app.config_path).unwrap();
+    app.input.set("/settings project routing.routes");
+    for code in [K::Enter, K::Enter] {
+        press(&mut app, code, M::NONE).await;
+    }
+    assert!(screen(&mut app, 108, 26).contains("Global only"));
+    for code in [K::Tab, K::Enter] {
+        press(&mut app, code, M::NONE).await;
+    }
+    press(&mut app, K::Char('u'), M::CONTROL).await;
+    app.handle_paste(r#"{"coding":{"primary":{"profile":"parked"}}}"#.into());
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(std::fs::read(&app.config_path).unwrap(), old);
+    press(&mut app, K::Char('u'), M::CONTROL).await;
+    app.handle_paste(
+        r#"{"coding":{"primary":{"model":"engine"},"fallbacks":[{"model":"spare"}]}}"#.into(),
+    );
+    press(&mut app, K::Enter, M::NONE).await;
+    let view = screen(&mut app, 110, 26);
+    assert!(
+        view.contains("y save") && view.contains("Applies on restart"),
+        "{view}"
+    );
+    type_str(&mut app, "y").await;
+    let value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&app.config_path).unwrap()).unwrap();
+    assert_eq!(
+        value["routing"]["routes"]["coding"]["primary"]["model"],
+        "engine"
+    );
+    assert_eq!(value["api_key"], "initial-secret");
+    assert!(!dir.path().join(".baiji").exists());
+    assert!(app.session.routing_status().is_none());
+}

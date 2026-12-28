@@ -56,6 +56,8 @@ mod input;
 mod lifecycle;
 pub(crate) mod permissions;
 mod pickers;
+pub(crate) mod preferences;
+pub(crate) mod profiles;
 pub(crate) mod references;
 mod setup;
 mod slash;
@@ -198,6 +200,8 @@ pub struct App {
     workdir: std::path::PathBuf,
     /// 启动时的 git 分支（向上查找 .git/HEAD）
     git_branch: Option<String>,
+    pub(crate) profiles: Option<profiles::Panel>,
+    pub(crate) preferences: Option<preferences::Panel>,
     pub(crate) advice: Option<advice::Panel>,
     pub(crate) git: git::State,
     /// 未提交变更条数（footer 行 `*N`；run 结束后异步刷新；None = 未知/非 git）
@@ -312,6 +316,8 @@ impl App {
             confirm_rx,
             workdir,
             git_branch: None,
+            profiles: None,
+            preferences: None,
             advice: None,
             git: Default::default(),
             git_dirty: None,
@@ -408,6 +414,7 @@ impl App {
 
             let event = tokio::select! {
                 _ = tick => LoopEvent::Tick,
+                _ = profiles::Panel::receive(&mut self.profiles) => LoopEvent::Models,
                 _ = btw::Panel::receive(&mut self.btw) => LoopEvent::Tick,
                 count = ui_rx.recv_many(&mut inputs, FRAME_BATCH) => {
                     if count == 0 { return Ok(()); }
@@ -516,6 +523,14 @@ impl App {
             return true;
         }
 
+        if self.profiles.is_some() {
+            self.profiles_key(key);
+            return false;
+        }
+        if self.preferences.is_some() {
+            self.preference_key(key, ui_tx);
+            return false;
+        }
         if self.advice.is_some() {
             self.advice_key(key);
             return false;
@@ -709,7 +724,10 @@ impl App {
             // history. Looking up a command also preserves a pending plan.
             if advice::local(cmd)
                 || git::local(cmd)
-                || matches!(cmd, "btw" | "help" | "context" | "permissions" | "route")
+                || matches!(
+                    cmd,
+                    "btw" | "help" | "context" | "permissions" | "settings" | "models" | "route"
+                )
             {
                 let quit = self.dispatch_slash(cmd, args, ui_tx, None).await;
                 if self.btw.is_some() || self.menu.is_some() {
@@ -1726,7 +1744,9 @@ impl App {
 
     /// 是否有覆盖层（会话选择器 / 子代理面板 / 向导 / 确认弹窗）：此时不显示输入框光标
     pub(crate) fn overlay_active(&self) -> bool {
-        self.advice.is_some()
+        self.profiles.is_some()
+            || self.preferences.is_some()
+            || self.advice.is_some()
             || self.git.panel.is_some()
             || self.btw.is_some()
             || self.menu.is_some()
@@ -1908,6 +1928,14 @@ impl App {
     /// 粘贴并入输入框（光标处）：保留多行结构；≥5 行显示为占位符、提交时展开。
     /// 向导输入步骤（API Key / 模型名）保持单行净化语义
     pub(crate) fn handle_paste(&mut self, text: String) {
+        if let Some(panel) = self.profiles.as_mut() {
+            panel.paste(&text);
+            return;
+        }
+        if let Some(panel) = self.preferences.as_mut() {
+            panel.paste(&text, self.strings.lang);
+            return;
+        }
         if let Some(panel) = self.advice.as_mut() {
             panel.paste(&text);
             return;

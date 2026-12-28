@@ -120,6 +120,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "切换模型：/model <名称>，或不带参数打开模型选择器",
     ),
     (
+        "models",
+        "/models [add|show <profile>|use <profile> [model]] · Manage providers, gateways and favorites",
+        "/models [add|show <配置名>|use <配置名> [模型]] · 管理供应商、网关与收藏",
+    ),
+    (
         "new",
         "Start a new session (the current one is kept on disk)",
         "开新会话（当前会话完整保留在磁盘）",
@@ -174,6 +179,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "route",
         "/route [auto|chat|coding|architecture] · View destinations and choose the conversation route",
         "/route [auto|chat|coding|architecture] · 查看模型路由、冷却和预算，切换会话任务类型",
+    ),
+    (
+        "settings",
+        "/settings [global|project] [group|field] · Inspect and edit settings",
+        "/settings [global|project] [分组|字段] · 查看和编辑配置",
     ),
     (
         "spec",
