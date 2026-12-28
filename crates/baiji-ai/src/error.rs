@@ -63,6 +63,7 @@ impl ApiError {
 /// 重试、追踪和客户端共用的错误分类。此处没有 URL、请求正文和服务端原始报错。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderErrorKind {
+    RequestBudget,
     Authentication,
     Permission,
     RateLimit,
@@ -77,6 +78,7 @@ pub enum ProviderErrorKind {
 impl ProviderErrorKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::RequestBudget => "request_budget",
             Self::Authentication => "authentication",
             Self::Permission => "permission",
             Self::RateLimit => "rate_limit",
@@ -138,6 +140,17 @@ pub struct ProviderFailure {
     pub retry_after: Option<Duration>,
 }
 
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Provider error ({})", self.kind.as_str())?;
+        if let Some(status) = self.http_status {
+            write!(f, " HTTP {status}")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for ProviderFailure {}
+
 impl ProviderFailure {
     pub fn retryable(self) -> bool {
         matches!(self.http_status, Some(409 | 425))
@@ -158,6 +171,9 @@ pub fn classify_error(error: &anyhow::Error) -> ProviderFailure {
         retry_after: None,
     };
     for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<ProviderFailure>() {
+            return *failure;
+        }
         if let Some(failure) = cause.downcast_ref::<crate::sse::StreamFailure>() {
             return plain(failure.kind);
         }

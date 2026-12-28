@@ -11,6 +11,14 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::time::Duration;
 
+/// Only explicit provider declarations are evidence of support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Capabilities {
+    pub vision: Option<bool>,
+    pub tools: Option<bool>,
+    pub reasoning: Option<bool>,
+}
+
 /// 模型元信息
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelInfo {
@@ -21,6 +29,7 @@ pub struct ModelInfo {
     /// 单次响应最大输出（token）
     pub max_output_tokens: Option<u64>,
     pub owned_by: Option<String>,
+    pub capabilities: Capabilities,
 }
 
 /// 模型的有效上限（发现值优先，其次内置保守兜底）
@@ -75,7 +84,13 @@ pub async fn list_models(config: &ProviderConfig) -> Result<Vec<ModelInfo>> {
         let status = response.status();
         if !status.is_success() {
             // 网关错误页可能回显认证信息。界面和日志仅使用状态码。
-            anyhow::bail!("Models API error (HTTP {})", status.as_u16());
+            return Err(crate::ApiError {
+                provider: "Models",
+                status: status.as_u16(),
+                body: String::new(),
+                retry_after: None,
+            }
+            .into());
         }
 
         let body: ModelsResponse = response
@@ -280,6 +295,20 @@ struct ModelEntry {
     top_provider: Option<TopProvider>,
     #[serde(default)]
     owned_by: Option<String>,
+    #[serde(default)]
+    capabilities: serde_json::Value,
+    #[serde(default)]
+    architecture: serde_json::Value,
+    #[serde(default)]
+    input_modalities: serde_json::Value,
+    #[serde(default)]
+    supported_parameters: serde_json::Value,
+    #[serde(default)]
+    supports_vision: serde_json::Value,
+    #[serde(default)]
+    supports_function_calling: serde_json::Value,
+    #[serde(default)]
+    supports_reasoning: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -292,6 +321,36 @@ struct TopProvider {
 
 impl ModelEntry {
     fn into_info(self) -> ModelInfo {
+        let flag = |keys: &[&str], value: &serde_json::Value| {
+            value.as_bool().or_else(|| {
+                keys.iter().find_map(|key| {
+                    let field = &self.capabilities[key];
+                    field.as_bool().or_else(|| field["supported"].as_bool())
+                })
+            })
+        };
+        let mentions = |list: &serde_json::Value, names: &[&str]| {
+            list.as_array()?
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| names.contains(&s)))
+                .then_some(true)
+        };
+        let capabilities = Capabilities {
+            vision: flag(&["vision", "image_input"], &self.supports_vision)
+                .or_else(|| mentions(&self.input_modalities, &["image"]))
+                .or_else(|| mentions(&self.architecture["input_modalities"], &["image"])),
+            tools: flag(
+                &["tools", "function_calling"],
+                &self.supports_function_calling,
+            )
+            .or_else(|| mentions(&self.supported_parameters, &["tools", "tool_choice"])),
+            reasoning: flag(&["reasoning", "thinking"], &self.supports_reasoning).or_else(|| {
+                mentions(
+                    &self.supported_parameters,
+                    &["reasoning", "reasoning_effort", "thinking"],
+                )
+            }),
+        };
         let top = self.top_provider;
         ModelInfo {
             id: self.id,
@@ -303,6 +362,7 @@ impl ModelEntry {
                 .max_output_tokens
                 .or(top.as_ref().and_then(|t| t.max_completion_tokens)),
             owned_by: self.owned_by,
+            capabilities,
         }
     }
 }
@@ -310,6 +370,37 @@ impl ModelEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capabilities_are_tristate_and_missing_metadata_stays_unknown() {
+        let response:ModelsResponse=serde_json::from_value(serde_json::json!({"data":[
+            {"id":"a","architecture":{"input_modalities":["text","image"]},"supported_parameters":["tools","reasoning_effort"]},
+            {"id":"b","capabilities":{"vision":false,"thinking":{"supported":true}}},
+            {"id":"c","capabilities":"unknown","supported_parameters":[]}
+        ]})).unwrap();
+        let caps = response
+            .data
+            .into_iter()
+            .map(|e| e.into_info().capabilities)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            caps[0],
+            Capabilities {
+                vision: Some(true),
+                tools: Some(true),
+                reasoning: Some(true)
+            }
+        );
+        assert_eq!(
+            caps[1],
+            Capabilities {
+                vision: Some(false),
+                tools: None,
+                reasoning: Some(true)
+            }
+        );
+        assert_eq!(caps[2], Capabilities::default());
+    }
 
     #[test]
     fn test_parse_models_response() {

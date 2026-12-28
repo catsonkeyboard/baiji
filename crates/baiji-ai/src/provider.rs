@@ -51,6 +51,12 @@ pub trait Provider: Send + Sync {
         request: ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamChunk>>>;
 
+    /// A failover chain owns its own bounded retry sequence. A partial
+    /// response must never be replayed by the outer streaming loop.
+    fn manages_retries(&self) -> bool {
+        false
+    }
+
     /// 使用的协议
     fn protocol(&self) -> Protocol;
 
@@ -111,6 +117,29 @@ impl std::error::Error for InvalidBaseUrl {}
 pub fn valid_base_url(url: &str) -> bool {
     reqwest::Url::parse(url)
         .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+/// Display only the authority. Never expose query strings, paths or userinfo.
+pub fn gateway_origin(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    (matches!(parsed.scheme(), "https" | "http") && parsed.host().is_some())
+        .then(|| parsed.origin().ascii_serialization())
+}
+
+/// Newly entered gateways must not embed credentials in the address.
+pub fn valid_profile_gateway(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.host().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+            && !url.contains(['$', '\\', '@'])
+            && !url.chars().any(char::is_whitespace)
+            && (u.scheme() == "https"
+                || u.scheme() == "http"
+                    && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    })
 }
 
 /// 将裸根、版本根或已配置的完整推理路径解析为模型列表或推理端点。
