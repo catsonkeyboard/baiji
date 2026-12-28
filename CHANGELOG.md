@@ -6,6 +6,8 @@ The first candidate is `0.3.0-rc.1`. It targets macOS on Apple Silicon and Linux
 
 ### Since the first candidate
 
+- Build and refresh a local project index with `baiji index` or `/index`. Inspect module dependencies, Java and other language declarations, related code and candidate call paths. Press F6 to review task-based suggestions or opt in with `--auto-refs`.
+
 - Search, edit, pin and categorize project notes in `/memory`. Renew expired notes, keep sensitive entries local, resolve duplicate imports and review JSON or JSONL transfers before saving.
 
 - Route conversations, coding, planning, vision, summaries, subagents and reviews independently. Inspect `/route` or use `--route` for a single CLI request. Configure ordered fallback models, cooldowns and request limits globally. Switching profiles automatically requires explicit opt-in.

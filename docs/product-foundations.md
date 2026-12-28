@@ -963,6 +963,7 @@ baiji -e "为请求重试补充边界测试" --verify
 | 数据 | 位置或范围 | 重启后 | 建议 |
 |---|---|---|---|
 | 全局设置 | `~/.baiji/config.json` | 保留 | 可能含明文凭证，限制访问 |
+| [代码索引](code-index.md) | `~/.baiji/index/<项目路径摘要>.json` | 显式建库后跨进程复用 | 结构信息与业务名称为明文，不保存源码正文和查询 |
 | [项目记忆](project-memory.md) | `~/.baiji/memory/<project-key>.jsonl` | 同一工作目录的不同会话共享 | 仅本地和过期条目不进入系统提示和导出。文件为明文 |
 | 项目设置 | `./.baiji/config.json` | 保留 | 只对允许覆盖的字段生效 |
 | 规格正文 | `./.baiji/specs/<名称>.md` | 文件在原路径时保留 | 与项目共同保护，变更后重新审阅 |
@@ -1021,6 +1022,6 @@ baiji -e "为请求重试补充边界测试" --verify
 
 | 已有基础 | 后续增强 | 路线阶段 |
 |---|---|---|
-| 首次配置、[配置管理中心](settings-center.md)、[多套模型配置](model-profiles.md)、[图片与多模态输入](image-input.md)、[模型路由与故障切换](model-routing.md)、[项目记忆](project-memory.md) | 项目知识库与代码索引 | 22 |
+| 首次配置、[配置管理中心](settings-center.md)、[多套模型配置](model-profiles.md)、[图片与多模态输入](image-input.md)、[模型路由与故障切换](model-routing.md)、[项目记忆](project-memory.md)、[项目知识库与代码索引](code-index.md) | 语言服务、语义跳转与编译诊断 | 23 |
 
 更多规划见 [完整开发路线](product-roadmap.md)。本手册不改变阶段顺序及发布安排。

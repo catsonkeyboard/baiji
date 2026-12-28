@@ -22,7 +22,7 @@
 - 📋 **Todo & goal & spec modes** — long-horizon task state externalized; auto-continue chains runs until todos complete; spec-driven drafting → approve → implement
 - 👥 **Subagents** — `task` tool spawns isolated-context read-only subagents with role files (`agents/*.md`), optional per-role model/thinking config
 - 🛡️ **Guardrails** — blast-radius command-risk classifier (catastrophic commands blocked, irreversible ones must be justified and always confirmed, read-only ones skip the prompt), path whitelisting (lexical + realpath), HITL confirmation gates, plan mode (read-only tool gate), hook system (`exit 2` on `tool_call` blocks the call), AGENTS.md / CLAUDE.md project instructions, output truncation
-- 🖥️ **TUI** — Ratatui UI with streaming Markdown render, inline edit/write diffs, concise tool summaries, multi-line composer (Shift/Alt+Enter, cursor editing, paste preserved), prompt history, 46 slash commands, fish-style ghost completion, bilingual (en/zh) interface
+- 🖥️ **TUI** — Ratatui UI with streaming Markdown render, inline edit/write diffs, concise tool summaries, multi-line composer (Shift/Alt+Enter, cursor editing, paste preserved), prompt history, 47 slash commands, fish-style ghost completion, bilingual (en/zh) interface
 - 📊 **Observability** — correlated JSONL telemetry (`BAIJI_TELEMETRY=file`), daily-rotated logs, compression savings accounting
 
 ---
@@ -327,6 +327,20 @@ Use `/commit` for a bilingual Conventional Commits draft or `/commit split` for 
 
 For an eligible staged group, press **c** to review the exact local commit, then **y** to authorize only that group. Baiji builds a temporary index from the selected staged blobs and checks the branch, parent, identity and index before publishing. Other staged files and subsequent working edits remain intact. Native commits are unsigned, require a repository-local identity and do not run hooks. Use your normal Git workflow for signed or hook-dependent commits. No push or rebase is performed. Recognized Git mutations via the Bash tool require separate interactive approvals even under `--yes`. See the [Chinese review and commit guide](docs/review-and-commit.md).
 
+### Project knowledge and code index
+
+Use [`/index`](docs/code-index.md) to explore module dependencies, declarations and possible call paths. Press **F6** on a draft to select relevant code. Review the suggested files and lines, then press Enter to inspect the actual snippets before confirming with **y**.
+
+```bash
+baiji index build
+baiji index overview --json
+baiji index related prepare_cancellable
+baiji index flow prepare_cancellable
+baiji -e "Inspect prepare_cancellable" --auto-refs --preview-refs
+```
+
+The offline index supports Rust, Java, Python, JavaScript, TypeScript and Go. Building opts into a private snapshot under `~/.baiji/index/`. Subsequent queries check visible files and reuse unchanged parse results. Snapshots omit source bodies and task prompts. Optional `.baiji/flows.json` maps domain names to indexed entry points. Relations are static candidates and may miss dynamic dispatch. One-shot CLI requests attach suggested code only with `--auto-refs`.
+
 ### Reference files and directories
 
 In chat, type `Review @src/main.rs and @src/`. Start a reference at the beginning of the prompt or after a space. Use double quotes for paths containing spaces, as in `@"design notes.md"`. Use `@src/main.rs#L10-100` or `@"design notes.md"#L3` for inclusive, one-based line ranges. Press **Tab** to fuzzy-find files across directories. Bare `@` + Tab includes recent files. Move with **↑** or **↓**, mark one or more entries with **Space** and press **Tab** to insert. Add a directory name ending in `/` to keep browsing.
@@ -564,7 +578,7 @@ The CLI rejects unknown, repeated, missing or conflicting options with exit code
 | `Ctrl+C`    | Quit                                          |
 | `PgUp/PgDn` | Scroll chat history                           |
 
-46 slash commands include `/memory` `/route` `/image` `/models` `/settings` `/review` `/commit` `/git` `/branch` `/history` `/blame` `/permissions` `/context` `/btw` `/pause` `/stop` `/progress` `/todo` `/continue` `/verify` `/changes` `/diff` `/undo` `/redo` `/checkpoint` `/restore` `/help` `/config` `/model` `/thinking` `/plan` `/goal` `/spec` `/experts` `/subagents` `/todos` `/tasks` `/kill` `/compact` `/usage` `/status` `/session` `/fork` `/new` `/resume` `/quit` — plus dynamic `/codex`-style commands for configured external agents. Tab accepts command suggestions or opens argument choices.
+47 slash commands include `/index` `/memory` `/route` `/image` `/models` `/settings` `/review` `/commit` `/git` `/branch` `/history` `/blame` `/permissions` `/context` `/btw` `/pause` `/stop` `/progress` `/todo` `/continue` `/verify` `/changes` `/diff` `/undo` `/redo` `/checkpoint` `/restore` `/help` `/config` `/model` `/thinking` `/plan` `/goal` `/spec` `/experts` `/subagents` `/todos` `/tasks` `/kill` `/compact` `/usage` `/status` `/session` `/fork` `/new` `/resume` `/quit` — plus dynamic `/codex`-style commands for configured external agents. Tab accepts command suggestions or opens argument choices.
 
 ---
 

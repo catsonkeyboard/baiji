@@ -12,6 +12,7 @@
 | 只保存最终回答 | `baiji -e "整理变更摘要" --output answer.txt` | 不打印回答，最终文本写入新文件 |
 | 保存结构化结果 | `baiji -e "整理变更摘要" --json --output result.json` | 一个 JSON 对象，文件另存相同结果 |
 | 显示过程并保存终态 | `baiji -e "分析项目" --stream-json --output result.json` | 全部事件，文件只保存最后的 `result` |
+| [按任务选代码](code-index.md) | `baiji -e "检查 prepare_cancellable" --auto-refs --preview-refs` | 离线显示推荐的文件范围及内容。去掉预览参数后才向模型发送 |
 | [附加图片](image-input.md) | `baiji -e "比较两张图" --image a.png --image b.png --json` | 使用视觉模型执行。无效图片返回 `images`，未选视觉模型返回 `vision_model` |
 | [任务路由](model-routing.md) | `baiji -e "梳理边界" --plan --route architecture --json` | 按任务选择主备目标，`result.routing` 报告目标和请求统计 |
 | 本次指定模型 | `baiji -e "解释项目结构" --plan --model glm-5.3-flash --json` | 按当前厂商和端点请求指定模型，示例需相应的模型访问权限 |

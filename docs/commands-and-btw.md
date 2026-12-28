@@ -61,7 +61,7 @@
 |---|---|
 | 任务 | `/plan`、`/spec`、`/goal`、`/pause`、`/continue`、`/stop`、`/progress`、`/todo`、`/todos` |
 | 会话 | [`/memory`](project-memory.md)、`/new`、`/resume`、`/session`、`/fork`、`/compact`、`/context` |
-| 文件 | `/changes`、`/diff`、`/undo`、`/redo`、`/checkpoint`、`/restore`、`/verify` |
+| 文件 | [`/index`](code-index.md)、`/changes`、`/diff`、`/undo`、`/redo`、`/checkpoint`、`/restore`、`/verify` |
 | 模型 | [`/route`](model-routing.md)、[`/image`](image-input.md)、[`/settings`](settings-center.md)、[`/models`](model-profiles.md)、`/config`、`/model`、`/thinking`、`/usage` |
 | 工具 | `/experts`、`/subagents`、`/tasks`、`/kill`、`/permissions` |
 | Git | `/git`、`/branch`、`/history`、`/blame`、`/review`、`/commit` |
@@ -89,6 +89,7 @@
 | `/git `、`/branch `、`/history ` | 补全子命令。可补全已加载的本地分支、变更路径和近期提交号。使用 `@git:` 后按 Tab 补全补丁来源 |
 | `/review `、`/commit ` | 补全审查来源、已加载的提交号、按功能拆分和中英文选项 |
 | `/image ` | 补全文件、剪贴板、截图、本次视觉模型、移除和清空操作。F4 管理图片 |
+| `/index ` | 补全建库、状态、搜索、跨文件关联、流程和任务选码。普通任务草稿按 F6 推荐代码 |
 | `/memory ` | 补全管理操作。`add`、`list` 可补全分类，`edit`、`pin`、`private`、`delete` 可补全短编号 |
 | `/route ` | 补全 `auto`、`chat`、`coding`、`architecture`。不带参数时查看当前目标、冷却和请求额度 |
 | `/models `、`/models use `、`/models show ` | 补全新增、查看、切换操作以及已有配置名称。选中配置后仍需确认才能切换 |
