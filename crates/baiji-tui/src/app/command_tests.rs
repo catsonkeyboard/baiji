@@ -1624,3 +1624,196 @@ async fn routing_settings_validate_global_rules_and_default_to_no_cross_profile(
     assert!(!dir.path().join(".baiji").exists());
     assert!(app.session.routing_status().is_none());
 }
+
+fn memory_app(dir: &std::path::Path) -> App {
+    let mut app = test_app(dir);
+    let runtime = Arc::new(baiji_agent::AgentRuntime::new(Arc::new(Probe::default())));
+    let mut harness = AgentHarness::new(runtime, dir.join("sessions")).unwrap();
+    harness.set_workdir(dir);
+    harness.set_memory(
+        Arc::new(baiji_harness::MemoryStore::open(dir.join("mem"))),
+        baiji_harness::project_key(dir),
+    );
+    app.session = harness.into();
+    app.workdir = dir.into();
+    app
+}
+
+async fn memory_cmd(app: &mut App, text: &str) {
+    app.input.set(text);
+    press(app, K::Enter, M::NONE).await;
+    assert!(app.input.text().is_empty());
+    assert!(!app.history.contains(text));
+}
+
+#[tokio::test]
+async fn memory_editor_keeps_private_text_out_of_chat_and_requires_plain_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = memory_app(dir.path());
+    app.awaiting_plan = true;
+    memory_cmd(&mut app, "/memory add decision").await;
+    app.handle_paste("使用本地构建 secret-marker".into());
+    for key in [K::Char('l'), K::Char('p')] {
+        press(&mut app, key, M::CONTROL).await;
+    }
+    press(&mut app, K::Enter, M::NONE).await;
+    type_str(&mut app, "-2").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(screen(&mut app, 104, 24).contains("future RFC 3339"));
+    press(&mut app, K::Char('u'), M::CONTROL).await;
+    type_str(&mut app, "30").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    let screen_text = screen(&mut app, 110, 28);
+    assert!(
+        screen_text.contains("y confirm all")
+            && screen_text.contains("Local only")
+            && screen_text.contains("Pinned"),
+        "{screen_text}"
+    );
+    app.handle_paste("y".into());
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Char('y'), M::CONTROL).await;
+    assert!(app.session.memory_book().unwrap().entries().is_empty());
+    type_str(&mut app, "y").await;
+    let book = app.session.memory_book().unwrap();
+    let item = &book.entries()[0];
+    assert!(item.pinned && item.local_only && item.valid_until.is_some());
+    assert_eq!(item.kind, baiji_harness::MemoryKind::Decision);
+    press(&mut app, K::Esc, M::NONE).await;
+    assert!(app.awaiting_plan && app.session.history().await.is_empty());
+    assert!(!screen(&mut app, 110, 24).contains("secret-marker"));
+    app.input.set("/memory edit ");
+    assert!(app.complete_argument());
+    assert!(app.input.text().contains(item.short_id()));
+    press(&mut app, K::Enter, M::NONE).await;
+    press(&mut app, K::Char('u'), M::CONTROL).await;
+    type_str(&mut app, "updated").await;
+    press(&mut app, K::Tab, M::NONE).await;
+    for key in [K::Enter, K::Enter, K::Char('y')] {
+        press(&mut app, key, M::NONE).await;
+    }
+    let changed = app.session.memory_book().unwrap();
+    let current = changed.entry(&item.id).unwrap();
+    assert_eq!(current.fact, "updated");
+    assert_eq!(current.kind, baiji_harness::MemoryKind::Preference);
+    assert_eq!(current.valid_until, item.valid_until);
+    assert!(current.local_only && current.pinned);
+    app.strings = crate::i18n::Strings::zh();
+    assert!(screen(&mut app, 90, 20).contains("项目记忆"));
+    let _ = screen(&mut app, 24, 6);
+    type_str(&mut app, "dn").await;
+    assert_eq!(app.session.memory_book().unwrap().entries().len(), 1);
+    type_str(&mut app, "dy").await;
+    assert!(app.session.memory_book().unwrap().entries().is_empty());
+}
+
+#[tokio::test]
+async fn memory_search_reload_and_import_conflict_preserve_reviewed_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = memory_app(dir.path());
+    memory_cmd(&mut app, "/memory add fact original").await;
+    for key in [K::Enter, K::Enter, K::Char('y')] {
+        press(&mut app, key, M::NONE).await;
+    }
+    let id = app.session.memory_book().unwrap().entries()[0].id.clone();
+    type_str(&mut app, "/ORIGINAL").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(app.memory_panel.as_ref().unwrap().hits.len(), 1);
+    type_str(&mut app, "p").await;
+    let store = baiji_harness::MemoryStore::open(dir.path().join("mem"));
+    store
+        .add(
+            &baiji_harness::project_key(dir.path()),
+            "concurrent",
+            baiji_harness::MemoryKind::Fact,
+            None,
+            "agent",
+        )
+        .unwrap();
+    type_str(&mut app, "y").await;
+    assert!(screen(&mut app, 100, 25).contains("Reload with F5"));
+    press(&mut app, K::F(5), M::NONE).await;
+    assert_eq!(app.memory_panel.as_ref().unwrap().book.entries().len(), 2);
+    for _ in 0..2 {
+        press(&mut app, K::Esc, M::NONE).await;
+    }
+    let file = dir.path().join("import data.json");
+    std::fs::write(
+        &file,
+        serde_json::json!([{"id":id,"fact":"replacement","kind":"decision"}]).to_string(),
+    )
+    .unwrap();
+    memory_cmd(&mut app, "/memory import import data.json").await;
+    assert!(screen(&mut app, 110, 26).contains("Conflict"));
+    type_str(&mut app, "y").await;
+    assert!(screen(&mut app, 110, 26).contains("Resolve each conflict"));
+    std::fs::write(file, "not the reviewed data").unwrap();
+    type_str(&mut app, "uy").await;
+    assert_eq!(
+        app.session.memory_book().unwrap().entry(&id).unwrap().fact,
+        "replacement"
+    );
+    assert!(app.session.history().await.is_empty());
+}
+
+#[tokio::test]
+async fn memory_export_rejects_existing_paths_links_and_plan_mode() {
+    use baiji_app::memory::{Error, Operation};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = memory_app(dir.path());
+    let base = dir.path();
+    memory_cmd(&mut app, "/memory add decision test").await;
+    for key in [K::Enter, K::Enter, K::Char('y'), K::Esc] {
+        press(&mut app, key, M::NONE).await;
+    }
+    let book = app.session.memory_book().unwrap();
+    for path in [
+        "../notes.json",
+        ".env.json",
+        ".git/notes.json",
+        "/outside.json",
+        "tmp/data.json",
+        "notes.txt",
+    ] {
+        assert_eq!(
+            app.session
+                .memory_transfer(&book, Operation::Export, path)
+                .err(),
+            Some(Error::Path),
+            "{path}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let child = base.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::os::unix::fs::symlink(&child, base.join("alias")).unwrap();
+        assert_eq!(
+            app.session
+                .memory_transfer(&book, Operation::Export, "alias/m.json")
+                .err(),
+            Some(Error::Path)
+        );
+    }
+    app.session.set_plan_mode(true);
+    assert_eq!(
+        app.session
+            .memory_transfer(&book, Operation::Export, "data.json")
+            .err(),
+        Some(Error::Plan)
+    );
+    app.session.set_plan_mode(false);
+    memory_cmd(&mut app, "/memory export data.json").await;
+    assert!(!base.join("data.json").exists());
+    std::fs::write(base.join("data.json"), "keep").unwrap();
+    type_str(&mut app, "y").await;
+    assert!(screen(&mut app, 96, 20).contains("already exists"));
+    assert_eq!(
+        std::fs::read_to_string(base.join("data.json")).unwrap(),
+        "keep"
+    );
+    press(&mut app, K::Esc, M::NONE).await;
+    app.agent_running = true;
+    memory_cmd(&mut app, "/memory search @missing").await;
+    assert!(app.memory_panel.is_none() && app.reference_panel.is_none());
+}

@@ -86,6 +86,7 @@ impl App {
             _ if super::advice::local(cmd) => self.advice_command(cmd, args),
             _ if super::git::local(cmd) => self.git_command(cmd, args),
             "context" => self.open_context(args),
+            "memory" => self.open_memory(args),
             "route" => self.route_command(args),
             "models" => self.open_profiles(args),
             "settings" => self.open_settings(args),

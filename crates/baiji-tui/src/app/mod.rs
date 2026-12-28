@@ -55,6 +55,7 @@ mod history;
 pub(crate) mod images;
 mod input;
 mod lifecycle;
+pub(crate) mod memory;
 pub(crate) mod permissions;
 mod pickers;
 pub(crate) mod preferences;
@@ -201,6 +202,7 @@ pub struct App {
     workdir: std::path::PathBuf,
     /// 启动时的 git 分支（向上查找 .git/HEAD）
     git_branch: Option<String>,
+    pub(crate) memory_panel: Option<memory::Panel>,
     pub(crate) images: images::State,
     pub(crate) profiles: Option<profiles::Panel>,
     pub(crate) preferences: Option<preferences::Panel>,
@@ -318,6 +320,7 @@ impl App {
             confirm_rx,
             workdir,
             git_branch: None,
+            memory_panel: None,
             images: images::State::default(),
             profiles: None,
             preferences: None,
@@ -532,6 +535,10 @@ impl App {
             return true;
         }
 
+        if self.memory_panel.is_some() {
+            self.memory_key(key);
+            return false;
+        }
         if self.images.panel.is_some() {
             self.image_key(key, ui_tx);
             return false;
@@ -748,7 +755,14 @@ impl App {
                 || git::local(cmd)
                 || matches!(
                     cmd,
-                    "btw" | "help" | "context" | "permissions" | "settings" | "models" | "route"
+                    "btw"
+                        | "help"
+                        | "context"
+                        | "permissions"
+                        | "settings"
+                        | "models"
+                        | "route"
+                        | "memory"
                 )
             {
                 let quit = self.dispatch_slash(cmd, args, ui_tx, None).await;
@@ -1766,7 +1780,8 @@ impl App {
 
     /// 是否有覆盖层（会话选择器 / 子代理面板 / 向导 / 确认弹窗）：此时不显示输入框光标
     pub(crate) fn overlay_active(&self) -> bool {
-        self.images.panel.is_some()
+        self.memory_panel.is_some()
+            || self.images.panel.is_some()
             || self.profiles.is_some()
             || self.preferences.is_some()
             || self.advice.is_some()
@@ -1954,6 +1969,10 @@ impl App {
     /// 粘贴并入输入框（光标处）：保留多行结构；≥5 行显示为占位符、提交时展开。
     /// 向导输入步骤（API Key / 模型名）保持单行净化语义
     pub(crate) fn handle_paste(&mut self, text: String) {
+        if let Some(p) = &mut self.memory_panel {
+            p.paste(&text);
+            return;
+        }
         if self.images.panel.is_some() {
             self.images.paste(&text);
             return;

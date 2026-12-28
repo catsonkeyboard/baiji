@@ -130,6 +130,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/models [add|show <配置名>|use <配置名> [模型]] · 管理供应商、网关与收藏",
     ),
     (
+        "memory",
+        "/memory [search|add|edit|pin|private|delete|merge|purge|import|export] · Manage project notes",
+        "/memory [search|add|edit|pin|private|delete|merge|purge|import|export] · 管理项目记忆",
+    ),
+    (
         "new",
         "Start a new session (the current one is kept on disk)",
         "开新会话（当前会话完整保留在磁盘）",

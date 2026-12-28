@@ -24,7 +24,7 @@ fn group(name: &str) -> Group {
     match name {
         "plan" | "spec" | "goal" | "progress" | "pause" | "continue" | "stop" | "todo"
         | "todos" => Group::Task,
-        "new" | "session" | "resume" | "fork" | "compact" | "context" => Group::Session,
+        "new" | "session" | "resume" | "fork" | "compact" | "context" | "memory" => Group::Session,
         "diff" | "changes" | "redo" | "checkpoint" | "undo" | "restore" | "verify" => Group::Files,
         "git" | "branch" | "history" | "blame" | "review" | "commit" => Group::Git,
         "route" | "image" | "model" | "models" | "config" | "settings" | "thinking" | "usage" => {
@@ -37,6 +37,10 @@ fn group(name: &str) -> Group {
 
 fn arguments(cmd: &str) -> &'static [&'static str] {
     match cmd {
+        "memory" => &[
+            "list", "search", "add", "edit", "pin", "private", "delete", "pinned", "local",
+            "expired", "merge", "purge", "import", "export",
+        ],
         "route" => &["auto", "chat", "coding", "architecture"],
         "image" => &["add", "paste", "capture", "model", "remove", "clear"],
         "models" => &["add", "show", "use"],
@@ -332,7 +336,37 @@ impl App {
         let mut start = cursor - arg.len();
         let mut values = Vec::new();
         let mut whole = false;
-        if cmd == "models"
+        if cmd == "memory"
+            && let Some((action, tail)) = arg.split_once(' ')
+        {
+            start = cursor - tail.trim_start().len();
+            match action {
+                "list" | "add" => {
+                    for kind in [
+                        baiji_app::memory::Kind::Fact,
+                        baiji_app::memory::Kind::Decision,
+                        baiji_app::memory::Kind::Preference,
+                        baiji_app::memory::Kind::Gotcha,
+                    ] {
+                        values.push(Entry::argument(
+                            kind.as_str().to_owned(),
+                            self.strings.lang.memory_kind(Some(kind)).into(),
+                        ));
+                    }
+                }
+                "edit" | "pin" | "delete" | "private"
+                    if let Ok(book) = self.session.memory_book() =>
+                {
+                    for item in book.entries() {
+                        values.push(Entry::argument(
+                            item.short_id().to_owned(),
+                            self.strings.lang.memory_kind(Some(item.kind)).into(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        } else if cmd == "models"
             && let Some(tail) = arg
                 .strip_prefix("use ")
                 .or_else(|| arg.strip_prefix("show "))

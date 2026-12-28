@@ -818,7 +818,16 @@ fn test_slash_hints_filtering() {
     let all = slash_hints("/", crate::i18n::Lang::Zh).unwrap();
     assert_eq!(all.len(), SLASH_COMMANDS.len());
     // /model 也是 /models 的前缀。精确命令仍优先，输入空格后再收窄。
-    for prefix in ["/m", "/MO", "/model"] {
+    let names = slash_hints("/m", crate::i18n::Lang::Zh).unwrap();
+    assert_eq!(
+        names.iter().map(|h| h.0).collect::<Vec<_>>(),
+        ["model", "models", "memory"]
+    );
+    assert_eq!(
+        ghost_completion("/mem", crate::i18n::Lang::Zh).unwrap().0,
+        "memory"
+    );
+    for prefix in ["/MO", "/model"] {
         let hints = slash_hints(prefix, crate::i18n::Lang::Zh).unwrap();
         assert_eq!(
             hints.iter().map(|h| h.0).collect::<Vec<_>>(),

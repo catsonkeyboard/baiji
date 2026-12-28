@@ -7,6 +7,7 @@ mod advice;
 mod git;
 mod history;
 pub(crate) mod images;
+pub(crate) mod memory;
 pub(crate) mod permissions;
 pub(crate) mod preferences;
 pub(crate) mod profiles;
