@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+image = { workspace = true }
 baiji-tools = { workspace = true }
 baiji-telemetry = { workspace = true }
 tempfile = { workspace = true }

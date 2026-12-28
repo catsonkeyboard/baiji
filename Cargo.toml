@@ -22,6 +22,7 @@ license = "MIT"
 repository = "https://github.com/catsonkeyboard/baiji"
 
 [workspace.dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 baiji-telemetry = { path = "crates/baiji-telemetry" }
 baiji-command-risk = { path = "crates/baiji-command-risk" }
 baiji-ai = { path = "crates/baiji-ai" }
@@ -90,14 +91,15 @@ async-trait = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 dirs = { workspace = true }
+tempfile = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 
 [dev-dependencies]
+image = { workspace = true }
 baiji-harness = { workspace = true }
 baiji-tools = { workspace = true }
-tempfile = { workspace = true }
 
 [[bench]]
 name = "agent_perf"
