@@ -370,6 +370,7 @@ impl Server {
             let request = RunRequest {
                 input: images::input_with_placeholders(&start.prompt, &start.images),
                 images,
+                references: None,
             };
             let run = session.run_streaming(request, lease.control(), |event| async {
                 if let Some(wire_event) = events::run_event(&event) {

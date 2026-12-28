@@ -2,12 +2,15 @@
 mod assemble;
 pub mod config;
 mod config_file;
+pub mod git;
 pub mod models;
 pub mod project;
+pub mod references;
 mod registry;
 mod run;
 mod session;
 pub mod settings;
+pub mod side_question;
 
 pub use assemble::{AssembleOptions, SessionNotFound};
 pub use baiji_harness::persist::SessionConflict;

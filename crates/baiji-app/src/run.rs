@@ -22,6 +22,7 @@ impl From<RunRequest> for SessionAction {
 pub struct RunRequest {
     pub input: String,
     pub images: Vec<ImagePart>,
+    pub references: Option<crate::references::References>,
 }
 
 impl From<&str> for RunRequest {
@@ -35,6 +36,7 @@ impl RunRequest {
         Self {
             input: input.into(),
             images: Vec::new(),
+            references: None,
         }
     }
 }
@@ -181,7 +183,7 @@ impl SessionManager {
                             turn_limit: control.turn_limit,
                             task: Some(&self.budget),
                             permissions: control.permissions.as_ref(),
-                            input_context: "",
+                            input_context: request.references.as_ref().map_or("", |r| r.context()),
                         },
                     )
                     .await?;
