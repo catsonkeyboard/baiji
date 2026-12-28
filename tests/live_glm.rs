@@ -802,3 +802,34 @@ async fn new_session_reads_shared_project_memory_without_writing_a_management_pr
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API with a synthetic indexed function"]
+async fn indexed_task_snippet_is_transient_and_selected_without_model_tools() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let tag = format!(
+        "BJ{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    fs::write(
+        cli.work.path().join("sample.rs"),
+        format!("fn lookup_invoice_tag() -> &'static str {{\n    \"{tag}\"\n}}\nfn other(){{}}\n"),
+    )?;
+    let query = "根据本次附件直接返回 lookup_invoice_tag 函数的字符串值，只输出编号，不调用工具。";
+    let answer = cli
+        .run(&["--plan", "--json", "--auto-refs", "-e", query], 0)
+        .await?;
+    let result: serde_json::Value = serde_json::from_str(&answer)?;
+    ensure!(
+        result["tool_count"] == 0 && result["answer"].as_str().is_some_and(|v| v.contains(&tag)),
+        "model did not read selected snippet"
+    );
+    let messages = cli.store.load(&cli.session_id()?)?.messages;
+    ensure!(
+        messages[0].content == query
+            && !messages
+                .iter()
+                .any(|m| m.content.contains("fn lookup_invoice_tag"))
+    );
+    Ok(())
+}
