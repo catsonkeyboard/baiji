@@ -94,6 +94,39 @@ impl ConfigWizard {
     }
 }
 
+pub(super) fn vendor_rows() -> Vec<String> {
+    baiji_ai::all_vendors()
+        .iter()
+        .map(|v| format!("{}  ·  {}  ·  {}", v.id, v.display_name, v.api_key_env))
+        .collect()
+}
+
+pub(super) fn endpoint_rows(
+    vendor: &baiji_ai::VendorPreset,
+    strings: &crate::Strings,
+) -> Vec<String> {
+    let mut rows = vec![crate::i18n::fill(
+        strings.wizard_api_endpoint_tpl,
+        &[&vendor.base_url],
+    )];
+    rows.extend(vendor.variants.iter().map(|v| {
+        let note = match strings.lang {
+            crate::Lang::Zh => v.note,
+            crate::Lang::En => v.protocol.as_str(),
+        };
+        format!("{}  ·  {}  ·  {}", v.name, note, v.base_url)
+    }));
+    rows
+}
+
+pub(super) fn masked_input(input: &InputBuffer, width: usize) -> String {
+    let (before, after) = input.text().split_at(input.cursor());
+    let available = width.saturating_sub(1);
+    let left = before.chars().count().min(available);
+    let right = after.chars().count().min(available - left);
+    format!("{}▏{}", "•".repeat(left), "•".repeat(right))
+}
+
 /// 向导输入步骤的按键路由：Enter/Esc 由向导拦截，其余（字符/退格/粘贴）
 /// 落入正常输入处理进输入框。
 impl App {
@@ -243,12 +276,7 @@ impl App {
         let wizard = self.wizard.as_ref()?;
         let (before, after) = wizard.input.text().split_at(wizard.input.cursor());
         match wizard.step {
-            WizardStep::Key => {
-                let available = width.saturating_sub(1);
-                let left = before.chars().count().min(available);
-                let right = after.chars().count().min(available - left);
-                Some(format!("{}▏{}", "•".repeat(left), "•".repeat(right)))
-            }
+            WizardStep::Key => Some(masked_input(&wizard.input, width)),
             WizardStep::ModelManual => Some(format!("{before}▏{after}")),
             _ => None,
         }

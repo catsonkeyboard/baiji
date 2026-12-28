@@ -10,6 +10,7 @@ mod registry;
 mod run;
 mod session;
 pub mod settings;
+pub mod setup;
 pub mod side_question;
 pub mod verification;
 

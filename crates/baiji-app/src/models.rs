@@ -64,6 +64,23 @@ struct ModelCache {
 }
 
 impl ModelManager {
+    /// 首次配置完成后复用已选模型。只有后续生效的厂商、密钥、网关、协议、端点和
+    /// 模型都相同时才命中；项目覆盖的其他模型仍走正常解析。
+    pub async fn prime_setup(
+        &self,
+        config: &AppConfig,
+        info: Option<&baiji_ai::ModelInfo>,
+    ) -> Result<()> {
+        let resolved = config.resolve()?;
+        let key = model_key(config, &resolved.config.api_key);
+        let info = info.filter(|m| m.id == resolved.config.model);
+        self.get_or_resolve(key, || async {
+            build_model(resolved.vendor, resolved.config, info)
+        })
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn resolve(&self, config: &AppConfig) -> Result<ModelSetup> {
         let resolved = config.resolve()?;
         let key = model_key(config, &resolved.config.api_key);

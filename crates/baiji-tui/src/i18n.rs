@@ -30,6 +30,105 @@ impl Lang {
     }
 }
 
+/// 首次配置在会话和聊天 UI 创建之前运行。
+pub(crate) struct SetupStrings {
+    pub steps: [&'static str; 6],
+    pub navigate: &'static str,
+    pub input: &'static str,
+    pub review: &'static str,
+    pub global: &'static str,
+    pub custom: &'static str,
+    pub restricted: &'static str,
+    pub key_hint: &'static str,
+    pub reuse: &'static str,
+    pub invalid_key: &'static str,
+    pub check: &'static str,
+    pub failed: &'static str,
+    pub select: &'static str,
+    pub invalid_model: &'static str,
+    pub listed: &'static str,
+    pub manual: &'static str,
+    pub literal: &'static str,
+    pub reference: &'static str,
+    pub kept: &'static str,
+    pub conflict: &'static str,
+    pub cannot_save: &'static str,
+    pub saved: &'static str,
+}
+
+impl Lang {
+    pub fn setup_saved(self) -> &'static str {
+        self.setup().saved
+    }
+
+    pub(crate) fn setup(self) -> SetupStrings {
+        match self {
+            Self::En => SetupStrings {
+                steps: [
+                    "Language / 语言",
+                    "Provider",
+                    "Endpoint",
+                    "API key",
+                    "Model",
+                    "Review",
+                ],
+                navigate: "↑↓ Select   Enter Continue   Shift+Tab Back   Esc Cancel",
+                input: "Enter Continue   Shift+Tab Back   Esc Cancel",
+                review: "S Save   Shift+Tab Back   Esc Cancel",
+                global: "Global settings · ~/.baiji/config.json",
+                custom: "Global gateway or protocol override is active. Check its destination before connecting.",
+                restricted: "To change providers, first review base_url and protocol in the global file.",
+                key_hint: "Paste a key or type {}. Leave blank to use this environment variable.",
+                reuse: "Leave blank to keep the saved key, or enter a key or {}.",
+                invalid_key: "Check the key, environment variable and endpoint settings.",
+                check: "Check connection and list models (no chat request)",
+                failed: "Could not list models. Retry or enter a name manually.",
+                select: "Choose a model or enter a name. M opens manual input.",
+                invalid_model: "Enter a valid model name.",
+                listed: "Model listing succeeded",
+                manual: "Model availability has not been verified",
+                literal: "Store the typed key in the global file",
+                reference: "Store only an environment variable reference",
+                kept: "Keep the existing credential setting",
+                conflict: "Configuration changed. Cancel and reopen setup.",
+                cannot_save: "Could not save. Check access to ~/.baiji and retry.",
+                saved: "Saved ~/.baiji/config.json. Run baiji --doctor to check your settings.",
+            },
+            Self::Zh => SetupStrings {
+                steps: [
+                    "语言 / Language",
+                    "厂商",
+                    "端点",
+                    "API 密钥",
+                    "模型",
+                    "确认配置",
+                ],
+                navigate: "↑↓ 选择   Enter 继续   Shift+Tab 返回   Esc 取消",
+                input: "Enter 继续   Shift+Tab 返回   Esc 取消",
+                review: "S 保存   Shift+Tab 返回   Esc 取消",
+                global: "全局配置 · ~/.baiji/config.json",
+                custom: "全局配置指定了网关或协议，连接前请核对实际地址。",
+                restricted: "切换厂商前请先核对全局配置中的 base_url 和 protocol。",
+                key_hint: "粘贴密钥或输入 {}。留空时使用该环境变量。",
+                reuse: "留空保留已有密钥设置，也可输入新密钥或 {}。",
+                invalid_key: "请检查密钥、环境变量和端点设置。",
+                check: "测试连接并获取模型列表（不发送对话）",
+                failed: "未能获取模型列表，可重试或手动输入模型名。",
+                select: "选择模型或手动输入。按 M 可直接输入模型名。",
+                invalid_model: "请输入有效的模型名称。",
+                listed: "已成功获取模型列表",
+                manual: "尚未验证模型可用性",
+                literal: "将输入的密钥明文保存到全局配置",
+                reference: "只保存环境变量引用",
+                kept: "保留已有密钥设置",
+                conflict: "配置已被其他进程修改，请取消后重新打开向导。",
+                cannot_save: "保存失败，请检查 ~/.baiji 访问权限后重试。",
+                saved: "已保存 ~/.baiji/config.json，可运行 baiji --doctor 检查配置。",
+            },
+        }
+    }
+}
+
 /// 全部界面文案（按区域分组；字段都是静态模板）。
 /// `lang` 冗余存放选择的语言（调用点取用法时免再传参）
 #[derive(Debug, Clone, Copy)]

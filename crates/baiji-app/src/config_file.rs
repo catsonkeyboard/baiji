@@ -85,11 +85,23 @@ pub(crate) fn create_if_absent(path: &Path, template: impl FnOnce() -> String) -
     }
 }
 
+// Git inspection can spawn a child while settings are being published.
+// A duplicate descriptor must not extend the critical section past this guard.
+struct ConfigLock(std::fs::File);
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// 锁定真实目标旁边的独立文件，原子替换或通过符号链接访问时仍使用同一把锁。
 /// 不在终端事件循环等待其他进程释放锁。
-fn try_lock(target: &Path) -> Result<std::fs::File> {
+fn try_lock(target: &Path) -> Result<ConfigLock> {
     let mut lock_path = target.as_os_str().to_owned();
     lock_path.push(".lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        anyhow::ensure!(meta.is_file(), "invalid configuration lock");
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -97,7 +109,7 @@ fn try_lock(target: &Path) -> Result<std::fs::File> {
         .truncate(false)
         .open(lock_path)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(ConfigLock(file)),
         Err(std::fs::TryLockError::WouldBlock) => Err(ConfigConflict::Busy.into()),
         Err(std::fs::TryLockError::Error(error)) => Err(error).context("锁定配置文件"),
     }
@@ -108,21 +120,44 @@ pub(crate) fn update(
     expected: Option<ModelRevision>,
     edit: impl FnOnce(&mut Map<String, Value>),
 ) -> Result<ModelRevision> {
+    update_checked(path, |map| {
+        if expected.is_some_and(|previous| previous != ModelRevision::of(map)) {
+            return Err(ConfigConflict::Changed.into());
+        }
+        edit(map);
+        Ok(())
+    })
+}
+
+/// 在同一把锁内校验读取版本和应用变更。失败时不替换原文件。
+pub(crate) fn update_checked(
+    path: &Path,
+    edit: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
+) -> Result<ModelRevision> {
     let target = path
         .canonicalize()
         .with_context(|| format!("读取配置 {}", path.display()))?;
-    let _lock = try_lock(&target)?;
-    let mut value = read(&target)?;
-    let map = value.as_object_mut().context("配置根必须是 JSON 对象")?;
-    if expected.is_some_and(|previous| previous != ModelRevision::of(map)) {
+    update_target(path, &target, edit)
+}
+
+/// An editor that has reviewed an existing file may pin its canonical target.
+pub(crate) fn update_target(
+    path: &Path,
+    target: &Path,
+    edit: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
+) -> Result<ModelRevision> {
+    let _lock = try_lock(target)?;
+    if path.canonicalize()? != target {
         return Err(ConfigConflict::Changed.into());
     }
-    edit(map);
+    let mut value = read(target)?;
+    let map = value.as_object_mut().context("配置根必须是 JSON 对象")?;
+    edit(map)?;
     let revision = ModelRevision::of(map);
     let mut bytes = serde_json::to_vec_pretty(&value)?;
     bytes.push(b'\n');
-    staged_file(&target, &bytes)?
-        .persist(&target)
+    staged_file(target, &bytes)?
+        .persist(target)
         .with_context(|| format!("写入配置 {}", path.display()))?;
     Ok(revision)
 }
@@ -167,6 +202,19 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publishing_config_unlocks_even_with_a_duplicate_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let held = try_lock(&path).unwrap();
+        let duplicate = held.0.try_clone().unwrap();
+        assert!(try_lock(&path).is_err());
+        drop(held);
+        assert!(try_lock(&path).is_ok());
+        drop(duplicate);
     }
 
     #[test]

@@ -24,6 +24,7 @@ use baiji_harness::AgentHarness;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+pub use app::run_setup;
 pub use confirm::{ConfirmDialog, InteractiveApprover};
 pub use i18n::{Lang, Strings};
 pub use settings::{AutoContinueConfig, RuntimeSettings};

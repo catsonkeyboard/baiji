@@ -67,6 +67,9 @@ pub fn status_hint(settings: &RuntimeSettings) -> String {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn load(config_path: &Path) -> Result<RuntimeSettings> {
     let mut value = config_file::read(config_path)?;
+    if let Some(map) = value.as_object_mut() {
+        map.remove("model_profiles");
+    }
     config_file::expand_values(&mut value);
     let api_key = value["api_key"].as_str().unwrap_or_default().to_string();
     Ok(RuntimeSettings {

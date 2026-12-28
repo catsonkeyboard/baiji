@@ -49,6 +49,7 @@ mod helpers;
 mod history;
 mod input;
 mod pickers;
+mod setup;
 mod slash;
 mod terminal;
 mod wizard;
@@ -72,6 +73,7 @@ pub(crate) use input::{
     layout_rows as input_layout,
 };
 pub use pickers::{ConfirmBody, PendingConfirm, SessionPicker, SubagentsPanel};
+pub use setup::run_setup;
 pub use wizard::{ConfigWizard, WizardStep};
 
 /// 粘贴守卫窗口：粘贴后这么短时间内到达的 Enter 属于粘贴内容（换行），不是提交
