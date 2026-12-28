@@ -4,6 +4,50 @@
 
 The first candidate is `0.3.0-rc.1`. It targets macOS on Apple Silicon and Linux x86-64 with musl. The Linux executable has been cross-compiled and inspected. Runtime validation on Linux is pending.
 
+### Since the first candidate
+
+- Search, edit, pin and categorize project notes in `/memory`. Renew expired notes, keep sensitive entries local, resolve duplicate imports and review JSON or JSONL transfers before saving.
+
+- Route conversations, coding, planning, vision, summaries, subagents and reviews independently. Inspect `/route` or use `--route` for a single CLI request. Configure ordered fallback models, cooldowns and request limits globally. Switching profiles automatically requires explicit opt-in.
+
+- Attach and preview multiple images in the terminal with `/image`, clipboard, region capture or workspace references. One-shot commands accept repeated `--image` options and offline metadata previews. Image bytes are scoped to the current run.
+
+- Manage named provider profiles and gateways with `/models`. Search and filter models, save favorites, inspect reported capabilities and limits, and confirm optional catalog or inference checks with elapsed times.
+
+- Compare global, project and running settings in `/settings`. Search and validate one field at a time, review overrides before saving, restore defaults and bind API keys to existing environment variables. Changes to startup policies are marked for restart.
+
+- One-shot requests accept `--json`, `--stream-json`, `--output` and `--model`. Automation receives one authoritative final answer with task and session IDs, usage, timings, tool and file changes, verification reports and stable errors. Exhausting automatic continuation with unfinished work returns exit code 1.
+
+- Review selected patches with validated file and line references. Generate and edit bilingual Conventional Commits drafts, split them by feature and separately confirm individual local commits from staged blobs. Recognized Git mutations through Bash require one interactive decision per action.
+
+- Inspect local Git status, staged and unstaged differences, branches, commits and line attribution. Branch creation and switching have a separate confirmation step. Use `@git:diff`, `@git:staged` and `@git:last` to review patches before sharing. Configuration and checkpoint writes now explicitly release file locks during concurrent process startup.
+
+- Inspect task and operation history, undo a selected line block, redo a batch and opt in to session-bound checkpoint storage. Multi-file restores attempt compensation on failure. Verification now discovers nested modules, supports path rules and stores bounded result summaries for comparison.
+
+- Inspect and revoke temporary grants with `/permissions`. Task approvals can be limited to a tool, an exact directory or a foreground command family. Irreversible Bash operations reach the approver even when ordinary Bash prompts are off. Review project MCP trust and disable individual services. Use `baiji --untrust-mcp` for offline revocation.
+
+- Select line ranges with `@path#L10-20`, search across directories, mark several files and review individual attachments. The TUI tracks recent files, pins and exclusions for the active session. Use `/context` to inspect token estimates and compaction.
+
+- Use F1 or `/help` for bilingual command search, and Tab for argument completion. `/btw` asks the current model a temporary question without adding it to main chat history. Use `--no-context` after `/btw` to exclude recent messages. CLI argument errors now fail before startup and suggest nearby spellings.
+
+- TUI task control now supports `/progress`, `/pause`, `/stop`, `/goal edit` and manual `/todo` changes. A paused task can resume explicitly. Task guards limit repeated calls, stalled follow-ups and optional main-model token consumption. Session summaries report turn counts, usage and blockers.
+
+- Reopen a session to inspect the saved goal, spec phase, linked task progress, expert mode, interruption reason and last verification summary. Use `/continue` to resume unfinished work. Check the spec file again if its contents changed. Approval grants stay local to the original run.
+
+- TUI tasks with tracked edits now select verification checks for Rust, Node.js, Python, Maven and Gradle. Use `/verify plan` to inspect, `/verify last` to review results or `/verify off` to disable automatic checks. The CLI adds `--verify-plan` and opt-in `-e ... --verify`. A project may supply `.baiji/verify.json`. Check approvals stay separate from the editing run. Model-assisted repair is off by default.
+
+- Review TUI file changes with `/changes` and `/diff`. Preview `/undo` for the last edit, a file or the whole task. `/checkpoint` and `/restore` cover built-in file operations across tasks in the same open session. Snapshots stay in memory. Inspect the reversal and press `y` to confirm. Conflicting changes block restoration.
+
+- Attach project files and directory listings with `@path`. Press Tab to complete a path and Enter to review it before sending. Headless users can inspect a local snapshot with `--preview-refs` or attach files with `--refs`. Original prompts keep their paths and session resume does not reattach the files.
+
+- Resume the latest nonempty conversation in this project with `baiji --continue`, or open a specific ID with `--session`. Both work in the terminal and with `-e`.
+- Use `Ctrl+O` or `/resume [text]` to search, rename, favorite, pin, archive and restore conversations. The CLI supports the same operations, local summaries and Markdown or JSON export. Session labels live alongside the original logs in `*.meta.json` files. Include them in backups.
+
+- Interactive first launch now offers English and Chinese setup before chat. Use `baiji init` to configure the global file separately. Choose optional model discovery or manual entry, review the masked credential choice and save explicitly.
+- Use `/plan approve` to execute a reviewed plan. An empty Enter leaves the session read-only. Planning and spec prompts keep case-sensitive identifiers intact.
+- Approving a spec preserves existing task IDs, progress and notes. Unrelated tasks no longer keep the active spec running.
+- Interactive file approvals show the proposed disk changes with line numbers, sizes and scrolling. If the file changes before approval takes effect, Baiji refuses the stale write and asks again on the next attempt.
+
 ### Before upgrading
 
 - Back up the current executable, the private `~/.baiji` directory and any project settings. Stop active runs before changing versions.
@@ -21,7 +65,7 @@ The first candidate is `0.3.0-rc.1`. It targets macOS on Apple Silicon and Linux
 
 ### Integration changes
 
-Rust consumers should check the runtime, event, tool status and TUI interfaces before upgrading. The CLI remains the distribution target. For desktop clients, handle `text_reset` and use the final `completed.answer` when replacing a partial stream.
+Workflow mutations such as `goal_set`, `spec_end` and `experts_set` now return a result so callers can handle persistence errors. Code constructing `RunOptions` or `RunControl` directly can use `..Default::default()` for the additional task control fields. Rust consumers should check the runtime, event, tool status and TUI interfaces before upgrading. Rust code constructing `baiji_app::RunRequest` directly must supply `references: None` for plain requests or use `RunRequest::text`. The CLI remains the distribution target. For desktop clients, handle `text_reset` and use the final `completed.answer` when replacing a partial stream.
 
 ### Limits and rollback
 

@@ -8,6 +8,8 @@
 
 ---
 
+[Product roadmap in Chinese](docs/product-roadmap.md)
+
 ## Features
 
 - 🤖 **Streaming ReAct loop** — reasoning + native tool calling, with steering (inject new instructions mid-run) and instant cancellation (`Esc`)
@@ -16,11 +18,11 @@
 - 🛠️ **Built-in coding tools** — read / write / edit (multi-edit, mismatch hints, post-edit snippet) / bash / grep (grouped by enclosing symbol) / find / ls / search (BM25) / imports (tree-sitter index) / expand / recall (search past sessions) / webfetch / websearch (DuckDuckGo, no API key), plus external agent delegation (`/codex`, `/claude`, …)
 - 🧵 **Context engineering** — reversible tool-output compression (content-addressed store + `expand` to recover), tiered compaction (deterministic or LLM-generated summaries), usage-anchored token estimation (cache-aware), Anthropic prompt-caching breakpoints, per-provider tool-schema normalization
 - 🩹 **Robust loop** — recovers tool calls leaked as text markup (DSML / `to=functions.*`), retries empty responses, auto-continues truncated answers, repairs tool names and argument types
-- 💾 **Sessions** — tree-structured (fork/branch), JSONL persistence, `--session <id>` resume, cross-session project memory
+- 💾 **Sessions** — branching history, search, favorites, pins, archiving, local summaries and Markdown or JSON export
 - 📋 **Todo & goal & spec modes** — long-horizon task state externalized; auto-continue chains runs until todos complete; spec-driven drafting → approve → implement
 - 👥 **Subagents** — `task` tool spawns isolated-context read-only subagents with role files (`agents/*.md`), optional per-role model/thinking config
 - 🛡️ **Guardrails** — blast-radius command-risk classifier (catastrophic commands blocked, irreversible ones must be justified and always confirmed, read-only ones skip the prompt), path whitelisting (lexical + realpath), HITL confirmation gates, plan mode (read-only tool gate), hook system (`exit 2` on `tool_call` blocks the call), AGENTS.md / CLAUDE.md project instructions, output truncation
-- 🖥️ **TUI** — Ratatui UI with streaming Markdown render, inline edit/write diffs, concise tool summaries, multi-line composer (Shift/Alt+Enter, cursor editing, paste preserved), prompt history, 19 slash commands, fish-style ghost completion, bilingual (en/zh) interface
+- 🖥️ **TUI** — Ratatui UI with streaming Markdown render, inline edit/write diffs, concise tool summaries, multi-line composer (Shift/Alt+Enter, cursor editing, paste preserved), prompt history, 46 slash commands, fish-style ghost completion, bilingual (en/zh) interface
 - 📊 **Observability** — correlated JSONL telemetry (`BAIJI_TELEMETRY=file`), daily-rotated logs, compression savings accounting
 
 ---
@@ -51,13 +53,19 @@ cargo install --path . --locked --bin baiji
 
 ### First run
 
-1. Open the workspace you want to use. Run `baiji` once to create `~/.baiji/config.json` if it is missing. The [complete example](config.sample.json) matches the generated defaults.
-2. The default provider is GLM. Set `ZHIPU_API_KEY` in your environment. To use a different vendor, edit the global configuration and set both `vendor` and the corresponding `api_key` reference. For example, use `"vendor": "openai"` together with `"api_key": "$OPENAI_API_KEY"`. If the key is missing, the first run exits before opening the TUI. Existing configuration files are preserved.
-3. Run `baiji --doctor` to check your local settings. Then run `baiji` to start the terminal UI. Once the UI is open, `/config` lets you change providers and `/model` selects a model.
+In an interactive terminal, run `baiji` from a trusted workspace. The setup wizard opens before chat when the global configuration is missing or its API key is unavailable. Run `baiji init` at any time to configure the global file and exit without starting a session.
+
+1. Choose English or 简体中文, then select a provider and its endpoint. For a GLM Coding Plan, choose `glm` and `coding`. The default `api` endpoint uses pay-as-you-go billing.
+2. Enter an environment reference such as `$ZHIPU_API_KEY` or paste a key. A blank field keeps an existing credential for the same provider or uses the selected provider's recommended environment variable. References must resolve before saving. Key input is masked. A literal key is stored as plain text in the private global file.
+3. Choose **Check connection and list models** for an optional request to the selected endpoint's models API. This checks listing access without sending a chat message. Press **M** to enter a model ID directly, including while a request is pending. A successful list request does not guarantee access to every model.
+4. Review your choices and press **S** to save. **Shift+Tab** goes back. **Esc** or **Ctrl+C** cancels without writing the configuration. Starting with `baiji` continues into chat, where `/config` and `/model` remain available.
+
+Setup edits only `~/.baiji/config.json`. The [example](config.sample.json) shows the starting defaults. Project overrides apply when chat starts. If the global file changes during setup, reopen the wizard to review the new values. A custom gateway or protocol must be reviewed in the global file before changing providers.
 
 ```bash
 baiji --help
 baiji --sessions                  # List saved sessions without creating files
+baiji --continue                  # Reopen the most recent conversation in this project
 baiji -e "Explain this project" --plan
 baiji serve                       # Resident process for a desktop client
 ```
@@ -69,6 +77,8 @@ Run `baiji --doctor` in the project directory for a local readiness report. Use 
 The check reads global and project settings, checks the provider route, credential presence and turn budget, inspects MCP configuration and trust, and checks local session and trace paths. It runs before logging or application setup and creates no files. It does not start MCP processes, contact providers, verify credentials online or test write permissions. If the log directory is occupied by a file, Baiji warns on stderr and continues without file logs. The report omits credential values, provider URLs, model names, commands and raw errors. An untrusted MCP configuration produces a warning because the application can still run without those tools.
 
 ### Configuration
+
+Open [`/settings`](docs/settings-center.md) in an idle TUI to compare global, project, merged and running values. Use Tab to switch scope, ←/→ to change groups, `/` to search, Enter to edit and `y` to confirm. Try `/settings project ui.language`, `/settings verify` or `/settings env`. Press `r` to preview a single-field reset. Credentials stay in a separate masked editor. The panel marks settings that require a restart and routes MCP trust decisions to `/permissions mcp`.
 
 The global file is `~/.baiji/config.json`. A project can override selected fields in `./.baiji/config.json`. The global settings control credentials, vendor routing, allowed paths and required confirmations. The minimal global example below uses the GLM environment variable.
 
@@ -82,16 +92,44 @@ The global file is `~/.baiji/config.json`. A project can override selected field
 See [config.sample.json](config.sample.json) for the full set of defaults, including model limits, retry settings, command approval, external agents, web tools and UI preferences.
 
 - Set `model` to pin the model. If omitted, Baiji uses the endpoint default when available or queries the vendor's model list at startup.
-- `vision_model` (optional) names a model of the same vendor that accepts images (e.g. GLM `"glm-4.6v"`). It only matters for `baiji serve`: a run that carries images uses it for the whole run, tool loop included, while runs without images keep using `model` (so a follow-up question goes back to `model`). With images but no `vision_model` the run does not start (`-32000`). Like `model`, a project may override it in `./.baiji/config.json`, but `status` — which is what the desktop pet checks before it sends an image — reads only the global `~/.baiji/config.json`, so a `vision_model` set only in a project config is not reported and the pet will not send images for it.
+- `vision_model` (optional) names a model of the same vendor that accepts images (e.g. GLM `"glm-4.6v"`). TUI, one-shot CLI and desktop image requests use this model throughout the tool loop. A later text request returns to `model`. Without `vision_model`, choose a model for the request in the terminal or use `--model` in the CLI. Desktop image requests without a configured vision model fail with `-32000`. Like `model`, a project may override it in `./.baiji/config.json`, but `status` — which is what the desktop pet checks before it sends an image — reads only the global `~/.baiji/config.json`, so a `vision_model` set only in a project config is not reported and the pet will not send images for it.
 - `api_key` supports `$ENV_VAR` / `${ENV_VAR}` syntax; if omitted, the vendor's recommended env var is read.
 - `endpoint` selects vendor endpoint variants — Coding Plan subscriptions use dedicated endpoints (e.g. GLM `"anthropic"` / `"coding"` / `"responses"`; deepseek/kimi/minimax/mimo/bailian expose verified `"anthropic"`-compatible endpoints).
 - `thinking` sets the reasoning level: `"minimal"` / `"low"` / `"medium"` / `"high"` (null = off), mapped per protocol and hot-swappable via `/thinking`.
-- `require_confirmation_tools` (HITL): listed tools prompt a y/a/n dialog before executing; empty list = auto-approve.
+- `require_confirmation_tools` (HITL): listed tools prompt before execution. An empty list skips ordinary prompts. Irreversible Bash commands still go through the configured approver.
 - `hooks` (global-only): user shell hooks on `run_start` / `turn_start` / `tool_call` / `tool_result` / `run_end`. Convention: **exit code 2 on `tool_call` blocks the call**; all other hook failures fail open. `BAIJI_HOOKS=off` disables.
+
+### Image input
+
+In the TUI, attach `@screens/before.png` or `@"screens/after update.png"` to a regular message. Press Ctrl+V for a clipboard image, Ctrl+G for an interactive screenshot, or F4 to manage attachments. Review the thumbnails and destination, use `d` to remove an image or `m` to select a vision model for this request, then press `y` on the send preview. See the [image input guide](docs/image-input.md) for platform requirements and privacy details.
+
+```bash
+baiji -e "Compare these screens" --image before.png --image after.png --preview-refs
+baiji -e "Compare these screens" --image before.png --image after.png --plan
+baiji -e "Describe this image" --image demo.png --model glm-4.6v --json
+```
+
+Use workspace PNG, JPEG, GIF or WebP files. The limit is eight images, 20 MiB each and 40 MiB total. Offline preview reports metadata. Sending includes original file metadata and any additional frames. Only basename placeholders remain in the user message after the run.
+
+### Provider profiles and model catalog
+
+Open [`/models`](docs/model-profiles.md) to manage multiple providers and custom gateways. Start with `/models add`. Each profile has its own route, credential binding, chat and vision models, and favorites. Use Tab to browse profiles, `r` to fetch models, `/` to search, `s` to cycle filters, `f` to favorite and Enter to review a switch. The panel distinguishes provider-reported limits from estimates and marks undeclared capabilities as unknown.
+
+Use `/models use lab [model-id]` to preview a switch and press `y` to confirm. Subsequent requests may include conversation history. Use `/new` for a separate conversation. The optional `t` test sends only a fixed prompt to the selected model, reports elapsed time and may incur charges. Both network actions require confirmation.
+
+The active profile uses the original top-level global fields. Other routes and profile-specific favorites live under `model_profiles` in the same global file. Project settings cannot supply profiles or credentials. A project model override still applies on the next launch.
+
+### Task routing and failover
+
+Use [`/route`](docs/model-routing.md) to inspect model selection, remaining cooldowns and request counts. Select `/route chat`, `/route coding` or `/route architecture` for the current terminal. Use `/route auto` to restore the default. For a single CLI task use `baiji -e "Review service boundaries" --route architecture --plan --json`.
+
+Configure `routing` in the global file or in `/settings routing`, then restart. Independent rules cover chat, coding, architecture, vision, summaries, subagents and patch reviews. Each rule accepts an optional `primary`, up to three ordered `fallbacks`, and an output cap. A transient failure before output can switch to the next available destination. Authentication failures and partially emitted responses stop the failover chain. The global `max_requests_per_task` limit includes failed requests and backups.
+
+Automatic use of another profile requires an explicit global `routing.allow_cross_provider` opt-in. The destination may receive conversation history, tool results, attached files or images. The default template leaves this disabled and contains no routing rules.
 
 ### Editing and loading settings
 
-On first launch the CLI creates a complete global template if needed, then loads the same project overrides and environment values as on later launches. Baiji expands environment references in JSON string values after parsing. Undefined references stay in the file. If the API key still starts with `$`, Baiji reports the missing value before making a request.
+Headless runs (`-e`) and non-interactive startup keep the existing template behavior and never prompt. `baiji init` requires terminal input and output. The read-only commands and `baiji serve` skip setup. Baiji expands environment references in JSON string values after parsing. Undefined references stay in the file. If the API key still starts with `$`, Baiji reports the missing value before making a request.
 
 The `/config` wizard keeps its input separate from chat and masks the key on screen. Entering `$NAME` or `${NAME}` saves the reference. Entering a key directly saves it in the global configuration. Closing the picker or choosing manual entry cancels the pending model lookup.
 
@@ -99,13 +137,21 @@ The CLI and TUI use the same model routing rules. An explicit `base_url` pins mo
 
 Settings updates lock the file beside the resolved target (normally `~/.baiji/config.json.lock`) and atomically replace the JSON file. If a concurrent save is in progress, retry the command. If another client changed the global vendor, endpoint, URL, protocol, model or key since startup, restart the stale terminal before switching models. `/thinking` edits only its own field. External editors that ignore the lock can still race a save.
 
+### Permissions and trust
+
+Use `/permissions` to see active grants and global policy, `/permissions history` for recent approval decisions and `/permissions revoke <id>` or `/permissions revoke all` to revoke temporary grants. Use ←/→ to switch pages and **r** to refresh. The panel and its last 100 decisions stay in memory. Revocation affects future checks.
+
+In a tool approval, **y** allows once and **a** allows that tool for this run. Press **p** for task scopes. Choose **t** for this tool, **d** for this file tool in the exact resolved parent directory, or **c** for a supported foreground command family. Review the scope and confirm with **y**. Task grants cover automatic continuations only within the same task. Resuming, verification and automatic repair do not inherit them. Irreversible commands still require an individual decision. See the [Chinese permissions guide](docs/permissions-and-trust.md).
+
 ### MCP Tools
 
 Place an `mcporter.json` in the project root. It uses the `mcpServers` format with `command`, `args` and `env`. **Review the commands and the programs they refer to before trusting a project.** MCP starts local processes during setup, before any tool approval dialog.
 
 Run `baiji --trust-mcp` from that directory to approve the current file. The command records a SHA-256 fingerprint under `~/.baiji/mcp-trust/` and exits without starting servers. It needs no model key. A different project directory or any change to the file requires fresh approval. The fingerprint covers the configuration bytes only. It does not track changes to executables or environment variables.
 
-Untrusted configurations are skipped, including with `--yes`. Starting with `--plan` skips MCP for that process. In normal mode, trusted servers run in the project directory over stdio, serve repeated tool calls and restart lazily after a crash. Models see names like `mcp__<server>__<tool>`.
+Use `/permissions mcp` to review the configuration fingerprint, trust source and service status. The TUI actions `/permissions trust` and `/permissions untrust` require confirmation. Use `/permissions disable <server>` to stop a service in this instance and `/permissions enable <server>` to allow a lazy restart. New or changed services require startup discovery. The standalone `baiji --untrust-mcp` revokes trust for the current directory even if the configuration is missing or invalid. It does not interrupt active calls in other processes.
+
+Project configurations must be regular files up to 4 MiB. Untrusted configurations are skipped, including with `--yes`. Starting with `--plan` skips MCP for that process. In normal mode, trusted servers run in the project directory over stdio, serve repeated tool calls and restart lazily after a crash. Models see names like `mcp__<server>__<tool>`.
 
 ### Desktop pet integration (baiji serve)
 
@@ -129,7 +175,9 @@ Untrusted configurations are skipped, including with `--yes`. Starting with `--p
 
 **Images** (`run/start`'s `images`) is an array of `{path, mimeType}`: `path` is an existing absolute file and `mimeType` is one of `image/png`, `image/jpeg`, `image/gif` or `image/webp`; at most 8 images per question, each file at most 20 MB and all of them together at most 40 MB (by file size). baiji reads the files when `run/start` arrives, before the run is assembled, so a file that is gone, unreadable, of another type or too large (the message names the file), more than 8 images, or a total over 40 MB is answered with `-32602`; no session is created and no `run/event` is sent. A run with images uses `vision_model` (see Configuration) and fails with `-32000` when there is none. Pictures are sent to the model with that one question only and are never written to the session file: one placeholder line per image, `[图片：<file name>]`, is appended to the prompt, and that text is what the session keeps. A follow-up question therefore sees the placeholders and the model's earlier answer, not the pictures, and is answered by `model` again.
 
-**`approval/request`** goes the other way (baiji → client, a request with its own `id`): `params` is `{runId, tool, summary, reason?}`. Answer with `{"id": <same id>, "result": {"decision": "allow" | "allow_all" | "deny"}}`; any other answer, including an `error` response, counts as a denial. When the run is cancelled, its pending requests are abandoned and a late answer is ignored.
+**`approval/request`** goes the other way (baiji → client, a request with its own `id`): `params` is `{runId, tool, summary, reason?, fileChange?}`. Answer with `{"id": <same id>, "result": {"decision": "allow" | "allow_all" | "deny"}}`; any other answer, including an `error` response, counts as a denial. When the run is cancelled, its pending requests are abandoned and a late answer is ignored.
+
+For interactive file approvals, `fileChange` contains `kind` (`create`, `overwrite` or `edit`), `beforeBytes` (null for a new file), `afterBytes` and `replacements` (null for writes). The local before/after snapshot stays out of this payload. Existing clients can continue using `summary` and the same approval replies.
 
 **`run/event`** notifications carry `{runId, event}`, where `event.type` is one of eight types: `turn_started`, `text_delta` (`text`), `text_reset` (the streamed text so far is discarded), `tool_started` (`callId`, `name`, `summary`), `tool_finished` (`callId`, `name`, `ok`, `summary`), `completed` (`answer`), `failed` (`error`) and `cancelled`. Every run ends with exactly one of `completed` / `failed` / `cancelled`, and that is its last line; the `run/start` response always comes before the run's first event. A run that cannot be prepared ends with an error response instead and sends no events. The one exception is a run abandoned at shutdown (see above), which gets no terminal event.
 
@@ -192,7 +240,7 @@ The TUI uses `policy.auto_continue` or an active goal to continue unfinished tas
 
 Tool results carry a structured `status` in new session logs. The TUI can still replay older records without it. A completed headless chain exits with code `2` if the user, a hook or a policy denied a tool in any run. An interrupted chain exits with `130`. The desktop protocol keeps the `tool_finished.ok` boolean.
 
-During active runs, workflow commands report that the session is busy so the event loop can still process approvals and Esc.
+During active runs, task controls remain responsive. Commands that require exclusive session access, including switching specifications or expert mode, report that the session is busy.
 
 ### Agent run loop
 
@@ -228,7 +276,21 @@ Anthropic Messages, OpenAI Chat Completions and Responses share the [SSE reader]
 
 The runtime joins tool arguments by call ID and preserves call order. Unknown IDs, duplicate starts and ambiguous fragments fail before scheduling. Responses can also supply complete arguments in a final event. If the model reaches its output limit after a tool header without arguments, the tool receives an error result and does not run.
 
-Retries use the existing `retry` settings. The TUI and desktop stream reset the failed attempt and replay any confirmed prefix of a continued answer. Headless stdout is append-only. Its reset notice goes to stderr, so a consumer that needs to replace partial text should use the desktop event stream.
+Retries use the existing `retry` settings. The TUI and desktop stream reset the failed attempt and replay any confirmed prefix of a continued answer. Plain headless stdout is append-only and its reset notice goes to stderr. Use `--stream-json` for explicit reset events and a single final answer.
+
+### CLI automation
+
+```bash
+baiji -e "Explain the test setup" --plan --json
+baiji -e "Inspect the project" --plan --stream-json --output result.json
+baiji -e "Summarize the project" --plan --model glm-5.3-flash --output answer.txt
+```
+
+Choose a model supported by the configured vendor. The override applies only to this invocation. With `--json`, stdout contains one result object. With `--stream-json`, each line is an event. The last and only `result` is authoritative across retries, continuations and repairs. Use `text_reset` to discard provisional output. Check both `exit_code` and the process status. A missing result indicates an incomplete stream.
+
+Results include task and session IDs, the final answer, status, error codes, token usage, elapsed time, tool outcomes, tracked changes and verification reports. Each process invocation gets a fresh task ID. Reuse the session ID with `--session`. Structured mode enables the built-in change journal and its UTF-8 file size checks. Raw tool arguments, tool output, reasoning blocks and provider error bodies are omitted.
+
+`--output` requires a new file in an existing directory and never overwrites a destination. In plain mode it saves the final answer instead of printing provisional text. In either JSON mode the file receives just the final result, while stdout retains the requested format. See the [JSON Schema](docs/cli-output.schema.json), [Chinese CLI guide](docs/cli-automation.md) and [end-to-end tests](scripts/verify_automation.py).
 
 ### Tracing a run
 
@@ -241,11 +303,129 @@ Set `BAIJI_TELEMETRY=file` or `BAIJI_TELEMETRY=jsonl` to enable local traces. Ea
 
 The file writer accepts up to 2,048 queued records. Under sustained overload, it drops excess records and reports their count in `telemetry.dropped` at flush or orderly shutdown. The last handle waits up to 250 ms for the queue to drain. Library users can call `JsonlTelemetry::try_flush` to wait explicitly and check for write errors. Traces are best-effort and separate from the session log.
 
+### Inspect Git in the TUI
+
+Use the system Git executable from Baiji's local views. These commands stay out of the conversation and prompt history.
+
+| Command | Result |
+|---|---|
+| `/git` | Branch, upstream, staged, unstaged, untracked and conflicted paths. File-level labels distinguish changes already present on opening the workspace, tracked Baiji writes and later edits. |
+| `/git diff [path]`, `/git staged [path]` | Compare working files to the index or the index to HEAD. Use ←/→ to switch unfiltered views and **r** to refresh. |
+| `/history [path]`, `/history show <id>` | List up to 30 recent commits or inspect a local commit patch. |
+| `/blame src/main.rs#L10-30` | Inspect line attribution for a file or range. |
+| `/branch`, `/branch create <name>`, `/branch switch <name>` | List local branches, create one at HEAD without switching, or switch to an existing local branch. |
+
+Branch changes require an idle task, a repository-root workspace, plan mode off and an explicit **y** after review. Switching requires a clean index and worktree, including untracked files. Baiji rechecks the branch and commit before applying. It does not force a switch, stash files, fetch or push. Reopen the application to load project instructions and settings from the new branch.
+
+Use `@git:diff`, `@git:staged` or `@git:last` to attach a bounded patch to a prompt. For example, `baiji -e 'Inspect @git:staged' --preview-refs` shows the local snapshot. Check for secrets and omitted files before sharing. Git patches omit untracked content, protected paths, symlinks and submodules. Git runs with an isolated environment. Repositories with locally configured external filter drivers are unsupported. See the [Chinese Git guide](docs/git-integration.md).
+
+### Review code and draft commits
+
+In the TUI, use `/review` for tracked changes relative to HEAD, `/review diff` for unstaged edits, `/review staged` for the index, or `/review <commit>` for a local commit. Use ←/→ and Space to select files, then **y** to send the selected patches to the current model. Findings cite validated added or deleted lines, with severity, impact and a suggested fix. The request has no tools or conversation history. It can incur provider charges.
+
+Use `/commit` for a bilingual Conventional Commits draft or `/commit split` for file groups by feature. Append `en` or `zh` to choose the preferred language. Review each group with **d**, switch languages with **l**, or edit the title and body with **e**. Enter saves a draft locally in memory. Without staged changes, working-tree drafts are suggestions only.
+
+For an eligible staged group, press **c** to review the exact local commit, then **y** to authorize only that group. Baiji builds a temporary index from the selected staged blobs and checks the branch, parent, identity and index before publishing. Other staged files and subsequent working edits remain intact. Native commits are unsigned, require a repository-local identity and do not run hooks. Use your normal Git workflow for signed or hook-dependent commits. No push or rebase is performed. Recognized Git mutations via the Bash tool require separate interactive approvals even under `--yes`. See the [Chinese review and commit guide](docs/review-and-commit.md).
+
+### Reference files and directories
+
+In chat, type `Review @src/main.rs and @src/`. Start a reference at the beginning of the prompt or after a space. Use double quotes for paths containing spaces, as in `@"design notes.md"`. Use `@src/main.rs#L10-100` or `@"design notes.md"#L3` for inclusive, one-based line ranges. Press **Tab** to fuzzy-find files across directories. Bare `@` + Tab includes recent files. Move with **↑** or **↓**, mark one or more entries with **Space** and press **Tab** to insert. Add a directory name ending in `/` to keep browsing.
+
+Press **Enter** to inspect the snapshot. Check the paths, contents, truncation markers and token estimate. Scroll with **PgUp/PgDn**. Press **y** to send the reviewed snapshot or **Esc** to return to the draft. Changes made on disk after preview do not change that snapshot. To pick up an edit, cancel and reopen the preview. This also works with prompts for `/plan`, `/goal` and `/spec`. Wait for an active run to end before sending another attachment.
+
+In the preview, select with **←/→**, press **p** to toggle a pin, **d** to drop an attachment for this request or **x** to exclude the path. **c** toggles the token breakdown. Dropping an attachment leaves the original prompt and its path intact. Exclusions filter attachments and directory listings. Tools still follow their own access policy.
+
+Use `/context` for the system prompt, project instructions, tool schemas, chat, results, attachments, remaining input budget and compaction estimates. During an active run only a limited snapshot is available. Manage paths with `/context pin @src/main.rs#L10-20`, `/context unpin @src/main.rs#L10-20`, `/context exclude @fixtures/` and `/context include @fixtures/`. Pins, exclusions and recents are in memory for this session only. See the [Chinese context guide](docs/context-management.md).
+
+```bash
+# Inspect the JSON locally without an API key, session or model request
+baiji -e 'Review @src/main.rs and @"design notes.md"' --preview-refs
+
+# Attach the current files to this request
+baiji -e 'Review @src/main.rs and @src/' --refs --plan
+```
+
+Each CLI invocation reads the current files independently. Plain `-e` and the desktop protocol treat at signs as literal text. In chat, use inline code or double the at sign (`@@name`) to skip expansion. Email addresses and backtick-fenced examples are also skipped.
+
+- Use project-relative paths. Absolute paths, parent traversal, symlinks, binary data and common credential filenames such as `.env` and `*.pem` are rejected. Additional tool roots do not extend the attachment scope.
+- Directory references include up to 100 immediate names. They never include file contents. Completion and directory listings respect ignore rules and omit hidden files and common build directories. An explicitly named file may be ignored by Git.
+- A request supports up to eight distinct path and range combinations. A range can skip at most 4 MiB before its first line. Each UTF-8 excerpt or listing is limited to 16 KiB, with 32 KiB of content in total and a 64 KiB encoded limit. Oversized excerpts are marked as truncated. If any path fails or no space remains for a later item, the request stops before sending.
+- The model sees the snapshot through tool calls and retries within the same run. The session stores the original prompt with its paths. Subsequent manual prompts refresh pins and require another preview. Automatic follow-ups and resumed sessions do not inherit attachments. Review the preview for sensitive text. The provider receives what you send, and an assistant reply or tool call can repeat parts of it in saved history.
+
+### Find and manage sessions
+
+Use `baiji --continue` to reopen the most recently modified conversation in the current project. Empty sessions, archived sessions and old logs without a project identifier are skipped. Renaming or pinning does not change this order. Use `baiji --session <id>` to open a specific session, including an archived one. Either option works with `-e`. If no eligible conversation exists, Baiji exits without creating one.
+
+```bash
+baiji --sessions --search "retry limit" --json
+baiji --sessions --favorites
+baiji --sessions --archived
+id="sess_REPLACE_ME"  # Set this to the ID shown by baiji --sessions
+baiji session rename "$id" "Review retry policy"
+baiji session favorite "$id"
+baiji session pin "$id"
+baiji session summary "$id" --json
+baiji session export "$id" review.md
+baiji session archive "$id"
+baiji session unarchive "$id"
+```
+
+Listing and management commands run locally without an API key. Substitute an ID from `--sessions`. Combine filters to narrow the list. `--archived` shows only archived sessions. Use `unfavorite` and `unpin` to reverse the corresponding actions.
+
+In chat, press `Ctrl+O` or type `/resume [text]`. The picker marks the active session with `▸` and shows pinned branches first without changing their stored parents.
+
+| Keys | Action |
+|---|---|
+| `↑` / `↓`, `Enter` | Select and open a conversation |
+| `/`, then `Enter` | Apply a search. Use `Ctrl+U` then `Enter` in the search field to clear it |
+| `a`, `F`, `v` | Toggle project scope, favorites only, or archived view |
+| `r`, `f`, `p` | Rename, toggle favorite, or pin/unpin |
+| `x` | Archive or restore the selected conversation |
+| `s`, `e` | Show a local summary or export to a new file |
+| `b`, `Esc` | Fork the active conversation or cancel the current operation |
+
+Search matches a case-insensitive substring in IDs, titles, project keys and original conversation text. Other projects match by metadata only. A summary shows the first question, latest reply and counts for questions, tools and tasks. Search and export read user and assistant text even from before compaction. They exclude system messages, reasoning, tool calls and tool results. Review the text for sensitive information before sharing. Choose a new `.md` or `.json` path outside the session store. Neither format is a restorable backup.
+
+### Recover an unfinished task
+
+Open a saved session with `baiji --continue`, `baiji --session <id>` or the TUI session picker. Baiji shows the task summary before any task execution. Use `/session` to see it again. Review the saved goal, spec phase, task counts, next open item, notes and last verification result. Use `/todos` for the full list. When the session has an implementation spec, progress counts only its associated task IDs.
+
+| Action | Effect |
+|---|---|
+| `baiji --continue` | Open the latest eligible session in this workspace |
+| `/continue` | Explicitly start another run on unfinished work in the open session |
+| `baiji --session <id> -e /continue` | Explicitly continue one saved task from a script |
+| `baiji session summary <id> --json` | Inspect the last saved state offline. The optional `task` object includes progress, reason codes and verification counts |
+| `/verify scope`, `/verify affected` | Preview or run checks for tracked changes in this task |
+| `/verify history`, `/verify compare` | Review the last 12 summaries or compare the latest two |
+| `/verify budget` | Show the global attempt and turn limits for automatic repairs |
+| `/verify last` | View the last report, or its saved summary after a restart |
+
+Opening a session alone does not replay old tool calls, grant permissions, run verification or start automatic follow-ups. A normal question leaves the recovered workflow paused. A declined tool, an interrupted run or an exhausted turn budget stops automatic continuation. Inspect possible side effects before using `/continue`. The next run starts with fresh approvals and uses the current tool policy. A completed task with no outstanding work cannot be continued. Start a new task with a new prompt.
+
+A draft still needs `/spec show` and explicit `/spec approve`. Keep the project's `.baiji/specs/` files with the project. For an approved specification Baiji checks its content against the approval digest and validates its associated task IDs. A missing, replaced or edited file can block continuation. Restore the reviewed contents or inspect and approve the new version. An unchanged approval remains idempotent.
+
+An unfinished run marker is shown as interrupted on replay. The task record contains workflow settings and an aggregate verification result. It excludes temporary grants, undo snapshots, raw check commands and diagnostics. As before, prompts, goals, spec descriptions, notes and tool messages can contain sensitive text. Keep session logs private. Older sessions retain their existing history and todos. Missing workflow data cannot be inferred from old conversations.
+
+### Task lifecycle and intervention
+
+- Use `/progress` to inspect the current state, next todo, blockers, turn limits and main-model token usage during a run. An estimate is marked with `~`. In a confirmation dialog type a slash command and press Enter. The letters inside that command do not grant permission.
+- `/pause` cancels foreground work and saves a checkpoint after the running request releases the session. `/continue` starts fresh from that checkpoint. If you paused verification, the TUI restarts the full check plan with fresh approval decisions. `/stop` ends the task and prevents continuing it. Neither command reverses completed changes. Pending unsent steering returns to the draft. Background jobs have separate controls.
+- Use `/todo add <text>`, `/todo edit <id> <text>`, `/todo done <id>` or `/todo remove <id>`. Valid edits during a run pause it first. `/goal edit <objective>` saves a revised goal for review. A new `/goal <objective>` during generation also pauses before applying the change.
+- Global `policy.max_task_tokens` defaults to 0 (unlimited). A manual request or explicit continuation gets a fresh budget, shared with automatic follow-ups and verification repairs. Usage reports cover completed main-model calls, with a text estimate when unavailable. In-flight requests, provider-specific overhead, subagents and billing can differ.
+- `policy.repeated_tool_limit` defaults to 3 identical batches including results. `policy.no_progress_limit` defaults to 4 successive previously seen or failed tool batches, or 4 automatic follow-ups without observed todo advancement or successful built-in writes. The two guards can be disabled individually with 0. Projects cannot override these three settings. Inspect the blocker before continuing.
+
+See the [Chinese task control guide](docs/task-lifecycle.md) for state transitions and examples.
+
 ### Session storage and context
+
+Baiji derives the initial title from the first prompt. It saves custom titles, favorites, pins and archive status in `~/.baiji/sessions/<id>.meta.json` alongside the original append-only log. Include both files in backups. Archiving hides a conversation from default lists and general `recall` searches. It keeps the log and does not close an active conversation.
 
 Sessions with a project identifier can only resume in the original working directory. In the TUI, press `Ctrl+O`, then `a` to show all projects. Selecting another project's session opens a read-only preview. Press `Esc` or `q` to return to your draft. Older sessions without a project identifier can still resume in the current workspace.
 
-Project memory lives in `~/.baiji/memory/`. Writers use a per-project lock and replace the file atomically. Readers skip expired facts. The next successful rewrite drops them. Invalid records block updates so the original file remains available for recovery.
+Open [`/memory`](docs/project-memory.md) to search, categorize, edit and pin project notes. Use `/memory add decision` to record a decision. In the editor, Tab changes category, Ctrl+P toggles pinning and Ctrl+L makes a note local only. Review the expiry and press `y` to save. In the list, use `t` to renew a note, `m` to review duplicates and `x` to review expired unpinned entries for removal.
+
+Project memory lives in `~/.baiji/memory/` as plain-text JSONL. Up to 20 valid shared notes enter the system prompt, pinned first. Local-only and expired notes stay out of the prompt, model-facing memory tool and exports. Use `/memory import notes.json` or `/memory export backup.jsonl` for reviewed transfers inside the workspace. Writers use a per-project lock and check the reviewed snapshot before atomic replacement. Invalid records and concurrent changes block updates.
 
 The TUI, headless CLI and desktop client coordinate access to each session with a nonblocking file lock. Busy sessions reject competing writers. If another client has appended records since a session was loaded, reopen it with `/resume` or `--session` before sending another message. The check uses the length of the append-only log. It assumes all writers honor the lock and the filesystem supports it. On Windows the lock uses a separate `.lock` file beside the session.
 
@@ -255,7 +435,7 @@ If an append or sync fails, Baiji compares the bytes written since the start of 
 
 Progress now flows through `EventSink` and `SessionManager::run_streaming`. The TUI queues up to 64 input and agent events and renders bursts of up to 32 events together. The desktop output writer allows up to 128 pending text deltas across runs. Approval requests, control replies and terminal events share the same FIFO and do not consume text slots. Cancellation can stop a blocked delta. At EOF the 1.5 second shutdown grace period also covers draining the writer.
 
-Switching sessions resets the active goal, spec, expert mode and token estimates. Forks persist a snapshot of the current task list. Compaction keeps at least the current turn, even if `keep_recent_turns` is set to zero.
+Switching sessions restores the selected workflow and resets token estimates. Forks copy the current todo list and start with independent workflow and verification state. Compaction keeps at least the current turn, even if `keep_recent_turns` is set to zero.
 
 [Compaction](crates/baiji-harness/src/compaction.rs) skips prefixes containing only previously generated summaries. Both summary modes keep file lists from recorded tool calls. For long summaries, Baiji retains the beginning and the latest progress and marks the omitted middle. Original messages remain available through `recall`.
 
@@ -279,17 +459,112 @@ The CLI and TUI use the same indexed session tree. Missing parents appear as roo
 
 The TUI indexes the cumulative display rows of completed messages. Redrawing an unchanged viewport uses a binary search to find the first visible entry and copies only visible rows. Tool results inserted out of order invalidate the affected suffix. A change of width, theme or language rebuilds the layout. The streaming Markdown and reasoning rows are reused until their contents or layout change. See the [local performance measurements](docs/performance.md).
 
+### Review plans and file changes
+
+- Start a read-only run with `/plan Update Src/APIClient.rs`. A response with a top-level `## Plan` or `## 计划` heading and numbered steps can be approved. Review it and submit `/plan approve` to begin implementation. Empty Enter does nothing. Esc dismisses approval, and `/plan off` exits without executing. Normal tool confirmations still apply.
+- Use `/spec <description>` outside plan mode. Review the draft before running `/spec approve`. Unchecked tasks merge into the existing list by trimmed, case-sensitive text. Existing IDs, progress and notes survive, and completed tasks stay complete. If all matching tasks are done, implementation does not start. Auto-continue waits for approval and only follows the approved spec's tasks until you leave spec mode.
+- For interactive `write` and `edit` approvals the TUI shows creation, overwrite or edit, file sizes, changed line numbers and the final result of all replacements. Use the arrow keys, Page Up, Page Down, Home and End to review long changes. A new file and an existing empty file have distinct labels. Session replay can show proposed content only when the original file snapshot is unavailable.
+- File previews require regular UTF-8 text without NUL bytes, within the file tool's size limit (1 MiB by default) before and after the change. A changed path or file content invalidates the approval. Read the file again before retrying. If the prepared write fails, the next attempt needs fresh approval. Headless `--yes` and tools excluded from the confirmation list follow the configured non-interactive policy.
+
+### Review and undo a task
+
+In the TUI, use `/changes` to review successful built-in `write` and `edit` operations from the latest task that changed files. A task includes its automatic follow-ups. A read-only question leaves the previous review available. To keep a recovery point across several tasks, run `/checkpoint before-refactor` **before** asking Baiji to edit.
+
+| Command | Scope |
+|---|---|
+| `/changes`, `/diff` | List affected files and show the selected file's numbered changes |
+| `/changes history`, `/changes 8` | Browse retained operations or inspect a specific task |
+| `/changes op 10`, `/diff op 10` | List line blocks for operation 10 or inspect its effect |
+| `/undo task 8`, `/undo op 10`, `/undo hunk 10 2` | Preview a task, operation or individual line block |
+| `/redo` | Preview replaying the most recently undone batch |
+| `/diff src/main.rs` | Review just this file |
+| `/undo` | Preview reversing the last successful edit or write in the task |
+| `/undo src/main.rs` | Preview reversing the task's edits to this file |
+| `/undo all` | Preview reversing all tracked edits in the task |
+| `/checkpoint [name]` | Mark this point in the local edit history. Omit the name for an automatic ID |
+| `/checkpoint list`, `/restore` | List available checkpoints |
+| `/restore before-refactor` | Preview reversing tracked edits since the named checkpoint |
+
+Use **↑/↓** to select a file and **PgUp/PgDn** to scroll. In the review panel, **u** opens an undo preview for just the selected file. For a reverse operation, check the file count and removals. **y** applies the entire preview. **n** or **Esc** cancels. Enter never confirms. Wait for the run to finish before reviewing. Plan mode allows inspection and blocks undo and restore.
+
+Baiji keeps the content from immediately before each edit, including any uncommitted work. Restoring a newly created file removes that file and leaves its parent directories in place. Restoring an existing empty file keeps it empty. Baiji checks all targets before publishing, including the original paths, file metadata and exact bytes. If you edit between two Baiji writes, the review shows separate changes and blocks a combined undo. Changes made after the preview also block restoration. Resolve conflicts manually. Each replacement is atomic on its own. On a late error Baiji attempts to roll back already published files in reverse order. If a file changed again, inspect the reported conflicts. Multi-file restoration cannot guarantee atomicity across a crash.
+
+**Scope and lifetime.** The checkpoints cover only the built-in file tools. Shell commands, MCP, external agents, other clients and Git operations are outside the journal. The TUI uses the same regular UTF-8 file and size checks for automatically approved edits. By default snapshots stay in memory. Use `/checkpoint persist on` and confirm to save **plaintext snapshots** after the earliest checkpoint in the global data directory. Reopening the same session in the same project reloads them. Check `/checkpoint storage`, set `/checkpoint limit 16` (1–64 MiB), drop a named mark with `/checkpoint drop <name>` or confirm `/checkpoint persist off` to remove this session’s stored file. Redo stays in memory and new tool writes clear it. See the [Chinese guide](docs/changes-and-verification.md). Undoing past a checkpoint invalidates it. The journal keeps at most 512 operations, 64 MiB of snapshot text and 64 checkpoints. Affected checkpoints expire when older edits leave the journal, and incomplete tasks cannot be restored in bulk.
+
+### Verify a task
+
+After a task changes files through `write` or `edit`, the TUI waits for the last automatic follow-up, then selects checks for the affected languages. A normal read-only question does not start checks. Pending tasks, a draft specification, denied tools, cancellation or plan mode prevent a verification pass. You can inspect the plan and the latest result locally.
+
+| TUI command | Action |
+|---|---|
+| `/verify plan` | Show the full project plan without running it |
+| `/verify` | Check the full project manually, without starting a model run |
+| `/verify last` | Show the last report in the current session |
+| `/verify on`, `/verify off` | Change automatic verification for this TUI instance |
+
+The headless CLI requires an explicit opt-in. Preview the plan before running code from a repository.
+
+```bash
+baiji --verify-plan
+baiji -e "Fix the failing parser test" --verify
+```
+
+`--verify-plan` needs no credentials and runs no commands. `--verify` requires `-e` and is incompatible with `--plan`. With no tracked writes it checks the full project. In default text mode, answers stream to stdout and verification progress goes to stderr. An exit status of **0** means the selected checks passed, **1** means failure or timeout, **2** means blocked, **3** means no applicable checks and **130** means interrupted. Without `--verify`, the existing exit codes apply.
+
+#### How checks are selected
+
+| Project or nested module | Detected checks |
+|---|---|
+| Rust | Cargo formatting check, workspace check, Clippy with warnings denied, workspace tests |
+| Node.js | Declared `format:check`, `typecheck`, `lint`, `build` and `test` scripts via npm, pnpm or Yarn |
+| Python | Ruff formatting and lint checks when configured, then pytest |
+| Java or Kotlin | Maven or Gradle tests, preferring the local wrapper |
+
+In a mixed project, Rust-only changes select Rust checks, for example. Unrecognized file types expand the scope to all detected stacks. Documentation-only changes (`.md`, `.mdx`, `.rst`) have no inferred checks. The planner selects the nearest matching module. Common Maven reactor and Gradle layouts use root commands scoped to the module. Use a project plan for nonstandard layouts or dependencies that span modules.
+
+To replace detection, create `.baiji/verify.json` before starting Baiji. The file accepts 1–12 single-line shell commands in total. Optional `rules` entries each have a `paths` array of relative path prefixes and a `commands` array. The top-level commands always run. The full plan includes every rule. An invalid file blocks verification. Reopen Baiji after changing the list.
+
+```json
+{
+  "commands": [
+    "cargo fmt --all -- --check",
+    "cargo test --offline --locked -p baiji-app"
+  ]
+}
+```
+
+**Permissions.** Checks run sequentially through the foreground Bash tool and stop on the first failure. Normal risk controls, tool hooks, cancellation and `policy.bash_timeout_secs` apply. Built-in checks can use global trusted command rules. Project-defined commands require a fresh decision per step, even if the previous task received “allow all”. In the TUI press **y** to approve one check, **n** to decline or **Esc** to cancel. Headless `--yes` with `--verify` authorizes both the agent's tools and the project's check commands. Use it only in a trusted workspace. Build scripts and tests can run arbitrary code and change files.
+
+**Reports and repairs.** A report shows check results, elapsed times and bounded failure diagnostics. Automatic reports include net line counts for tracked file changes. A changed check plan or conflicting edits during verification block a pass. The journal covers built-in file tools only. A passing report covers the listed checks.
+
+The global `policy.verify_full_workspace` option defaults to false. Enable it to require the complete plan. `policy.verify_repair_turns` limits total repair turns across attempts. Its default of 0 uses the existing task budget. Detected environment failures skip model repair. Session history retains compact results, durations, failure categories and a plan fingerprint. It omits raw verification commands and logs.
+
+The global `~/.baiji/config.json` policy defaults to `"auto_verify": true` and `"verify_repair_attempts": 0`. Setting the latter to 1 or 2 allows extra model requests after ordinary command failures. Baiji sends the failed command and up to 2 KiB of diagnostic text to the configured provider. This can include sensitive data. The repair prompt is recorded, and diagnostics are attached only for the repair run. The model can quote them in its reply. Repairs share the task's turn budget and change history. Rechecking starts from the first check. A repair cannot drop a previously required check. The limit is two attempts even for larger settings. A project cannot enable repairs. Manual TUI checks, timeouts, denials and interruptions never trigger repair calls.
+
+### Find commands and ask a side question
+
+Press **F1**, submit `/` or use `/help [text]` in the TUI. Search in English or Chinese. Use ←/→ to cycle categories, ↑/↓ to select and Enter or Tab to fill the composer. Selecting a result never runs it. Esc closes the panel. Registered external agents and prompt templates appear alongside built-ins. Built-in names take priority. Tab can also complete subcommands, todo IDs, checkpoint names, changed file paths and running background job IDs.
+
+Ask `/btw How does this retry work?` during a main task. Baiji sends a separate request to the current model with up to eight recent visible user or assistant text entries (16 KiB total), including any visible answer in progress. Use `/btw --no-context <question>` to omit that context. File references stay literal. The question is limited to 8 KiB, with a 90-second deadline and up to 1,024 output tokens. Close with Esc or `q` to discard the panel and cancel a pending side request. If the main task asks for approval, return to it before deciding.
+
+Side questions have no tools. Their input and answer stay out of local conversation and prompt history, steering, verification and the main task's usage counters. Provider billing and retention can still apply. This behavior is specific to the TUI. Use the [Chinese command guide](docs/commands-and-btw.md) for examples.
+
+The CLI rejects unknown, repeated, missing or conflicting options with exit code 1 on stderr before setup, logging or tool registration. The value immediately following `-e` is always a message, even if it looks like an option. A suggested spelling is never applied automatically.
+
 ## Keyboard & Commands
 
 | Key         | Action                                        |
 | ----------- | --------------------------------------------- |
-| `Enter`     | Send message (mid-run = steering)             |
+| `Enter`     | Send a message or review attached references  |
+| `F1`        | Open searchable help and preserve the draft  |
+| `Tab`       | Complete a command, argument or `@path`        |
+| `y`         | Send the reviewed reference snapshot          |
 | `Esc`       | Cancel current run / stop auto-continue chain |
-| `Ctrl+O`    | Session picker (switch / fork)                |
+| `Ctrl+O`    | Search, manage, switch or fork sessions       |
 | `Ctrl+C`    | Quit                                          |
 | `PgUp/PgDn` | Scroll chat history                           |
 
-19 slash commands: `/help` `/config` `/model` `/thinking` `/plan` `/goal` `/spec` `/experts` `/subagents` `/todos` `/tasks` `/kill` `/compact` `/usage` `/status` `/session` `/fork` `/new` `/resume` — plus dynamic `/codex`-style commands for configured external agents. Ghost completion suggests as you type; `Tab` accepts.
+46 slash commands include `/memory` `/route` `/image` `/models` `/settings` `/review` `/commit` `/git` `/branch` `/history` `/blame` `/permissions` `/context` `/btw` `/pause` `/stop` `/progress` `/todo` `/continue` `/verify` `/changes` `/diff` `/undo` `/redo` `/checkpoint` `/restore` `/help` `/config` `/model` `/thinking` `/plan` `/goal` `/spec` `/experts` `/subagents` `/todos` `/tasks` `/kill` `/compact` `/usage` `/status` `/session` `/fork` `/new` `/resume` `/quit` — plus dynamic `/codex`-style commands for configured external agents. Tab accepts command suggestions or opens argument choices.
 
 ---
 
