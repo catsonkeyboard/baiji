@@ -18,6 +18,7 @@ pub struct SessionManager {
     changes: Option<crate::changes::ChangeHistory>,
     access: Option<Arc<crate::project::ProjectAccess>>,
     pub(crate) budget: Arc<baiji_agent::TaskBudget>,
+    pub(crate) verification: crate::verification::Settings,
 }
 
 pub struct SessionInfo {
@@ -36,6 +37,7 @@ impl From<AgentHarness> for SessionManager {
             changes: None,
             access: None,
             budget: Default::default(),
+            verification: Default::default(),
             workdir: harness.workdir().map(Path::to_owned),
             runtime: harness.runtime_handle(),
             todos: harness.todo_store(),
@@ -59,6 +61,7 @@ impl SessionManager {
             changes: None,
             access: None,
             budget: Default::default(),
+            verification: Default::default(),
             runtime,
             todos,
             model_revision: Default::default(),

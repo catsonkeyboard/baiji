@@ -11,6 +11,7 @@ mod run;
 mod session;
 pub mod settings;
 pub mod side_question;
+pub mod verification;
 
 pub use assemble::{AssembleOptions, SessionNotFound};
 pub use baiji_harness::persist::SessionConflict;
