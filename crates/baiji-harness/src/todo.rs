@@ -9,7 +9,7 @@
 //! 参照：Claude Code 的 TodoWrite、pi 的 todo 扩展、lean-ctx 的 ctx_task。
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 任务状态
@@ -58,6 +58,7 @@ pub struct TodoItem {
 pub struct TodoStore {
     items: Mutex<Vec<TodoItem>>,
     dirty: AtomicBool,
+    last_id: AtomicUsize,
 }
 
 impl TodoStore {
@@ -73,7 +74,24 @@ impl TodoStore {
     /// 整体替换（resume/切换会话时由 harness 调用）。
     /// 状态同步不是用户变更：不置 dirty（否则首次 run 会落一条多余快照）
     pub fn replace(&self, items: Vec<TodoItem>) {
+        self.restore(items, 0);
+    }
+
+    pub(crate) fn last_id(&self) -> usize {
+        self.last_id.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn restore(&self, items: Vec<TodoItem>, floor: usize) {
         let mut current = self.items.lock().unwrap();
+        self.last_id.store(
+            items
+                .iter()
+                .map(|t| t.id)
+                .max()
+                .unwrap_or_default()
+                .max(floor),
+            Ordering::Relaxed,
+        );
         *current = items;
         self.dirty.store(false, Ordering::Relaxed);
     }
@@ -96,9 +114,15 @@ impl TodoStore {
         self.dirty.swap(false, Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub(crate) fn add(&self, content: String) -> TodoItem {
+        self.try_add(content).unwrap()
+    }
+
+    fn try_add(&self, content: String) -> Option<TodoItem> {
         let mut items = self.items.lock().unwrap();
-        let id = items.last().map(|t| t.id + 1).unwrap_or(1);
+        let id = self.last_id().checked_add(1)?;
+        self.last_id.store(id, Ordering::Relaxed);
         let item = TodoItem {
             id,
             content,
@@ -107,7 +131,7 @@ impl TodoStore {
         };
         items.push(item.clone());
         self.mark_dirty();
-        item
+        Some(item)
     }
 
     /// 按 id 更新（只改出现的字段）；返回更新后的条目
@@ -223,7 +247,9 @@ impl baiji_agent::AgentTool for TodoTool {
                         "[Error] action=add requires a non-empty 'content'",
                     ));
                 };
-                let item = self.store.add(content.to_string());
+                let Some(item) = self.store.try_add(content.to_string()) else {
+                    return Ok(ToolOutput::err("[Error] todo ID overflow"));
+                };
                 Ok(ToolOutput::ok(format!(
                     "added task #{}: {}\n\n{}",
                     item.id,

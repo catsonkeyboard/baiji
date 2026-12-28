@@ -15,6 +15,12 @@ pub enum Lang {
 }
 
 impl Lang {
+    pub(crate) fn task_error(self) -> &'static str {
+        match self {
+            Self::Zh => "任务操作未完成 · {}",
+            Self::En => "Task action failed · {}",
+        }
+    }
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "en" | "english" => Some(Self::En),
@@ -188,6 +194,7 @@ pub struct Strings {
     pub cmd_spec_approved_tpl: &'static str,
     pub cmd_spec_already_approved: &'static str,
     /// "the spec has no '- [ ] task' lines yet — draft them first (/spec show)"
+    pub cmd_spec_complete: &'static str,
     pub cmd_spec_no_tasks: &'static str,
     /// "✗ spec approve failed: {err}"
     pub cmd_spec_approve_fail_tpl: &'static str,
@@ -362,6 +369,7 @@ impl Strings {
             cmd_spec_usage: "usage: /spec <feature> | /spec approve | /spec show | /spec list | /spec done | /spec off",
             cmd_spec_approved_tpl: "Spec '{}' approved. Tasks added to the todo list. Starting implementation.",
             cmd_spec_already_approved: "This spec has already been approved. Task progress is unchanged.",
+            cmd_spec_complete: "These tasks are already complete. Nothing was started.",
             cmd_spec_no_tasks: "the spec has no '- [ ] task' lines yet — draft them first (/spec show)",
             cmd_spec_approve_fail_tpl: "✗ spec approve failed: {}",
             cmd_spec_show_tpl: "spec:\n{}",
@@ -497,6 +505,7 @@ impl Strings {
             cmd_spec_usage: "用法：/spec <特性描述> | /spec approve | /spec show | /spec list | /spec done | /spec off",
             cmd_spec_approved_tpl: "规格「{}」已批准，任务已加入待办清单，开始实施。",
             cmd_spec_already_approved: "该规格已批准，原有任务进度保持不变。",
+            cmd_spec_complete: "这些任务已全部完成，未启动实施。",
             cmd_spec_no_tasks: "spec 中还没有 '- [ ] task' 任务行 — 请先起草（/spec show 查看）",
             cmd_spec_approve_fail_tpl: "✗ spec 批准失败: {}",
             cmd_spec_show_tpl: "spec 内容：\n{}",

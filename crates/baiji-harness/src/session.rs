@@ -97,6 +97,10 @@ impl Session {
 
 /// 用户消息 → 标题：单行、前 60 字符
 pub fn title_from(content: &str) -> String {
+    let content = ["Pursue this goal: ", "Draft the specification for: "]
+        .into_iter()
+        .find_map(|p| content.strip_prefix(p))
+        .unwrap_or(content);
     let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut title: String = flat.chars().take(60).collect();
     if flat.chars().count() > 60 {
@@ -134,6 +138,11 @@ pub struct SessionTree {
 
 impl SessionTree {
     pub fn from_metas(metas: Vec<SessionMeta>) -> Self {
+        Self::with_pins(metas, |_| false)
+    }
+
+    /// 置顶分支只在视图中提升为根，不改变原始分叉关系。
+    pub fn with_pins(metas: Vec<SessionMeta>, pinned: impl Fn(&str) -> bool) -> Self {
         let mut by_id = HashMap::with_capacity(metas.len());
         for (index, meta) in metas.iter().enumerate() {
             by_id.entry(meta.id.clone()).or_insert(index);
@@ -143,6 +152,11 @@ impl SessionTree {
             .map(|m| m.parent_id.as_ref().and_then(|id| by_id.get(id).copied()))
             .collect();
         Self::break_cycles(&mut parents);
+        for (meta, parent) in metas.iter().zip(&mut parents) {
+            if pinned(&meta.id) {
+                *parent = None;
+            }
+        }
         let mut children = vec![Vec::new(); metas.len()];
         let mut roots = Vec::new();
         for (index, parent) in parents.iter().enumerate() {
@@ -155,7 +169,12 @@ impl SessionTree {
                 None => roots.push(index),
             }
         }
-        roots.sort_by(|&a, &b| metas[b].created_at.cmp(&metas[a].created_at));
+        roots.sort_by_key(|&i| {
+            (
+                !pinned(&metas[i].id),
+                std::cmp::Reverse(&metas[i].created_at),
+            )
+        });
         for group in &mut children {
             group.sort_by(|&a, &b| metas[a].created_at.cmp(&metas[b].created_at));
         }
@@ -304,6 +323,8 @@ mod tests {
 
     #[test]
     fn test_derive_title() {
+        assert_eq!(title_from("Pursue this goal:  启动\n验收"), "启动 验收");
+        assert_eq!(title_from("Draft the specification for: CLI"), "CLI");
         let mut session = Session::new(None);
         session
             .messages
@@ -389,6 +410,13 @@ mod tests {
             title: None,
             project: None,
         };
+        let pinned =
+            SessionTree::with_pins(vec![root.clone(), child.clone(), grand.clone()], |id| {
+                id == "s2"
+            });
+        assert_eq!(pinned.roots()[0], &child);
+        assert_eq!(pinned.roots()[0].parent_id.as_deref(), Some("s1"));
+        assert_eq!(pinned.children_of("s2"), vec![&grand]);
         let tree = SessionTree::from_metas(vec![root, child.clone(), grand]);
 
         assert_eq!(tree.roots().len(), 1);

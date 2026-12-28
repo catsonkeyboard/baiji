@@ -62,6 +62,13 @@
     "compression_enabled": true,
     "verbosity_steer": false,
     "auto_continue": false,
+    "auto_verify": true,
+    "max_task_tokens": 0,
+    "repeated_tool_limit": 3,
+    "no_progress_limit": 4,
+    "verify_repair_attempts": 0,
+    "verify_repair_turns": 0,
+    "verify_full_workspace": false,
     "auto_continue_max_turns": 96,
     "auto_approve_readonly": true,
     "trusted_commands": []

@@ -1,25 +1,51 @@
 //! 规格草稿、任务清单、目标和专家模式。工作流按会话隔离，规格文件属于工作目录。
-use crate::{AgentHarness, Record, TodoItem, TodoStatus};
+use crate::{AgentHarness, TaskStatus, TodoItem, TodoStatus};
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-/// 工作流模式状态（spec / goal / experts；会话内存态）
-#[derive(Default)]
-pub(super) struct Workflow {
-    spec: Option<ActiveSpec>,
-    goal: Option<String>,
-    experts: bool,
+/// Recoverable fields only. A spec path is always derived from the current workspace.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Workflow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) spec: Option<ActiveSpec>,
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    pub(crate) spec_tasks: HashSet<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) goal: Option<String>,
+    pub(crate) experts: bool,
+    pub(crate) status: TaskStatus,
+    pub(crate) last_todo_id: usize,
+    pub(crate) turns: u32,
+    pub(crate) tokens: u64,
+    pub(crate) estimated: bool,
+    pub(crate) stagnant_runs: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) blocker: Option<crate::TaskBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) verification: Option<crate::VerificationSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) verification_history: Vec<crate::VerificationSummary>,
+    #[serde(skip)]
+    pub(crate) paused: bool,
 }
 
-/// 活跃 spec
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveSpec {
     pub slug: String,
     pub phase: SpecPhase,
+    #[serde(skip)]
     pub path: PathBuf,
     pub description: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SpecPhase {
     Draft,
     Implement,
@@ -29,6 +55,7 @@ pub enum SpecPhase {
 pub enum SpecApproval {
     NoDraft,
     NoTasks,
+    AlreadyComplete,
     AlreadyApproved,
     Approved(String),
 }
@@ -52,7 +79,6 @@ fn spec_slug(description: &str) -> String {
         separator = true;
     }
     if name.is_empty() || name.len() > 240 {
-        use sha2::{Digest, Sha256};
         name.truncate(name.floor_char_boundary(220));
         let prefix = if name.is_empty() {
             "spec"
@@ -65,12 +91,74 @@ fn spec_slug(description: &str) -> String {
     name
 }
 
+fn valid_slug(slug: &str) -> bool {
+    !slug.trim().is_empty()
+        && !matches!(slug, "." | "..")
+        && !slug.contains(['/', '\\', ':'])
+        && !slug.chars().any(char::is_control)
+        && slug.len() <= 252
+}
+
+fn digest(content: &str) -> String {
+    format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
 impl AgentHarness {
     // ---- 工作流模式（spec / goal / experts）----
 
     /// spec 目录（默认项目 .baiji/specs）
     pub fn set_spec_dir(&mut self, dir: impl Into<PathBuf>) {
         self.spec_dir = Some(dir.into());
+        self.rebind_spec();
+    }
+
+    pub(crate) fn rebind_spec(&mut self) {
+        let dir = self.spec_directory();
+        if let Some(spec) = &mut self.workflow.spec {
+            spec.path = match dir {
+                Ok(root) if valid_slug(&spec.slug) => root.join(format!("{}.md", spec.slug)),
+                _ => PathBuf::new(),
+            };
+        }
+    }
+
+    pub fn spec_content(&self) -> Result<String> {
+        use std::io::Read;
+        let spec = self
+            .workflow
+            .spec
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no active spec"))?;
+        anyhow::ensure!(valid_slug(&spec.slug), "invalid spec name");
+        let dir = self.spec_directory()?;
+        let path = dir.join(format!("{}.md", spec.slug));
+        if let Some(workdir) = self.workdir() {
+            anyhow::ensure!(
+                dir.canonicalize()?.starts_with(workdir.canonicalize()?),
+                "spec directory outside workspace"
+            );
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        const LIMIT: u64 = 1024 * 1024;
+        anyhow::ensure!(meta.is_file() && meta.len() <= LIMIT, "invalid spec file");
+        let mut content = String::new();
+        std::fs::File::open(path)?
+            .take(LIMIT + 1)
+            .read_to_string(&mut content)?;
+        anyhow::ensure!(
+            content.len() as u64 <= LIMIT && !content.contains('\0'),
+            "invalid spec content"
+        );
+        Ok(content)
+    }
+
+    pub(crate) fn checked_spec(&self) -> Result<String> {
+        let content = self.spec_content()?;
+        anyhow::ensure!(
+            self.workflow.spec.as_ref().and_then(|s| s.digest.as_ref()) == Some(&digest(&content)),
+            "approved specification changed; review with /spec show before reapproving"
+        );
+        Ok(content)
     }
 
     fn spec_directory(&self) -> Result<PathBuf> {
@@ -94,23 +182,39 @@ impl AgentHarness {
     /// 开始 spec 草稿阶段：`<slug>.md` 由模型起草（软约束：只写这个文件）
     pub fn spec_start(&mut self, slug: &str, description: &str) -> Result<PathBuf> {
         self.ensure_writable()?;
-        anyhow::ensure!(
-            !slug.trim().is_empty()
-                && !matches!(slug, "." | "..")
-                && !slug.contains(['/', '\\'])
-                && !slug.chars().any(char::is_control)
-                && slug.len() <= 252,
-            "invalid spec name"
-        );
+        anyhow::ensure!(valid_slug(slug), "invalid spec name");
         let dir = self.spec_directory()?;
+        if let Some(workdir) = self.workdir() {
+            let ancestor = dir
+                .ancestors()
+                .find(|d| d.exists())
+                .ok_or_else(|| anyhow::anyhow!("missing spec parent"))?;
+            anyhow::ensure!(
+                ancestor
+                    .canonicalize()?
+                    .starts_with(workdir.canonicalize()?),
+                "spec directory outside workspace"
+            );
+        }
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{slug}.md"));
-        self.workflow.spec = Some(ActiveSpec {
-            slug: slug.to_string(),
+        let mut next = self.workflow.clone();
+        next.spec_tasks.clear();
+        if next.status == TaskStatus::Cancelled {
+            next.goal = None;
+        }
+        next.spec = Some(ActiveSpec {
+            slug: slug.into(),
             phase: SpecPhase::Draft,
             path: path.clone(),
-            description: description.to_string(),
+            description: description.into(),
+            digest: None,
         });
+        next.status = TaskStatus::Pending;
+        next.blocker = None;
+        next.paused = false;
+        next.verification = None;
+        self.save_workflow(next, None)?;
         Ok(path)
     }
 
@@ -126,58 +230,126 @@ impl AgentHarness {
     /// 只允许草稿进入实施阶段。重复批准不能重建待办，也不能重复触发实施。
     pub fn spec_approval(&mut self) -> Result<SpecApproval> {
         self.ensure_writable()?;
-        let Some(spec) = self.workflow.spec.as_mut() else {
+        anyhow::ensure!(
+            self.workflow.status != TaskStatus::Cancelled,
+            "task cancelled; start a new specification"
+        );
+        let Some(spec) = self.workflow.spec.as_ref() else {
             return Ok(SpecApproval::NoDraft);
         };
-        if spec.phase == SpecPhase::Implement {
-            return Ok(SpecApproval::AlreadyApproved);
-        }
-        let content = match std::fs::read_to_string(&spec.path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        let content = match self.spec_content() {
+            Ok(text) => text,
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 return Ok(SpecApproval::NoTasks);
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         };
-        let tasks: Vec<String> = content
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("- [ ] ").map(str::to_string))
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tasks.is_empty() {
-            return Ok(SpecApproval::NoTasks);
+        let hash = digest(&content);
+        if spec.phase == SpecPhase::Implement && spec.digest.as_ref() == Some(&hash) {
+            return Ok(SpecApproval::AlreadyApproved);
         }
-        let items: Vec<TodoItem> = tasks
-            .into_iter()
-            .enumerate()
-            .map(|(i, content)| TodoItem {
-                id: i + 1,
-                content,
+        let slug = spec.slug.clone();
+        // 读实时清单，保留尚未写入上一份快照的进度。新任务先在副本中合并。
+        let mut items = self
+            .todos
+            .as_ref()
+            .map(|todos| todos.items())
+            .unwrap_or_else(|| self.session.todos.clone());
+        let existing: HashSet<String> = items
+            .iter()
+            .map(|item| item.content.trim().to_owned())
+            .collect();
+        let mut last_id = items
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap_or(0)
+            .max(self.workflow.last_todo_id);
+        let mut names = HashSet::new();
+        for task in content
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("- [ ] "))
+            .map(str::trim)
+            .filter(|task| !task.is_empty())
+        {
+            if !names.insert(task) || existing.contains(task) {
+                continue;
+            }
+            last_id = last_id
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("todo ID overflow"))?;
+            items.push(TodoItem {
+                id: last_id,
+                content: task.to_owned(),
                 status: TodoStatus::Pending,
                 note: None,
-            })
-            .collect();
-        let _lock = self
-            .store
-            .lock(&self.session.meta.id, Some(self.log_revision))?;
-        self.store.append_locked(
-            &self.session.meta.id,
-            &Record::Todo {
-                items: items.clone(),
-            },
-        )?;
-        self.log_revision = self.store.revision(&self.session.meta.id)?;
-        self.session.todos = items;
-        if let Some(todos) = &self.todos {
-            todos.replace(self.session.todos.clone());
+            });
         }
-        spec.phase = SpecPhase::Implement;
-        Ok(SpecApproval::Approved(spec.slug.clone()))
+        if names.is_empty() {
+            return Ok(SpecApproval::NoTasks);
+        }
+        let ids: HashSet<_> = items
+            .iter()
+            .filter(|item| names.contains(item.content.trim()))
+            .map(|item| item.id)
+            .collect();
+        if !items
+            .iter()
+            .any(|item| ids.contains(&item.id) && item.status != TodoStatus::Done)
+        {
+            return Ok(SpecApproval::AlreadyComplete);
+        }
+        let mut next = self.workflow.clone();
+        let approved = next.spec.as_mut().unwrap();
+        approved.phase = SpecPhase::Implement;
+        approved.digest = Some(hash);
+        next.spec_tasks = ids;
+        next.last_todo_id = last_id;
+        next.status = TaskStatus::Pending;
+        next.paused = false;
+        next.verification = None;
+        next.blocker = None;
+        self.save_workflow(next, Some(items))?;
+        Ok(SpecApproval::Approved(slug))
+    }
+
+    /// 起草阶段停下来等待批准。实施阶段不能因不属于当前规格的旧待办而继续执行。
+    pub fn has_continuation_work(&self) -> bool {
+        if self.workflow.paused {
+            return false;
+        }
+        match self.spec_active() {
+            None => self.has_open_todos(),
+            Some(spec) => {
+                spec.phase == SpecPhase::Implement
+                    && self.todos_snapshot().iter().any(|item| {
+                        item.status != TodoStatus::Done
+                            && self.workflow.spec_tasks.contains(&item.id)
+                    })
+            }
+        }
     }
 
     /// 结束 spec（done/off 均清除活跃状态；文件保留）
-    pub fn spec_end(&mut self) {
-        self.workflow.spec = None;
+    pub fn spec_end(&mut self) -> Result<()> {
+        let mut next = self.workflow.clone();
+        next.spec = None;
+        next.spec_tasks.clear();
+        if next.status == TaskStatus::Cancelled {
+            return self.save_workflow(next, None);
+        }
+        next.paused &= next.goal.is_some();
+        next.status = if next.goal.is_some() {
+            TaskStatus::Pending
+        } else {
+            TaskStatus::Idle
+        };
+        next.blocker = None;
+        self.save_workflow(next, None)
     }
 
     /// 列出 spec 目录的文件名
@@ -199,16 +371,37 @@ impl AgentHarness {
     }
 
     /// goal 模式：目标注入系统提示 + 自动接力持续到目标完成
-    pub fn goal_set(&mut self, objective: &str) {
-        self.workflow.goal = Some(objective.to_string());
+    pub fn goal_set(&mut self, objective: &str) -> Result<()> {
+        anyhow::ensure!(!objective.trim().is_empty(), "missing goal");
+        let mut next = self.workflow.clone();
+        if next.status == TaskStatus::Cancelled {
+            next.spec = None;
+            next.spec_tasks.clear();
+        }
+        next.goal = Some(objective.to_owned());
+        next.status = TaskStatus::Pending;
+        next.paused = false;
+        next.verification = None;
+        next.blocker = None;
+        self.save_workflow(next, None)
     }
 
     pub fn goal_active(&self) -> bool {
         self.workflow.goal.is_some()
     }
 
-    pub fn goal_end(&mut self) {
-        self.workflow.goal = None;
+    pub fn goal_end(&mut self) -> Result<()> {
+        let mut next = self.workflow.clone();
+        next.goal = None;
+        if next.status == TaskStatus::Cancelled {
+            return self.save_workflow(next, None);
+        }
+        if next.spec.is_none() {
+            next.paused = false;
+            next.status = TaskStatus::Idle;
+            next.blocker = None;
+        }
+        self.save_workflow(next, None)
     }
 
     pub fn goal_objective(&self) -> Option<&str> {
@@ -216,8 +409,10 @@ impl AgentHarness {
     }
 
     /// experts 编排模式：主代理作为 orchestrator 委派专家子代理
-    pub fn experts_set(&mut self, on: bool) {
-        self.workflow.experts = on;
+    pub fn experts_set(&mut self, on: bool) -> Result<()> {
+        let mut next = self.workflow.clone();
+        next.experts = on;
+        self.save_workflow(next, None)
     }
 
     pub fn experts_active(&self) -> bool {
@@ -247,6 +442,9 @@ impl AgentHarness {
     }
 
     pub(super) fn append_workflow_prompt(&self, prompt: &mut String) {
+        if self.workflow.paused {
+            return;
+        }
         // 工作流模式段：spec 草稿 / spec 实施 / goal / experts
         if let Some(spec) = &self.workflow.spec {
             match spec.phase {
@@ -255,16 +453,19 @@ impl AgentHarness {
                         "\n\n## Spec drafting: {}\nWrite the specification for: {}. The ONLY \
                          file you may create or modify is {}. Structure it as:\n# Spec: <title>\n## \
                          Requirements\n- ...\n## Design\n...\n## Tasks\n- [ ] concrete, verifiable \
-                         task per line (these become the todo list on approval)\nEnd your turn by \
+                         task per line (these merge into the todo list on approval)\nEnd your turn by \
                          summarizing the spec and asking the user to review it (/spec approve).",
                         spec.slug, spec.description, spec.path.display()
                     ));
                 }
                 SpecPhase::Implement => {
-                    let content = std::fs::read_to_string(&spec.path).unwrap_or_default();
+                    let Ok(content) = self.checked_spec() else {
+                        return;
+                    };
                     prompt.push_str(&format!(
                         "\n\n## Active spec: {}\nImplement this specification exactly. Track \
-                         progress with the todo tool (tasks were seeded from the spec). The spec:\n{}",
+                         progress using the merged todo list. Keep completed tasks, notes, and \
+                         unrelated work intact. Only implement outstanding tasks for this spec.\n{}",
                         spec.slug, content
                     ));
                 }

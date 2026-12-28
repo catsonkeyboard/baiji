@@ -8,23 +8,34 @@
 //! - run loop：用户输入 → runtime → 持久化
 
 pub mod compaction;
+mod context;
+pub use context::ContextReport;
 pub mod instructions;
+mod library;
 pub mod memory;
 pub mod persist;
 pub mod recall;
+mod recovery;
+pub use recovery::{
+    FailureKind, TaskBlock, TaskProgress, TaskStatus, VerificationLease, VerificationStatus,
+    VerificationSummary,
+};
 mod run;
 mod run_events;
+mod task;
+pub use task::Intervention;
 pub mod session;
 pub mod skills;
 pub mod stub;
 pub mod templates;
 pub mod todo;
 mod workflow;
-use workflow::Workflow;
+pub use workflow::Workflow;
 pub use workflow::{ActiveSpec, SpecApproval, SpecPhase};
 
 pub use compaction::{CompactionPolicy, compact, compact_with_llm, estimate_tokens};
 pub use instructions::load_project_instructions;
+pub use library::{SessionCatalog, SessionEdit, SessionLabels, SessionLibrary, SessionSummary};
 pub use memory::{MemoryEntry, MemoryKind, MemoryStore, MemoryTool, memory_section, project_key};
 pub use persist::{JsonlStore, Record};
 pub use recall::{RecallTool, SessionCursor};
@@ -54,7 +65,7 @@ fn utc_timestamp(value: time::OffsetDateTime) -> String {
 /// 自动接力的固定输入（用户可见、进入会话历史——下一轮模型自然衔接）
 pub const AUTO_CONTINUE_PROMPT: &str = "继续，按 todo 清单推进任务";
 
-/// 自动接力输入之外的固定指令：计划批准后进入执行（TUI Enter 路径，
+/// 自动接力输入之外的固定指令：计划批准后进入执行（TUI /plan approve 路径，
 /// 用户可见、进入会话历史——下一轮模型据此开始实施）
 pub const PLAN_EXECUTE_PROMPT: &str =
     "计划已批准。退出只读规划态，按上面给出的计划开始实施；偏离计划前先说明原因。";
@@ -64,7 +75,9 @@ const PLAN_MODE_SECTION: &str = "\
 ## Plan mode (read-only)
 You are planning, not executing. This session is read-only: file-modifying and side-effect \
 tools are blocked and not shown to you. Explore the codebase with read-only tools \
-(read/search/grep/task) and end your turn with a concrete implementation plan:
+(read/search/grep/task). When ready, use the Markdown heading `## Plan` or `## 计划` \
+followed by numbered implementation steps. Avoid this heading for questions, examples \
+or ordinary explanations. Include:
 - Goal, key design decisions (with tradeoffs and the choice made),
 - Ordered steps naming the exact files/functions to change,
 - How each step will be verified.
@@ -178,8 +191,7 @@ pub struct AgentHarness {
     session_cursor: Option<SessionCursor>,
     /// 可定义子代理角色注册表（None = 未启用 agent 文件/角色分发）
     subagents: Option<Arc<baiji_agent::SubagentRegistry>>,
-    /// 工作流模式（spec 驱动 / goal 驱动 / experts 编排；会话内存态不持久化，
-    /// spec 文件本身在磁盘）
+    /// Session-local work is checkpointed in Task records. The spec body remains on disk.
     workflow: Workflow,
     /// spec 文件目录（默认 .baiji/specs；main 装配注入）
     spec_dir: Option<PathBuf>,
@@ -237,8 +249,10 @@ impl AgentHarness {
         session_id: &str,
     ) -> Result<Self> {
         let store = JsonlStore::new(store_dir);
-        let (session, revision) = store.resume(session_id)?;
-        Ok(Self::from_session(runtime, store, session, revision))
+        let (session, revision, workflow) = store.resume(session_id)?;
+        let mut h = Self::from_session(runtime, store, session, revision);
+        h.restore_workflow(workflow);
+        Ok(h)
     }
 
     fn from_session(
@@ -429,7 +443,7 @@ impl AgentHarness {
     }
 
     pub fn set_todos(&mut self, store: Arc<TodoStore>) {
-        store.replace(self.session.todos.clone());
+        store.restore(self.session.todos.clone(), self.workflow.last_todo_id);
         self.todos = Some(store);
     }
 
@@ -441,12 +455,23 @@ impl AgentHarness {
 
     /// 是否有未完成任务（自动接力的判定条件）
     pub fn has_open_todos(&self) -> bool {
-        self.todos.as_ref().is_some_and(|t| t.has_open())
+        self.todos.as_ref().map_or_else(
+            || {
+                self.session
+                    .todos
+                    .iter()
+                    .any(|item| item.status != TodoStatus::Done)
+            },
+            |t| t.has_open(),
+        )
     }
 
-    /// 当前任务清单快照（UI 悬浮面板渲染用；未配置时为空）
+    /// 当前任务清单快照。运行时存储尚未接线时使用已恢复的清单。
     pub fn todos_snapshot(&self) -> Vec<TodoItem> {
-        self.todos.as_ref().map(|t| t.items()).unwrap_or_default()
+        self.todos
+            .as_ref()
+            .map(|t| t.items())
+            .unwrap_or_else(|| self.session.todos.clone())
     }
 
     /// 版本与消息数均吻合的有效锚点（否则 None = 用全量字符估算）
@@ -466,6 +491,20 @@ impl AgentHarness {
     /// 列出存储中的全部会话（供 UI 选择器）
     pub fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
         self.store.list()
+    }
+
+    pub fn session_library(&self) -> SessionLibrary {
+        SessionLibrary::new(self.store.dir.clone(), self.workspace_project.clone())
+    }
+
+    pub fn edit_session(&mut self, id: &str, edit: SessionEdit) -> Result<SessionLabels> {
+        let labels = self.session_library().edit(id, edit)?;
+        if self.session.meta.id == id
+            && let Some(title) = &labels.title
+        {
+            self.session.meta.title = Some(title.clone());
+        }
+        Ok(labels)
     }
 
     /// 会话边界只在新历史就绪后切换，工具和 UI 持有的共享句柄保持有效。
@@ -500,11 +539,12 @@ impl AgentHarness {
 
     /// 切换到已有会话（历史从 JSONL 重放）
     pub fn switch_session(&mut self, session_id: &str) -> Result<()> {
-        let (session, revision) = self.store.resume(session_id)?;
+        let (session, revision, workflow) = self.store.resume(session_id)?;
         session
             .meta
             .check_project(self.workspace_project.as_deref())?;
         self.activate_session(session, revision);
+        self.restore_workflow(workflow);
         info!("switched to session {session_id}");
         Ok(())
     }
@@ -597,6 +637,7 @@ impl AgentHarness {
         let dir = dir.into();
         self.workspace_project = Some(project_key(&dir));
         self.workdir = Some(dir);
+        self.rebind_spec();
     }
 
     /// 启用可定义子代理角色（task 工具分发与系统提示 Subagents 段共享同一注册表）
@@ -685,6 +726,9 @@ impl AgentHarness {
         {
             prompt.push_str("\n\n");
             prompt.push_str(&section);
+            if self.workflow.paused {
+                prompt.push_str("\nSaved work is paused. Do not resume it or modify these tasks based on history alone.");
+            }
         }
         // 可定义子代理角色清单（progressive disclosure：模型按 agent 名分发）
         if let Some(section) = subagents_section(
@@ -817,6 +861,58 @@ mod tests {
         fn provider_name(&self) -> &str {
             "mock"
         }
+    }
+
+    #[test]
+    fn context_report_keeps_provider_offsets_and_project_text_out_of_history_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut h = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+        let base = h.context_report();
+        assert_eq!(base.remaining(0), None);
+        assert_eq!(base.schemas, 0);
+        h.set_context_window(100_000);
+        h.set_project_instructions(Some("project only".to_string()));
+        h.session.messages = vec![
+            Message::system("[Conversation Summary]\nold work"),
+            Message::user("hello"),
+            Message::tool("").with_tool_results(vec![baiji_ai::ToolResult {
+                content: "[ctx stub: old result]".into(),
+                status: None,
+                tool_call_id: "t".into(),
+            }]),
+        ];
+        let expected = estimate_tokens(&h.session.messages);
+        h.usage_anchor = Some(UsageAnchor {
+            tokens: expected + 1234,
+            estimated: expected,
+            message_count: 3,
+            version: h.history_version,
+        });
+        let r = h.context_report();
+        assert_eq!(r.history + r.results, expected);
+        assert_eq!(
+            r.project,
+            baiji_context::estimate_text_tokens("project only")
+        );
+        assert_eq!(
+            r.results,
+            baiji_context::estimate_text_tokens("[ctx stub: old result]")
+        );
+        assert_eq!((r.stubs, r.summaries), (1, 1));
+        assert_eq!(
+            r.total(47),
+            expected + baiji_context::estimate_text_tokens(&h.system_prompt()) + 47
+        );
+        assert_eq!(r.remaining(47), Some(h.context_budget() - r.total(47)));
+        assert_eq!(r.remaining(usize::MAX), Some(0));
+        assert_eq!(r.compaction_load, expected + 1234);
+        assert!(h.valid_usage_anchor().is_some());
+        h.invalidate_usage_anchor();
+        h.compaction.max_estimated_tokens = usize::MAX;
+        let updated = h.context_report();
+        assert_eq!(updated.compaction_load, expected);
+        assert_eq!(updated.compact_at, None);
     }
 
     #[test]
@@ -1133,6 +1229,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn references_stay_out_of_history_on_success_failure_and_followup() {
+        for fail in [false, true] {
+            let provider = ImageCaptureProvider::new(fail);
+            let dir = tempfile::tempdir().unwrap();
+            let runtime =
+                Arc::new(AgentRuntime::new(provider.clone()).with_tools(ToolRegistry::new()));
+            let mut harness = AgentHarness::new(runtime.clone(), dir.path()).unwrap();
+            let id = harness.session().meta.id.clone();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let steering = SteeringQueue::new();
+            let result = harness
+                .run_with_options(
+                    "review @demo",
+                    vec![],
+                    &tx,
+                    &cancel,
+                    &steering,
+                    baiji_agent::RunOptions {
+                        task: None,
+                        permissions: None,
+                        input_context: "\nONLY_THIS_REQUEST",
+                        turn_limit: None,
+                    },
+                )
+                .await;
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(harness.session().messages[0].content, "review @demo");
+            assert_eq!(
+                harness.session().meta.title.as_deref(),
+                Some("review @demo")
+            );
+            if !fail {
+                harness
+                    .run("followup", &tx, &cancel, &steering)
+                    .await
+                    .unwrap();
+            }
+            let requests = provider.requests.lock().unwrap();
+            let initial = requests[0].last().unwrap();
+            assert_eq!(initial.0, baiji_ai::Role::User);
+            assert_eq!(initial.1, "review @demo\nONLY_THIS_REQUEST");
+            assert!(
+                requests
+                    .iter()
+                    .skip(1)
+                    .flatten()
+                    .all(|(_, text, _)| !text.contains("ONLY_THIS_REQUEST"))
+            );
+            let log = std::fs::read_to_string(dir.path().join(format!("{id}.jsonl"))).unwrap();
+            assert!(!log.contains("ONLY_THIS_REQUEST"));
+            let reloaded = AgentHarness::load(runtime, dir.path(), &id).unwrap();
+            assert_eq!(reloaded.session().messages[0].content, "review @demo");
+        }
+    }
+
+    #[tokio::test]
     async fn test_images_reach_the_request_and_are_dropped_afterwards() {
         let provider = ImageCaptureProvider::new(false);
         let dir = tempfile::tempdir().unwrap();
@@ -1257,7 +1410,7 @@ mod tests {
             AgentHarness::new_with_project(runtime.clone(), &sessions, Some("workspace_b".into()))
                 .unwrap();
         let original = h.session.meta.id.clone();
-        h.goal_set("keep me");
+        h.goal_set("keep me").unwrap();
         assert!(h.switch_session(&other.session.meta.id).is_err());
         assert_eq!(h.session.meta.id, original);
         assert_eq!(h.goal_objective(), Some("keep me"));
@@ -1653,8 +1806,8 @@ mod tests {
         h.set_spec_dir(dir.path().join("specs"));
         for switch in [false, true] {
             h.spec_start("private", "session-only spec").unwrap();
-            h.goal_set("private to session");
-            h.experts_set(true);
+            h.goal_set("private to session").unwrap();
+            h.experts_set(true).unwrap();
             h.run("hi", &tx, &CancellationToken::new(), &SteeringQueue::new())
                 .await
                 .unwrap();
@@ -1664,8 +1817,13 @@ mod tests {
             } else {
                 h.start_new_session().unwrap();
             }
-            assert!(!h.goal_active() && !h.experts_active());
-            assert!(h.spec_active().is_none());
+            assert_eq!(h.goal_active(), switch);
+            assert_eq!(h.experts_active(), switch);
+            assert_eq!(h.spec_active().is_some(), switch);
+            if switch {
+                assert!(h.task_progress().unwrap().paused);
+                assert!(!h.system_prompt().contains("Drive autonomously"));
+            }
             assert!(h.last_context_tokens.is_none());
             assert!(h.valid_usage_anchor().is_none());
         }
@@ -2244,6 +2402,77 @@ mod tests {
     }
 
     #[test]
+    fn approve_spec_merges_tasks_without_resetting_existing_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut h = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+        h.set_spec_dir(dir.path().join("specs"));
+        let todos = Arc::new(TodoStore::new());
+        h.set_todos(todos.clone());
+        todos.add("other task".into());
+        todos.add("API".into());
+        todos
+            .update(2, Some(TodoStatus::Done), None, Some(Some("tested".into())))
+            .unwrap();
+        let path = h.spec_start("merge", "preserve progress").unwrap();
+        assert!(!h.has_continuation_work(), "the draft must await approval");
+        std::fs::write(path, "- [ ] API  \n- [ ] api\n- [ ] api\n- [ ]   \n").unwrap();
+        assert!(h.spec_approve().unwrap());
+        let replayed = h.store.load(&h.session.meta.id).unwrap();
+        for items in [todos.items(), replayed.todos] {
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|i| (i.id, i.content.as_str()))
+                    .collect::<Vec<_>>(),
+                [(1, "other task"), (2, "API"), (3, "api")]
+            );
+            assert_eq!(items[1].status, TodoStatus::Done);
+            assert_eq!(items[1].note.as_deref(), Some("tested"));
+            assert_eq!(items[2].status, TodoStatus::Pending);
+        }
+        assert!(h.has_continuation_work());
+        todos.update(3, Some(TodoStatus::Done), None, None).unwrap();
+        assert!(h.has_open_todos(), "unrelated tasks must survive approval");
+        assert!(!h.has_continuation_work(), "only unrelated work remains");
+        h.spec_end().unwrap();
+        assert!(h.has_continuation_work());
+    }
+
+    #[test]
+    fn completed_spec_tasks_do_not_restart_work_or_mutate_unrelated_todos() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
+        let mut h = AgentHarness::new(runtime, dir.path().join("sessions")).unwrap();
+        h.set_spec_dir(dir.path().join("specs"));
+        let todos = Arc::new(TodoStore::new());
+        h.set_todos(todos.clone());
+        todos.add("done already".into());
+        todos.update(1, Some(TodoStatus::Done), None, None).unwrap();
+        todos.add("other".into());
+        todos
+            .update(
+                2,
+                Some(TodoStatus::InProgress),
+                None,
+                Some(Some("in review".into())),
+            )
+            .unwrap();
+        let path = h.spec_start("tasks", "steps").unwrap();
+        std::fs::write(&path, "- [ ] done already\n").unwrap();
+        let before = h.store.revision(&h.session.meta.id).unwrap();
+        assert_eq!(h.spec_approval().unwrap(), SpecApproval::AlreadyComplete);
+        assert_eq!(h.store.revision(&h.session.meta.id).unwrap(), before);
+        assert_eq!(h.spec_active().unwrap().phase, SpecPhase::Draft);
+        std::fs::write(&path, "- [ ] other\n").unwrap();
+        assert!(h.spec_approve().unwrap());
+        let items = h.store.load(&h.session.meta.id).unwrap().todos;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].status, TodoStatus::InProgress);
+        assert_eq!(items[1].note.as_deref(), Some("in review"));
+    }
+
+    #[test]
     fn repeated_spec_approval_cannot_reset_progress_or_append_another_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(AgentRuntime::new(Arc::new(EchoProvider)));
@@ -2325,8 +2554,8 @@ mod tests {
         );
 
         // goal 段 + summary + experts 段
-        harness.goal_set("make all tests pass");
-        harness.experts_set(true);
+        harness.goal_set("make all tests pass").unwrap();
+        harness.experts_set(true).unwrap();
         let prompt = harness.system_prompt();
         assert!(prompt.contains("## Goal"), "{prompt}");
         assert!(prompt.contains("make all tests pass"));
@@ -2340,9 +2569,9 @@ mod tests {
         );
 
         // 结束：段落消失
-        harness.spec_end();
-        harness.goal_end();
-        harness.experts_set(false);
+        harness.spec_end().unwrap();
+        harness.goal_end().unwrap();
+        harness.experts_set(false).unwrap();
         assert!(harness.workflow_summary().is_empty());
     }
 

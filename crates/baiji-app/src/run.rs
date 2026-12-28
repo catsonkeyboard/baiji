@@ -24,6 +24,12 @@ pub struct RunRequest {
     pub images: Vec<ImagePart>,
 }
 
+impl From<&str> for RunRequest {
+    fn from(input: &str) -> Self {
+        Self::text(input)
+    }
+}
+
 impl RunRequest {
     pub fn text(input: impl Into<String>) -> Self {
         Self {
@@ -38,6 +44,9 @@ pub struct RunControl {
     pub cancel: CancellationToken,
     pub steering: Arc<SteeringQueue>,
     pub turn_limit: Option<u32>,
+    pub followup: bool,
+    /// Only the initiating client may carry a lease into an automatic continuation.
+    pub permissions: Option<baiji_agent::permissions::TaskPermissions>,
 }
 
 impl RunControl {
@@ -109,8 +118,11 @@ impl SessionManager {
         let Ok(h) = self.harness.try_lock() else {
             return Continuation::Stop;
         };
+        if !h.may_auto_continue() {
+            return Continuation::Stop;
+        }
         let enabled = policy.enabled || h.goal_active();
-        let open = h.has_open_todos();
+        let open = h.has_continuation_work();
         if baiji_harness::should_auto_continue(enabled, policy.max_turns, open, used, true) {
             Continuation::Continue(baiji_harness::AUTO_CONTINUE_PROMPT)
         } else if enabled && open {
@@ -155,14 +167,22 @@ impl SessionManager {
             .map_err(|_| anyhow::anyhow!("session is busy"))?;
         let (answer, cancelled) = match request.into() {
             SessionAction::Conversation(request) => {
+                if !control.followup {
+                    self.budget.reset();
+                }
                 let answer = h
-                    .run_with_turn_limit(
+                    .run_with_options(
                         request.input,
                         request.images,
                         &events,
                         &control.cancel,
                         &control.steering,
-                        control.turn_limit,
+                        baiji_agent::RunOptions {
+                            turn_limit: control.turn_limit,
+                            task: Some(&self.budget),
+                            permissions: control.permissions.as_ref(),
+                            input_context: "",
+                        },
                     )
                     .await?;
                 (answer, false)
@@ -332,7 +352,7 @@ mod tests {
             max_turns: 3,
         };
         assert_eq!(session.continuation(policy, 1, false), Continuation::Stop);
-        session.set_goal(Some("goal")).await;
+        session.set_goal(Some("goal")).await.unwrap();
         assert!(matches!(
             session.continuation(policy, 1, false),
             Continuation::Continue(_)
@@ -345,6 +365,12 @@ mod tests {
         session.set_plan_mode(true);
         assert_eq!(session.continuation(policy, 1, false), Continuation::Stop);
         session.set_plan_mode(false);
+        session.record_turn_limit().unwrap();
+        assert_eq!(session.continuation(policy, 1, false), Continuation::Stop);
+        assert_eq!(
+            session.task_progress().unwrap().blocker,
+            Some(baiji_harness::TaskBlock::TurnLimit)
+        );
         session.new_session().await.unwrap();
         assert_eq!(session.continuation(policy, 1, false), Continuation::Stop);
         assert!(!todos.has_open());

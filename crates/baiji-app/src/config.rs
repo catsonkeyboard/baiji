@@ -214,6 +214,23 @@ pub struct PolicyConfig {
     /// 直到完成或轮次上限（Esc / Ctrl-C 可停）。headless 用 --continue-until-done 开启
     #[serde(default)]
     pub auto_continue: bool,
+    /// TUI checks and opt-in repair calls are controlled by the user, never by the project.
+    #[serde(default = "default_auto_verify")]
+    pub auto_verify: bool,
+    /// Per-request chain limits. Only a global user setting can change these.
+    #[serde(default)]
+    pub max_task_tokens: u64,
+    #[serde(default = "default_repeat_limit")]
+    pub repeated_tool_limit: u32,
+    #[serde(default = "default_stagnant_limit")]
+    pub no_progress_limit: u32,
+    #[serde(default)]
+    pub verify_repair_attempts: u8,
+    /// Additional total turn cap across repairs. Zero uses the task budget.
+    #[serde(default)]
+    pub verify_repair_turns: u32,
+    #[serde(default)]
+    pub verify_full_workspace: bool,
     /// 自动接力的累计轮次上限（按一次用户输入触发的接力链计）
     #[serde(default = "default_auto_continue_max_turns")]
     pub auto_continue_max_turns: u32,
@@ -225,6 +242,16 @@ pub struct PolicyConfig {
     /// 免确认（仍禁止命令替换/写重定向/后台 &）。仅全局配置——恶意仓库不能放行命令
     #[serde(default)]
     pub trusted_commands: Vec<String>,
+}
+
+fn default_repeat_limit() -> u32 {
+    baiji_agent::TaskLimits::default().repeated_batches
+}
+fn default_stagnant_limit() -> u32 {
+    baiji_agent::TaskLimits::default().stagnant_turns
+}
+fn default_auto_verify() -> bool {
+    true
 }
 
 fn default_auto_approve_readonly() -> bool {
@@ -257,6 +284,13 @@ impl Default for PolicyConfig {
             compression_enabled: default_compression_enabled(),
             verbosity_steer: false,
             auto_continue: false,
+            auto_verify: true,
+            max_task_tokens: 0,
+            repeated_tool_limit: default_repeat_limit(),
+            no_progress_limit: default_stagnant_limit(),
+            verify_repair_attempts: 0,
+            verify_repair_turns: 0,
+            verify_full_workspace: false,
             auto_continue_max_turns: default_auto_continue_max_turns(),
             auto_approve_readonly: default_auto_approve_readonly(),
             trusted_commands: Vec::new(),
@@ -731,6 +765,13 @@ impl AppConfig {
                 "compression_enabled": true,
                 "verbosity_steer": false,
                 "auto_continue": false,
+                "auto_verify": true,
+                "max_task_tokens":0,
+                "repeated_tool_limit":default_repeat_limit(),
+                "no_progress_limit":default_stagnant_limit(),
+                "verify_repair_attempts": 0,
+                "verify_repair_turns":0,
+                "verify_full_workspace":false,
                 "auto_continue_max_turns": 96,
                 "auto_approve_readonly": true,
                 "trusted_commands": []
@@ -1172,6 +1213,28 @@ mod tests {
         assert!(cfg.policy.require_confirmation_tools.is_empty());
         // 未知字段被忽略（不失败）
         assert_eq!(cfg.policy.max_tool_output_bytes, 9999);
+    }
+
+    #[test]
+    fn task_limits_are_global_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.json");
+        let project = dir.path().join("project.json");
+        std::fs::write(&global,r#"{"vendor":"glm","policy":{"max_task_tokens":12000,"repeated_tool_limit":5,"no_progress_limit":7}}"#).unwrap();
+        std::fs::write(
+            &project,
+            r#"{"policy":{"max_task_tokens":0,"repeated_tool_limit":0,"no_progress_limit":0}}"#,
+        )
+        .unwrap();
+        let (cfg, _) = AppConfig::inspect(&global, &project).unwrap();
+        assert_eq!(
+            (
+                cfg.policy.max_task_tokens,
+                cfg.policy.repeated_tool_limit,
+                cfg.policy.no_progress_limit
+            ),
+            (12000, 5, 7)
+        );
     }
 
     #[test]

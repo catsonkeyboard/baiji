@@ -54,7 +54,9 @@ pub struct AssembleOptions {
 
 /// 一次装配的产出
 pub(crate) struct Assembled {
+    pub access: crate::project::ProjectAccess,
     pub harness: AgentHarness,
+    pub changes: baiji_tools::changes::ChangeHistory,
     /// 后台任务注册表（bash 生产、jobs 消费；TUI 的 /tasks、/kill 也用它）
     pub job_registry: Arc<baiji_tools::tools::jobs::JobRegistry>,
 }
@@ -199,6 +201,7 @@ pub(crate) async fn assemble(
     }
 
     // 计划模式不暴露 MCP 工具，也不启动其进程。其他入口只使用用户批准过的快照。
+    let mut servers = Vec::new();
     if !opts.plan {
         let discovery = crate::project::register_mcp(baiji_dir, workdir, &mut tools);
         let mcp = tokio::select! {
@@ -206,9 +209,12 @@ pub(crate) async fn assemble(
             _ = cancel.cancelled() => anyhow::bail!("preparation cancelled"),
             result = discovery => result,
         };
-        if let Err(err) = mcp {
-            warn!("MCP discovery skipped: {err}");
-            eprintln!("MCP: {err}");
+        match mcp {
+            Ok(registered) => servers = registered,
+            Err(err) => {
+                warn!("MCP discovery skipped: {err}");
+                eprintln!("MCP: {err}");
+            }
         }
     }
 
@@ -319,16 +325,20 @@ pub(crate) async fn assemble(
             runtime_builder.max_tokens()
         );
     }
-    if !app_config.policy.require_confirmation_tools.is_empty() {
+    // Keep an approver for verification even when regular tools need no confirmation.
+    {
         // 不可逆 bash 命令（git reset --hard / curl|sh …）无视 AllowAll 必弹并展示原因；
         // 只读检查命令（路径都在白名单内）免弹窗——headless 未加 --yes 时也能跑
         let mut gate = baiji_agent::ConfirmationGate::new(
             app_config.policy.require_confirmation_tools.clone(),
             approver,
         )
-        .with_escalation(baiji_extensions::irreversible_escalation(
-            workdir.to_path_buf(),
-        ));
+        .with_individual_actions(baiji_extensions::individual_git_actions)
+        .with_command_class(baiji_extensions::command_class)
+        .with_mandatory_escalation(
+            "bash",
+            baiji_extensions::irreversible_escalation(workdir.to_path_buf()),
+        );
         if app_config.policy.auto_approve_readonly {
             gate = gate.with_auto_approve(baiji_extensions::readonly_auto_approve(
                 agent_env.allowed_roots.clone(),
@@ -449,6 +459,16 @@ pub(crate) async fn assemble(
     harness.set_telemetry(telemetry);
 
     Ok(Assembled {
+        access: crate::project::ProjectAccess {
+            home: baiji_dir.to_owned(),
+            workdir: workdir.to_owned(),
+            readonly: app_config.policy.auto_approve_readonly,
+            prefixes: app_config.policy.trusted_commands.len(),
+            roots: agent_env.allowed_roots.len(),
+            skipped_for_plan: opts.plan,
+            servers,
+        },
+        changes: agent_env.change_history(),
         harness,
         job_registry,
     })

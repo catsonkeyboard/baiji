@@ -11,10 +11,13 @@ use tokio::sync::Mutex;
 #[derive(Clone)]
 pub struct SessionManager {
     pub(crate) harness: Arc<Mutex<AgentHarness>>,
-    runtime: Arc<AgentRuntime>,
+    pub(crate) runtime: Arc<AgentRuntime>,
     todos: Option<Arc<TodoStore>>,
-    model_revision: Arc<std::sync::Mutex<Option<ModelRevision>>>,
+    pub(crate) model_revision: Arc<std::sync::Mutex<Option<ModelRevision>>>,
     workdir: Option<PathBuf>,
+    changes: Option<crate::changes::ChangeHistory>,
+    access: Option<Arc<crate::project::ProjectAccess>>,
+    pub(crate) budget: Arc<baiji_agent::TaskBudget>,
 }
 
 pub struct SessionInfo {
@@ -30,6 +33,9 @@ pub struct SessionInfo {
 impl From<AgentHarness> for SessionManager {
     fn from(harness: AgentHarness) -> Self {
         Self {
+            changes: None,
+            access: None,
+            budget: Default::default(),
             workdir: harness.workdir().map(Path::to_owned),
             runtime: harness.runtime_handle(),
             todos: harness.todo_store(),
@@ -50,6 +56,9 @@ impl SessionManager {
         Self {
             harness,
             workdir,
+            changes: None,
+            access: None,
+            budget: Default::default(),
             runtime,
             todos,
             model_revision: Default::default(),
@@ -60,6 +69,43 @@ impl SessionManager {
     pub fn with_model_revision(mut self, revision: ModelRevision) -> Self {
         self.model_revision = Arc::new(std::sync::Mutex::new(Some(revision)));
         self
+    }
+
+    pub fn with_task_limits(mut self, limits: baiji_agent::TaskLimits) -> Self {
+        self.budget = Arc::new(baiji_agent::TaskBudget::new(limits));
+        self
+    }
+
+    pub(crate) fn with_project_access(mut self, access: crate::project::ProjectAccess) -> Self {
+        self.access = Some(Arc::new(access));
+        self
+    }
+    pub fn project_access(&self) -> Option<&crate::project::ProjectAccess> {
+        self.access.as_deref()
+    }
+
+    pub fn permissions(&self) -> baiji_agent::permissions::Permissions {
+        self.runtime.permissions()
+    }
+
+    pub fn required_tools(&self) -> Vec<String> {
+        self.runtime.required_tools()
+    }
+
+    pub fn task_limits(&self) -> baiji_agent::TaskLimits {
+        self.budget.limits()
+    }
+    pub fn task_usage(&self) -> baiji_agent::TaskUsage {
+        self.budget.usage()
+    }
+
+    pub fn with_change_history(mut self, history: crate::changes::ChangeHistory) -> Self {
+        self.changes = Some(history);
+        self
+    }
+
+    pub fn change_history(&self) -> Option<&crate::changes::ChangeHistory> {
+        self.changes.as_ref()
     }
 
     pub fn workdir(&self) -> Option<&Path> {
@@ -118,6 +164,19 @@ impl SessionManager {
         self.runtime.set_thinking(level);
         Ok(())
     }
+    pub fn max_response_tokens(&self) -> u32 {
+        self.runtime.max_tokens()
+    }
+
+    pub fn max_turns(&self) -> u32 {
+        self.runtime.max_turns()
+    }
+
+    /// Never wait behind a run that could be waiting for a UI approval.
+    pub fn context_report(&self) -> Option<baiji_harness::ContextReport> {
+        self.harness.try_lock().ok().map(|h| h.context_report())
+    }
+
     pub fn context_budget(&self) -> usize {
         self.runtime.context_budget()
     }
@@ -155,8 +214,26 @@ impl SessionManager {
             .list_sessions()
     }
 
+    pub fn session_library(&self) -> Result<crate::SessionLibrary> {
+        Ok(self
+            .harness
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("session is busy"))?
+            .session_library())
+    }
+
+    pub fn edit_session(&self, id: &str, edit: crate::SessionEdit) -> Result<crate::SessionLabels> {
+        self.harness
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("session is busy"))?
+            .edit_session(id, edit)
+    }
+
     pub async fn new_session(&self) -> Result<String> {
-        self.harness.lock().await.start_new_session()
+        let mut h = self.harness.lock().await;
+        let id = h.start_new_session()?;
+        self.permissions().reset_session();
+        Ok(id)
     }
 
     pub async fn foreign_history(&self, id: &str) -> Result<Option<Session>> {
@@ -166,18 +243,21 @@ impl SessionManager {
     pub async fn resume(&self, id: &str) -> Result<Session> {
         let mut h = self.harness.lock().await;
         h.switch_session(id)?;
+        self.permissions().reset_session();
         Ok(h.session().clone())
     }
 
     pub async fn branch(&self) -> Result<String> {
         let mut h = self.harness.lock().await;
         h.branch()?;
+        self.permissions().reset_session();
         Ok(h.session().meta.id.clone())
     }
 
     pub async fn rewind(&self, turns_back: usize) -> Result<(Session, Option<String>)> {
         let mut h = self.harness.lock().await;
         let dropped = h.branch_rewind(turns_back)?;
+        self.permissions().reset_session();
         Ok((h.session().clone(), dropped))
     }
 
@@ -213,7 +293,35 @@ impl SessionManager {
         self.harness.lock().await.set_subagents(registry);
     }
 
-    pub async fn set_goal(&self, objective: Option<&str>) {
+    pub fn record_turn_limit(&self) -> Result<()> {
+        self.harness
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("session is busy"))?
+            .record_turn_limit()
+    }
+
+    pub fn workflow_snapshot(&self) -> baiji_harness::Workflow {
+        self.harness
+            .try_lock()
+            .map(|h| h.workflow_snapshot())
+            .unwrap_or_default()
+    }
+    pub fn intervene(&self, action: baiji_harness::Intervention, running: bool) -> Result<()> {
+        self.harness
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("session is busy"))?
+            .intervene(action, running)
+    }
+
+    pub fn task_progress(&self) -> Option<baiji_harness::TaskProgress> {
+        self.harness.try_lock().ok()?.task_progress()
+    }
+
+    pub async fn continue_task(&self) -> Result<&'static str> {
+        self.harness.lock().await.continue_task()
+    }
+
+    pub async fn set_goal(&self, objective: Option<&str>) -> Result<()> {
         let mut h = self.harness.lock().await;
         match objective {
             Some(goal) => h.goal_set(goal),
@@ -221,8 +329,8 @@ impl SessionManager {
         }
     }
 
-    pub async fn set_experts(&self, enabled: bool) {
-        self.harness.lock().await.experts_set(enabled);
+    pub async fn set_experts(&self, enabled: bool) -> Result<()> {
+        self.harness.lock().await.experts_set(enabled)
     }
 
     pub async fn start_spec(&self, slug: &str, description: &str) -> Result<PathBuf> {
@@ -245,14 +353,13 @@ impl SessionManager {
     }
 
     pub async fn spec_content(&self) -> Option<String> {
-        let path = self.harness.lock().await.spec_active()?.path.clone();
-        tokio::fs::read_to_string(path).await.ok()
+        self.harness.lock().await.spec_content().ok()
     }
 
     pub async fn list_specs(&self) -> Vec<String> {
         self.harness.lock().await.spec_list()
     }
-    pub async fn end_spec(&self) {
-        self.harness.lock().await.spec_end();
+    pub async fn end_spec(&self) -> Result<()> {
+        self.harness.lock().await.spec_end()
     }
 }

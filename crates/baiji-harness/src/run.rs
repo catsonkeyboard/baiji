@@ -2,7 +2,7 @@
 use crate::{AgentHarness, CompactionPolicy, Record, UsageAnchor, run_events, stub, templates};
 use anyhow::Result;
 use baiji_agent::EventSink;
-use baiji_agent::{AgentEvent, SteeringQueue};
+use baiji_agent::{AgentEvent, RunOptions, SteeringQueue};
 use baiji_ai::Message;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -26,6 +26,10 @@ impl Drop for RunScope<'_> {
             }
         }
         if !self.finished {
+            if h.workflow.status == crate::TaskStatus::Running {
+                h.workflow.status = crate::TaskStatus::Interrupted;
+                h.workflow.paused = true;
+            }
             // 已提交消息由 Runtime 的工作副本带回。取消时不再信任上一次模型的用量。
             h.last_context_tokens = None;
             h.invalidate_usage_anchor();
@@ -36,7 +40,58 @@ impl Drop for RunScope<'_> {
     }
 }
 
+struct TemporaryModel<'a> {
+    harness: &'a mut AgentHarness,
+    _model: baiji_agent::ModelOverride,
+    policy: CompactionPolicy,
+    budget: usize,
+}
+impl std::ops::Deref for TemporaryModel<'_> {
+    type Target = AgentHarness;
+    fn deref(&self) -> &AgentHarness {
+        self.harness
+    }
+}
+impl std::ops::DerefMut for TemporaryModel<'_> {
+    fn deref_mut(&mut self) -> &mut AgentHarness {
+        self.harness
+    }
+}
+impl Drop for TemporaryModel<'_> {
+    fn drop(&mut self) {
+        self.harness.runtime.set_context_budget(self.budget);
+        self.harness.compaction = self.policy.clone();
+        self.harness.last_context_tokens = None;
+        self.harness.invalidate_usage_anchor();
+    }
+}
+
 impl AgentHarness {
+    /// Restore both routing and compaction on success, error, cancellation
+    /// or a dropped run future. Keep the session and its permission policy.
+    pub fn temporary_model(
+        &mut self,
+        provider: std::sync::Arc<dyn baiji_ai::Provider>,
+        config: baiji_ai::ProviderConfig,
+        limits: baiji_ai::ModelLimits,
+    ) -> impl std::ops::DerefMut<Target = Self> + '_ {
+        let budget = self.context_budget();
+        let policy = self.compaction.clone();
+        let model = self
+            .runtime
+            .model_handle()
+            .temporary(provider, config, limits);
+        self.set_context_window(limits.context_length);
+        self.last_context_tokens = None;
+        self.invalidate_usage_anchor();
+        TemporaryModel {
+            harness: self,
+            _model: model,
+            policy,
+            budget,
+        }
+    }
+
     /// 执行一轮对话：持久化 → 压缩 → runtime 循环 → 持久化新增消息
     pub async fn run(
         &mut self,
@@ -73,6 +128,29 @@ impl AgentHarness {
         steering: &SteeringQueue,
         turn_limit: Option<u32>,
     ) -> Result<String> {
+        self.run_with_options(
+            user_input,
+            images,
+            events,
+            cancel,
+            steering,
+            RunOptions {
+                turn_limit,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn run_with_options(
+        &mut self,
+        user_input: impl Into<String>,
+        images: Vec<baiji_ai::ImagePart>,
+        events: &dyn EventSink,
+        cancel: &CancellationToken,
+        steering: &SteeringQueue,
+        options: RunOptions<'_>,
+    ) -> Result<String> {
         let run_span =
             baiji_telemetry::TraceSpan::start(self.telemetry.as_ref(), "harness.run", || {
                 baiji_telemetry::attrs(&[
@@ -101,7 +179,7 @@ impl AgentHarness {
                         events,
                         cancel,
                         steering,
-                        turn_limit,
+                        options,
                     ))
                     .await;
                 scope.finished = true;
@@ -158,17 +236,50 @@ impl AgentHarness {
         events: &dyn EventSink,
         cancel: &CancellationToken,
         steering: &SteeringQueue,
-        turn_limit: Option<u32>,
+        options: RunOptions<'_>,
     ) -> Result<(String, bool)> {
-        anyhow::ensure!(turn_limit != Some(0), baiji_agent::RunError::NoBudget);
+        anyhow::ensure!(
+            options.turn_limit != Some(0),
+            baiji_agent::RunError::NoBudget
+        );
+        let extra = if options.input_context.is_empty() {
+            0
+        } else {
+            baiji_context::estimate_text_tokens(options.input_context)
+        };
+        anyhow::ensure!(
+            self.context_budget() == 0 || extra < self.context_budget(),
+            "references exceed the model context budget"
+        );
         self.ensure_writable()?;
+        if !self.workflow.paused
+            && self
+                .spec_active()
+                .is_some_and(|spec| spec.phase == crate::SpecPhase::Implement)
+        {
+            self.checked_spec()?;
+        }
+        let followup = options.task.is_some_and(|meter| meter.usage().turns > 0);
+        let before = if followup {
+            self.todos_snapshot()
+        } else {
+            Vec::new()
+        };
+        if !self.workflow.paused
+            && let Some(meter) = options.task
+        {
+            self.workflow.update_usage(meter.usage());
+        }
         self.record_input(user_input, images)
             .inspect_err(|_| self.requires_resume = true)?;
         // 生成上下文摘要也可能等待网络，Esc 必须能在模型主循环开始前生效。
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Ok((String::new(), true)),
-            result = self.prepare_context() => result.inspect_err(|_| self.requires_resume = true)?,
+            _ = cancel.cancelled() => {
+                self.finish_task_locked(true,None,None,None)?;
+                return Ok((String::new(), true));
+            },
+            result = self.prepare_context(extra) => result.inspect_err(|_| self.requires_resume = true)?,
         }
         let checkpoint = self.session.messages.len();
 
@@ -184,21 +295,52 @@ impl AgentHarness {
         };
         let answer = self
             .runtime
-            .run_with_turn_limit(
+            .run_with_options(
                 &prompt,
                 &mut self.session.messages,
                 &sink,
                 &runtime_cancel,
                 steering,
-                turn_limit,
+                options,
             )
             .await;
         let progress = sink.progress.into_inner().unwrap();
         let interrupted = progress.interrupted;
-        if let Err(error) = self.finalize_run(checkpoint, progress) {
-            self.requires_resume = true;
-            return Err(error);
+        let denied = progress.denied;
+        let wrote = progress.wrote;
+        let ledger = self
+            .finalize_run(checkpoint, progress, extra)
+            .inspect_err(|_| self.requires_resume = true)?;
+        let mut answer = answer;
+        if let Some(meter) = options.task
+            && self.workflow.status == crate::TaskStatus::Running
+        {
+            if followup
+                && !interrupted
+                && answer.is_ok()
+                && denied.is_none()
+                && self.has_continuation_work()
+            {
+                let advanced = wrote
+                    || self.todos_snapshot().iter().any(|item| {
+                        item.status != crate::TodoStatus::Pending
+                            && before
+                                .iter()
+                                .find(|old| old.id == item.id)
+                                .is_none_or(|old| {
+                                    old.status == crate::TodoStatus::Pending
+                                        || (old.status != crate::TodoStatus::Done
+                                            && item.status == crate::TodoStatus::Done)
+                                })
+                    });
+                if meter.observe_followup(advanced) {
+                    answer =
+                        Err(baiji_agent::RunError::NoProgress(meter.usage().stagnant_runs).into());
+                }
+            }
+            self.workflow.update_usage(meter.usage());
         }
+        self.finish_task_locked(interrupted, answer.as_ref().err(), denied, ledger)?;
         answer.map(|text| (text, interrupted))
     }
 
@@ -217,20 +359,28 @@ impl AgentHarness {
         let input = Record::Message {
             message: Message::user(&user_input),
         };
-        if self.session.meta.title.is_none() {
-            let title = crate::session::title_from(&user_input);
-            self.store.append_batch(
-                &self.session.meta.id,
-                &[
-                    input,
-                    Record::Title {
-                        title: title.clone(),
-                    },
-                ],
-            )?;
+        let mut records = vec![input];
+        let title = self
+            .session
+            .meta
+            .title
+            .is_none()
+            .then(|| crate::session::title_from(&user_input));
+        if let Some(title) = &title {
+            records.push(Record::Title {
+                title: title.clone(),
+            });
+        }
+        let mut next = self.workflow.clone();
+        if !next.paused {
+            next.status = crate::TaskStatus::Running;
+            next.blocker = None;
+            records.push(next.record());
+        }
+        self.store.append_batch(&self.session.meta.id, &records)?;
+        self.workflow = next;
+        if let Some(title) = title {
             self.session.meta.title = Some(title);
-        } else {
-            self.store.append_locked(&self.session.meta.id, &input)?;
         }
         self.session
             .messages
@@ -238,7 +388,7 @@ impl AgentHarness {
         Ok(())
     }
 
-    async fn prepare_context(&mut self) -> Result<()> {
+    async fn prepare_context(&mut self, extra: usize) -> Result<()> {
         // 2. 上下文压缩（超限时旧轮次折叠为摘要；会缩短消息列表，须其后取 checkpoint）
         // usage 锚定：锚点可用时，触发判定按「字符估算 + 偏移」进行，
         // 其中偏移 = 真实占用 − 锚点前字符估算（系统提示/工具定义/tokenizer
@@ -248,10 +398,9 @@ impl AgentHarness {
         if budget == usize::MAX {
             return Ok(());
         }
+        let budget = budget.saturating_sub(extra);
         let anchored = self.valid_usage_anchor();
-        let offset = anchored
-            .map(|a| a.tokens.saturating_sub(a.estimated))
-            .unwrap_or(0);
+        let offset = self.usage_offset();
         let initial = self.history_estimate.extend(&self.session.messages);
         let observed_over =
             anchored.is_none() && self.last_context_tokens.is_some_and(|v| v > budget);
@@ -259,7 +408,7 @@ impl AgentHarness {
             return Ok(());
         }
         let anchored_policy = CompactionPolicy {
-            max_estimated_tokens: self.compaction.max_estimated_tokens.saturating_sub(offset),
+            max_estimated_tokens: budget.saturating_sub(offset),
             ..self.compaction.clone()
         };
         // 2a. 先尝试 stub 化：保留窗口外的大体积 tool result 换成 ctx 句柄引用
@@ -289,7 +438,12 @@ impl AgentHarness {
         Ok(())
     }
 
-    fn finalize_run(&mut self, checkpoint: usize, progress: run_events::RunProgress) -> Result<()> {
+    fn finalize_run(
+        &mut self,
+        checkpoint: usize,
+        progress: run_events::RunProgress,
+        extra: usize,
+    ) -> Result<Option<Record>> {
         let run_events::RunProgress {
             tool_calls,
             original_bytes,
@@ -313,7 +467,8 @@ impl AgentHarness {
             let message_count = checkpoint + committed;
             self.last_context_tokens = Some(observed);
             self.usage_anchor = Some(UsageAnchor {
-                tokens: observed,
+                // 上一轮引用不随会话保留，不能永久抬高后续消息的预算估计。
+                tokens: observed.saturating_sub(extra),
                 estimated: self
                     .history_estimate
                     .extend(&self.session.messages[..message_count]),
@@ -328,16 +483,6 @@ impl AgentHarness {
         }
         // 台账（有工具调用才记录）
         if tool_calls > 0 {
-            self.store.append_locked(
-                &self.session.meta.id,
-                &Record::Ledger {
-                    tool_calls,
-                    original_bytes,
-                    delivered_bytes,
-                    original_tokens,
-                    delivered_tokens,
-                },
-            )?;
             info!(
                 "context ledger: {tool_calls} tool calls, {} -> {} bytes ({:.1}% saved), \
                  ~{} -> ~{} tokens ({:.1}% saved)",
@@ -359,6 +504,12 @@ impl AgentHarness {
                 },
             );
         }
-        Ok(())
+        Ok((tool_calls > 0).then_some(Record::Ledger {
+            tool_calls,
+            original_bytes,
+            delivered_bytes,
+            original_tokens,
+            delivered_tokens,
+        }))
     }
 }

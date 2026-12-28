@@ -19,6 +19,8 @@ pub(super) struct RunProgress {
     pending_usage: Option<usize>,
     pub measured_prefix: Option<(usize, usize)>,
     pub interrupted: bool,
+    pub denied: Option<crate::TaskBlock>,
+    pub wrote: bool,
 }
 
 /// 运行时直接交付，无须中转队列。消息和任务快照在进入下一轮之前写入。
@@ -123,11 +125,21 @@ impl EventSink for RunEvents<'_> {
             }
             AgentEvent::ToolFinished {
                 output: ref text,
+                ref name,
+                status,
                 original_bytes,
                 original_tokens,
                 ..
             } => {
                 let mut progress = self.progress.lock().unwrap();
+                progress.wrote |= status == baiji_agent::ToolStatus::Success
+                    && matches!(name.as_str(), "write" | "edit");
+                progress.denied = match status {
+                    baiji_agent::ToolStatus::DeniedByUser => Some(crate::TaskBlock::Denied),
+                    baiji_agent::ToolStatus::DeniedByHook => Some(crate::TaskBlock::Hook),
+                    baiji_agent::ToolStatus::DeniedByPolicy => Some(crate::TaskBlock::Policy),
+                    _ => progress.denied,
+                };
                 progress.tool_calls += 1;
                 let bytes = text.len() as u64;
                 let tokens = estimate_text_tokens(text) as u64;
@@ -164,6 +176,12 @@ mod tests {
             &self,
             request: ChatRequest,
         ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamChunk>>> {
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .any(|m| m.role == baiji_ai::Role::User && m.content == "plan\nREFERENCE")
+            );
             if request
                 .messages
                 .iter()
@@ -210,12 +228,18 @@ mod tests {
         {
             let cancel = CancellationToken::new();
             let steering = SteeringQueue::new();
-            let run = harness.run_with_images(
+            let run = harness.run_with_options(
                 "plan",
                 vec![baiji_ai::ImagePart::from_bytes("image/png", b"sample")],
                 &tx,
                 &cancel,
                 &steering,
+                baiji_agent::RunOptions {
+                    task: None,
+                    permissions: None,
+                    input_context: "\nREFERENCE",
+                    turn_limit: None,
+                },
             );
             tokio::pin!(run);
             loop {
@@ -241,6 +265,7 @@ mod tests {
             3,
             "the live session should match its checkpoint"
         );
+        assert_eq!(harness.session().messages[0].content, "plan");
         assert_eq!(harness.session().todos.len(), 1);
         drop(harness);
         let restored = AgentHarness::load(runtime, dir.path(), &id).unwrap();

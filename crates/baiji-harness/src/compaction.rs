@@ -107,7 +107,9 @@ impl crate::AgentHarness {
         let Some(plan) = SummaryPlan::new(messages, &self.compaction) else {
             return Ok(None);
         };
-        let provider = self.llm_compaction.then(|| self.runtime.provider());
+        let provider = self
+            .llm_compaction
+            .then(|| self.runtime.model_handle().summary_provider());
         let content = plan.summarize(messages, provider.as_deref()).await;
         let record = crate::Record::Summary {
             content: content.clone(),
@@ -222,7 +224,7 @@ pub fn group_into_turns(messages: &[Message]) -> Vec<Vec<Message>> {
 const SUMMARY_PREFIX: &str = "[Conversation Summary]\n";
 
 /// 若该消息是上一次压缩产生的摘要，返回摘要正文
-fn previous_summary(message: &Message) -> Option<&str> {
+pub(crate) fn previous_summary(message: &Message) -> Option<&str> {
     (message.role == Role::System)
         .then(|| message.content.strip_prefix(SUMMARY_PREFIX))
         .flatten()

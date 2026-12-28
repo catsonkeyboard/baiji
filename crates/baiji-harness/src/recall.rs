@@ -92,7 +92,7 @@ fn session_files(dir: &Path, cancel: &CancellationToken) -> Vec<PathBuf> {
 /// 原始编号只由 Message 行决定，Summary 和待办不占号。检查归属后才读取正文。
 fn visit_messages(
     path: &Path,
-    accept: impl FnOnce(&crate::SessionMeta) -> bool,
+    accept: impl FnOnce(&crate::SessionMeta, &crate::SessionLabels) -> bool,
     cancel: &CancellationToken,
     mut visit: impl FnMut(usize, Message),
 ) -> Option<(crate::SessionMeta, usize)> {
@@ -104,7 +104,8 @@ fn visit_messages(
     let Record::Started { mut meta } = records.next()?.ok()? else {
         return None;
     };
-    if meta.id != id || !accept(&meta) {
+    let labels = crate::SessionLabels::read(path).ok()?;
+    if meta.id != id || !accept(&meta, &labels) {
         return None;
     }
     let mut count = 0;
@@ -123,6 +124,7 @@ fn visit_messages(
             _ => {}
         }
     }
+    labels.apply(&mut meta);
     Some((meta, count))
 }
 
@@ -247,7 +249,7 @@ fn snippet(text: &str, lower: &str, terms: &[String]) -> String {
 }
 
 /// 直接接管当前行文本，普通会话检索不复制工具输出。
-fn searchable_text(message: Message, include_tools: bool) -> Option<String> {
+pub(crate) fn searchable_text(message: Message, include_tools: bool) -> Option<String> {
     match message.role {
         Role::User | Role::Assistant
             if !message.content.trim().is_empty()
@@ -328,8 +330,11 @@ impl RecallTool {
                 break;
             }
             let mut best: Vec<(f64, usize, &str, String)> = Vec::with_capacity(MAX_PER_SESSION + 1);
-            let accept = |meta: &crate::SessionMeta| {
-                scope != "project" || meta.project.is_none() || meta.project == self.project
+            let accept = |meta: &crate::SessionMeta, labels: &crate::SessionLabels| {
+                (scope == "current" || !labels.archived)
+                    && (scope != "project"
+                        || meta.project.is_none()
+                        || meta.project == self.project)
             };
             let Some((meta, _)) = visit_messages(&path, accept, cancel, |index, message| {
                 let role = role_label(&message.role);
@@ -419,7 +424,7 @@ impl RecallTool {
         let mut last_before = None;
         let Some((meta, count)) = visit_messages(
             &path,
-            |_| true,
+            |_, _| true,
             cancel,
             |index, message| {
                 if index < start {
@@ -764,12 +769,18 @@ mod tests {
         let path = dir.path().join("source.jsonl");
         let token = CancellationToken::new();
         assert!(
-            visit_messages(&path, |_| false, &token, |_, _| panic!("foreign message")).is_none()
+            visit_messages(
+                &path,
+                |_, _| false,
+                &token,
+                |_, _| panic!("foreign message")
+            )
+            .is_none()
         );
         let mut seen = 0;
         let result = visit_messages(
             &path,
-            |_| true,
+            |_, _| true,
             &token,
             |_, _| {
                 seen += 1;
@@ -788,6 +799,37 @@ mod tests {
         );
         assert_eq!(query_terms("压缩策略"), vec!["压缩", "缩策", "策略"]);
         assert_eq!(query_terms("JSONL 存储 a"), vec!["jsonl", "存储"]);
+    }
+
+    #[tokio::test]
+    async fn archived_conversations_are_only_recalled_explicitly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(dir.path());
+        write_session(&store, "sample", Some("proj"), &[(Role::User, "upgrade")]);
+        let lib = crate::SessionLibrary::new(dir.path().into(), Some("proj".into()));
+        lib.edit("sample", crate::SessionEdit::Rename("custom title".into()))
+            .unwrap();
+        lib.edit("sample", crate::SessionEdit::Archive(true))
+            .unwrap();
+        let tool = tool(dir.path(), Some("sample"));
+        for scope in ["project", "all", "current"] {
+            let out = tool
+                .execute(serde_json::json!({"query":"upgrade","scope":scope}))
+                .await
+                .unwrap();
+            assert_eq!(
+                out.content.contains("custom title"),
+                scope == "current",
+                "{}",
+                out.content
+            );
+            assert_eq!(
+                out.content.contains("#0 user: upgrade"),
+                scope == "current",
+                "{}",
+                out.content
+            );
+        }
     }
 
     #[tokio::test]

@@ -10,7 +10,12 @@ mod session;
 pub mod settings;
 
 pub use assemble::{AssembleOptions, SessionNotFound};
-pub use baiji_tools::tools::JobRegistry;
+pub use baiji_harness::persist::SessionConflict;
+pub use baiji_harness::{
+    SessionCatalog, SessionEdit, SessionLabels, SessionLibrary, SessionSummary,
+};
+pub use baiji_tools::changes;
+pub use baiji_tools::tools::{JobRegistry, jobs::JobState};
 pub use config::AppConfig;
 pub use config_file::{ConfigConflict, ModelRevision};
 pub use models::ModelManager;
@@ -147,7 +152,14 @@ impl AgentService {
             external_agents: cfg.external_agents.unwrap_or_default(),
         };
         Ok(PreparedSession {
-            session: built.harness.into(),
+            session: SessionManager::from(built.harness)
+                .with_change_history(built.changes)
+                .with_project_access(built.access)
+                .with_task_limits(baiji_agent::TaskLimits {
+                    tokens: cfg.policy.max_task_tokens,
+                    repeated_batches: cfg.policy.repeated_tool_limit,
+                    stagnant_turns: cfg.policy.no_progress_limit,
+                }),
             settings,
             jobs: built.job_registry,
         })

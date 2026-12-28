@@ -4,6 +4,7 @@
 //! - `Started`：会话元信息（首条）
 //! - `Message`：对话消息（含工具调用/结果）
 //! - `Summary`：上下文压缩标记
+//! - `Task`：工作流、任务状态与验证摘要，独立于模型消息和压缩记录
 //! - `Todo`：任务清单快照（每次变更后追加，重放取最后一条）
 //!
 //! 重放语义：`Message` 按序回放；`Summary` 把此前的消息折叠为
@@ -17,6 +18,7 @@ use baiji_ai::Message;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
 
 /// 一条持久化记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +45,10 @@ pub enum Record {
     Todo {
         items: Vec<TodoItem>,
     },
+    /// Last complete workflow snapshot wins, independently of message compaction.
+    Task {
+        state: Box<crate::Workflow>,
+    },
     /// 一次运行结束时的上下文节省台账（Context IR 摘要）。
     /// token 字段带 serde default：旧记录缺失时按 0 解析（回放时本就被忽略）
     Ledger {
@@ -57,7 +63,7 @@ pub enum Record {
 }
 
 #[derive(Debug)]
-pub(crate) enum SessionConflict {
+pub enum SessionConflict {
     Busy,
     Changed,
 }
@@ -73,10 +79,21 @@ impl std::fmt::Display for SessionConflict {
 
 impl std::error::Error for SessionConflict {}
 
+/// Explicitly unlock before closing. Concurrent process creation may briefly
+/// retain a duplicate descriptor, delaying an implicit unlock on last close.
+#[derive(Debug)]
+pub(crate) struct SessionLock(std::fs::File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// JSONL 存储目录
 #[derive(Debug, Clone)]
 pub struct JsonlStore {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 impl JsonlStore {
@@ -91,7 +108,7 @@ impl JsonlStore {
     }
 
     /// 会话标识也是并发控制的键，不能通过删除字符把不同输入映射到同一文件。
-    fn file_path(&self, session_id: &str) -> Result<PathBuf> {
+    pub(crate) fn file_path(&self, session_id: &str) -> Result<PathBuf> {
         anyhow::ensure!(Self::valid_id(session_id), "invalid session id");
         Ok(self.dir.join(format!("{session_id}.jsonl")))
     }
@@ -116,7 +133,7 @@ impl JsonlStore {
 
     /// 持有到整次写入操作结束。Unix 的文件锁是协作式的，Windows 使用独立锁文件，
     /// 避免排他锁阻止持有者自行打开日志追加记录。锁随文件句柄关闭自动释放。
-    pub(crate) fn lock(&self, id: &str, expected: Option<u64>) -> Result<std::fs::File> {
+    pub(crate) fn lock(&self, id: &str, expected: Option<u64>) -> Result<SessionLock> {
         let path = self.file_path(id)?;
         #[cfg(windows)]
         let path = path.with_extension("lock");
@@ -132,15 +149,38 @@ impl JsonlStore {
             Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(SessionConflict::Busy),
             Err(std::fs::TryLockError::Error(err)) => return Err(err).context("lock session file"),
         }
+        let guard = SessionLock(file);
         if let Some(expected) = expected {
             anyhow::ensure!(self.revision(id)? == expected, SessionConflict::Changed);
         }
-        Ok(file)
+        Ok(guard)
     }
 
-    pub(crate) fn resume(&self, id: &str) -> Result<(Session, u64)> {
+    /// An offline summary can inspect a live log. A running marker alone
+    /// does not distinguish an active process from a previous crash.
+    pub(crate) fn has_writer(&self, id: &str) -> Result<bool> {
+        let path = self.file_path(id)?;
+        #[cfg(windows)]
+        let path = path.with_extension("lock");
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        match file.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+            Ok(()) => {
+                file.unlock()?;
+                Ok(false)
+            }
+        }
+    }
+
+    pub(crate) fn resume(&self, id: &str) -> Result<(Session, u64, crate::Workflow)> {
         let _lock = self.lock(id, None)?;
-        Ok((self.load(id)?, self.revision(id)?))
+        let (session, task) = self.replay(id)?;
+        Ok((session, self.revision(id)?, task))
     }
 
     /// 准备期间取消仍须向客户端返回可恢复的会话。只建立元信息，不追加提示词。
@@ -225,6 +265,11 @@ impl JsonlStore {
 
     /// 加载会话：重放记录
     pub fn load(&self, session_id: &str) -> Result<Session> {
+        self.replay(session_id).map(|(session, _)| session)
+    }
+
+    fn replay(&self, session_id: &str) -> Result<(Session, crate::Workflow)> {
+        let mut task = crate::Workflow::default();
         let path = self.file_path(session_id)?;
         if !path.exists() {
             anyhow::bail!("session '{}' not found at {}", session_id, path.display());
@@ -271,6 +316,7 @@ impl JsonlStore {
                     }
                 }
                 // 台账只作审计，不进入对话历史
+                Record::Task { state } => task = *state,
                 Record::Ledger { .. } => {}
             }
         }
@@ -283,7 +329,12 @@ impl JsonlStore {
         reconcile_tool_history(&mut messages);
         session.messages = messages;
         session.derive_title();
-        Ok(session)
+        // 辅助文件损坏不应阻止用户按 ID 恢复原始对话，也不应被自动修复覆盖。
+        match crate::SessionLabels::read(&path) {
+            Ok(labels) => labels.apply(&mut session.meta),
+            Err(error) => tracing::warn!(%error, "ignoring unreadable session labels on resume"),
+        }
+        Ok((session, task))
     }
 
     /// 列出全部会话元信息（按文件名排序）
@@ -293,29 +344,60 @@ impl JsonlStore {
 
     /// 仅枚举已有日志，不创建存储目录。只有目录不存在时才将其视为空列表。
     pub fn list_in(dir: &std::path::Path) -> Result<Vec<SessionMeta>> {
+        Ok(Self::catalog_in(dir, &CancellationToken::new())?.sessions)
+    }
+
+    pub(crate) fn catalog_in(
+        dir: &std::path::Path,
+        cancel: &CancellationToken,
+    ) -> Result<crate::SessionCatalog> {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Default::default());
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("读取会话目录 {}", dir.display()));
             }
         };
-        let mut metas = Vec::new();
+        let mut catalog = crate::SessionCatalog::default();
         let mut files = Vec::new();
+        let mut labeled = std::collections::HashSet::new();
         for entry in entries {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "jsonl") {
+            anyhow::ensure!(!cancel.is_cancelled(), "search cancelled");
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "jsonl") && entry.file_type()?.is_file() {
                 files.push(path);
+            } else if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".meta.json"))
+            {
+                labeled.insert(id.to_owned());
             }
         }
         files.sort();
 
         for file in files {
-            if let Some(meta) = read_meta(&file) {
-                metas.push(meta);
+            anyhow::ensure!(!cancel.is_cancelled(), "search cancelled");
+            if let Some(mut meta) = read_meta(&file) {
+                if labeled.contains(&meta.id) {
+                    // 无法确定归档状态时，排除这一条，避免误选或影响其它会话。
+                    let labels = match crate::SessionLabels::read(&file) {
+                        Ok(labels) => labels,
+                        Err(error) => {
+                            tracing::warn!(%error, "skipping session with unreadable labels");
+                            continue;
+                        }
+                    };
+                    labels.apply(&mut meta);
+                    catalog.labels.insert(meta.id.clone(), labels);
+                }
+                catalog.sessions.push(meta);
             }
         }
-        Ok(metas)
+        Ok(catalog)
     }
 }
 
@@ -506,7 +588,18 @@ fn read_meta(path: &std::path::Path) -> Option<SessionMeta> {
     let mut meta: Option<SessionMeta> = None;
     let mut first_user: Option<String> = None;
 
-    for line in std::io::BufReader::new(file).lines().take(HEAD_LINES) {
+    // Mode changes can precede the first prompt. Do not spend the
+    // message header budget on the state records written by this version.
+    for line in std::io::BufReader::new(file)
+        .lines()
+        .take(64)
+        .filter(|line| {
+            !line
+                .as_ref()
+                .is_ok_and(|s| s.starts_with(r#"{"record":"task","#))
+        })
+        .take(HEAD_LINES)
+    {
         let Ok(line) = line else { break };
         match serde_json::from_str::<Record>(&line) {
             Ok(Record::Started { meta: started }) if meta.is_none() => meta = Some(started),
@@ -646,6 +739,23 @@ mod tests {
             assert!(store.append(&alias, &record).is_err());
         }
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn releasing_the_writer_does_not_wait_for_duplicated_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(dir.path());
+        let id = store.empty_session("project".into()).unwrap();
+        let guard = store.lock(&id, None).unwrap();
+        let duplicate = guard.0.try_clone().unwrap();
+        assert!(store.has_writer(&id).unwrap());
+        drop(guard);
+        let next = store.lock(&id, None).unwrap();
+        drop(duplicate);
+        assert!(store.has_writer(&id).unwrap());
+        drop(next);
+        assert!(!store.has_writer(&id).unwrap());
     }
 
     #[test]

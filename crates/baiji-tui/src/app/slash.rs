@@ -8,6 +8,13 @@ use super::{App, ChatLine, UiEvent};
 use tokio::sync::mpsc;
 
 impl App {
+    pub(super) fn task_error(&mut self, error: anyhow::Error) {
+        self.lines.push(ChatLine::System(crate::i18n::fill(
+            self.strings.lang.task_error(),
+            &[&crate::markdown::sanitize(&error.to_string())],
+        )));
+    }
+
     pub(crate) async fn handle_slash(
         &mut self,
         cmd: &str,
@@ -444,6 +451,9 @@ impl App {
                         Ok(baiji_harness::SpecApproval::NoTasks) => self
                             .lines
                             .push(ChatLine::System(self.strings.cmd_spec_no_tasks.into())),
+                        Ok(baiji_harness::SpecApproval::AlreadyComplete) => self
+                            .lines
+                            .push(ChatLine::System(self.strings.cmd_spec_complete.into())),
                         Ok(baiji_harness::SpecApproval::NoDraft) => self
                             .lines
                             .push(ChatLine::System(self.strings.cmd_spec_none.into())),
@@ -477,7 +487,10 @@ impl App {
                         }));
                     }
                     "done" | "off" => {
-                        self.session.end_spec().await;
+                        if let Err(e) = self.session.end_spec().await {
+                            self.task_error(e);
+                            return false;
+                        }
                         self.lines
                             .push(ChatLine::System(self.strings.cmd_spec_cleared.to_string()));
                     }
@@ -517,11 +530,17 @@ impl App {
                             .push(ChatLine::System(self.strings.cmd_goal_usage.to_string())),
                     }
                 } else if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("done") {
-                    self.session.set_goal(None).await;
+                    if let Err(e) = self.session.set_goal(None).await {
+                        self.task_error(e);
+                        return false;
+                    }
                     self.lines
                         .push(ChatLine::System(self.strings.cmd_goal_cleared.to_string()));
                 } else {
-                    self.session.set_goal(Some(arg)).await;
+                    if let Err(e) = self.session.set_goal(Some(arg)).await {
+                        self.task_error(e);
+                        return false;
+                    }
                     self.lines.push(ChatLine::user(format!("/goal {arg}")));
                     self.auto_turns = 0;
                     self.spawn_run(format!("Pursue this goal: {arg}"), ui_tx.clone());
@@ -534,7 +553,10 @@ impl App {
                     "off" => false,
                     _ => !self.session.info().is_some_and(|info| info.experts),
                 };
-                self.session.set_experts(on).await;
+                if let Err(e) = self.session.set_experts(on).await {
+                    self.task_error(e);
+                    return false;
+                }
                 self.lines.push(ChatLine::System(
                     if on {
                         self.strings.cmd_experts_on
