@@ -155,6 +155,31 @@ fn token_length(text: &str) -> usize {
     }
 }
 
+/// Split image mentions using the same quote, code and escape rules as
+/// text references. Paths stay local and never enter the prompt history.
+pub fn split_images(input: &str) -> Option<(String, Vec<String>)> {
+    let mut paths = Vec::new();
+    let mut text = String::new();
+    let mut last = 0;
+    for token in tokens(input) {
+        if token.closed
+            && token.suffix.is_empty()
+            && !token.path.starts_with("git:")
+            && crate::vision::format(token.path).is_some()
+        {
+            text.push_str(&input[last..token.span.start]);
+            text.push(' ');
+            last = token.span.end;
+            paths.push(token.path.to_owned());
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    text.push_str(&input[last..]);
+    Some((text.trim().to_string(), paths))
+}
+
 pub fn has_references(input: &str) -> bool {
     input.contains('@')
         && tokens(input).any(|t| !t.path.is_empty() || !t.closed || !t.suffix.is_empty())

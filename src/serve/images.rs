@@ -9,14 +9,7 @@ use std::io::Read as _;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-/// 单张图片的大小上限（按文件大小，不是编码后的大小）
-pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
-/// 一次提问最多带几张图片
-pub const MAX_IMAGES: usize = 8;
-/// 一次提问所有图片的大小总和上限（按文件大小）；防止几张大图合起来把内存和请求体撑爆
-pub const MAX_TOTAL_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
-/// 接受的图片类型；对端声明的类型不在这里就拒绝，不去嗅探文件内容
-pub const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+pub use baiji_app::vision::{IMAGE_TYPES, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_TOTAL_IMAGE_BYTES};
 
 /// 读文件、编码；任何一张失败就返回给人看的原因（英文，协议错误）
 #[cfg(test)]

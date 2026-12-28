@@ -22,6 +22,7 @@ impl From<RunRequest> for SessionAction {
 pub struct RunRequest {
     pub input: String,
     pub images: Vec<ImagePart>,
+    pub vision: Option<crate::vision::Route>,
     pub references: Option<crate::references::References>,
 }
 
@@ -36,6 +37,7 @@ impl RunRequest {
         Self {
             input: input.into(),
             images: Vec::new(),
+            vision: None,
             references: None,
         }
     }
@@ -172,7 +174,21 @@ impl SessionManager {
                 if !control.followup {
                     self.budget.reset();
                 }
-                let answer = h
+                let has_images = !request.images.is_empty();
+                anyhow::ensure!(
+                    request.vision.is_none() || has_images,
+                    "vision override requires images"
+                );
+                let mut temporary;
+                let runner = if let Some(route) = request.vision {
+                    let model = route.0;
+                    temporary =
+                        h.temporary_model(model.provider, model.provider_config, model.limits);
+                    &mut *temporary
+                } else {
+                    &mut *h
+                };
+                let answer = runner
                     .run_with_options(
                         request.input,
                         request.images,
