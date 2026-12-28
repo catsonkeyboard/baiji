@@ -14,6 +14,7 @@ pub enum Kind {
     Agents,
     Url,
     Route,
+    Routes,
     Action,
     Environment,
 }
@@ -58,7 +59,7 @@ impl Field {
 }
 
 pub const GROUPS: &[&str] = &[
-    "model", "ui", "tools", "verify", "context", "retry", "skills", "hooks", "web",
+    "model", "routing", "ui", "tools", "verify", "context", "retry", "skills", "hooks", "web",
     "env", "mcp",
 ];
 const U32: u64 = u32::MAX as u64;
@@ -73,6 +74,13 @@ fields! {
         "model":Model,"vision_model":Model,"thinking":Choice(&["off","minimal","low","medium","high"]),
         "max_tokens":Number(1,U32),"max_turns":Number(1,U32),
         "vendor":Route,"endpoint":Route,"protocol":Route,"base_url":Route,"api_key":Key,"/models":Action,
+    },
+    "routing"=>{
+        "routing.default_task":Choice(&["coding","chat","architecture"]),
+        "routing.allow_cross_provider":Bool,"routing.routes":Routes,
+        "routing.max_requests_per_task":Number(0,U32),"routing.max_output_tokens":Number(1,U32),
+        "routing.cooldown_secs":Number(0,3600),"routing.first_response_timeout_secs":Number(0,600),
+        "/route":Action,
     },
     "ui"=>{"ui.theme":Choice(&["dark","light"]),"ui.language":Choice(&["en","zh"])},
     "tools"=>{
@@ -162,6 +170,13 @@ pub(crate) fn parse(field: Field, raw: &str) -> Result<Value> {
                 return Err(Error::Invalid);
             }
             Ok(json!(value))
+        }
+        Routes => {
+            let routes: Value = serde_json::from_str(value).map_err(|_| Error::Invalid)?;
+            if !routes.is_object() {
+                return Err(Error::Invalid);
+            }
+            Ok(routes)
         }
         Key => {
             if value.starts_with('$') {

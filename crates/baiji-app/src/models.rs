@@ -42,7 +42,7 @@ fn model_key(cfg: &AppConfig, effective_key: &str) -> ModelKey {
 /// 追问不带图片，所以会自动回到平时的 `model`
 pub fn config_for_run(cfg: &AppConfig, has_images: bool) -> Result<AppConfig, String> {
     let mut run = cfg.clone();
-    if has_images {
+    if has_images && !cfg.routing.vision_primary() {
         let vision = cfg
             .vision_model()
             .ok_or_else(|| NO_VISION_MODEL.to_string())?;

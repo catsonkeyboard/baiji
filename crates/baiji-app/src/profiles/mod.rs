@@ -194,6 +194,19 @@ struct Resolved {
     provider: ProviderConfig,
 }
 
+impl Profiles {
+    pub(crate) fn target(&self, name: &str, model: Option<&str>) -> Result<(Card, ProviderConfig)> {
+        let raw = self.saved.get(name).ok_or(Error::Unknown)?;
+        let Resolved { card, provider } = resolve(name, raw, model)?;
+        if !card.ready {
+            return Err(Error::Key);
+        }
+        if card.model.is_none() {
+            return Err(Error::Model);
+        }
+        Ok((card, provider))
+    }
+}
 fn resolve(name: &str, raw: &Raw, model: Option<&str>) -> Result<Resolved> {
     let mut value = Value::Object(route(raw));
     config_file::expand_values(&mut value);
@@ -649,6 +662,13 @@ impl SessionManager {
         } else {
             None
         };
+        let (active, vision) = match &replacement {
+            Some((settings, _, vision, _)) => (settings, Some(vision.clone())),
+            None => (&*current, None),
+        };
+        let plans = self
+            .prepare_routes(active, Some(&preview.profiles), vision)
+            .map_err(|_| Error::Invalid)?;
         let updated = config_file::update_target(&lib.path, &lib.target, |map| {
             if *map != lib.original {
                 return Err(ConfigConflict::Changed.into());
@@ -662,6 +682,7 @@ impl SessionManager {
             None => Error::Write,
         })?;
         *revision = Some(updated);
+        self.publish_routes(plans);
         lib.original = preview.next;
         lib.profiles = preview.profiles;
         if let Some((settings, built, vision, same_model)) = replacement {

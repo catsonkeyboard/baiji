@@ -3,6 +3,15 @@
   "api_key": "$ZHIPU_API_KEY",
   "model": null,
   "vision_model": null,
+  "routing": {
+    "default_task": "coding",
+    "allow_cross_provider": false,
+    "cooldown_secs": 60,
+    "first_response_timeout_secs": 0,
+    "max_requests_per_task": 0,
+    "max_output_tokens": null,
+    "routes": {}
+  },
   "endpoint": null,
   "protocol": null,
   "base_url": null,

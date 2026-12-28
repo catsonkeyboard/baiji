@@ -7,8 +7,10 @@ pub mod models;
 pub mod preferences;
 pub mod profiles;
 pub mod project;
+pub mod redact;
 pub mod references;
 mod registry;
+pub mod routing;
 mod run;
 mod session;
 pub mod settings;
@@ -40,6 +42,7 @@ use std::sync::Arc;
 pub struct AgentService {
     home: PathBuf,
     models: ModelManager,
+    health: routing::Health,
     shared: SharedResources,
 }
 
@@ -68,6 +71,7 @@ impl AgentService {
         Self {
             home,
             models: ModelManager::default(),
+            health: Default::default(),
             shared: SharedResources::default(),
         }
     }
@@ -136,6 +140,20 @@ impl AgentService {
             _ = cancel.cancelled() => anyhow::bail!("preparation cancelled"),
             result = self.models.resolve(&cfg) => result?,
         };
+        let settings = RuntimeSettings {
+            vendor: model.vendor.id.to_owned(),
+            endpoint: cfg.endpoint.clone(),
+            base_url: cfg.base_url.clone(),
+            protocol: cfg.protocol.clone(),
+            model: Some(model.provider_config.model.clone()),
+            api_key: model.provider_config.api_key.clone(),
+            thinking: cfg
+                .thinking
+                .as_deref()
+                .and_then(baiji_ai::ThinkingLevel::parse),
+            external_agents: cfg.external_agents.clone().unwrap_or_default(),
+        };
+        let router = routing::Router::create(&cfg, &model, &settings, self.health.clone())?;
         let built = assemble::assemble(
             &cfg,
             &model,
@@ -146,21 +164,9 @@ impl AgentService {
             options,
         )
         .await?;
-        let settings = RuntimeSettings {
-            vendor: model.vendor.id.to_owned(),
-            endpoint: cfg.endpoint,
-            base_url: cfg.base_url,
-            protocol: cfg.protocol,
-            model: Some(model.provider_config.model),
-            api_key: model.provider_config.api_key,
-            thinking: cfg
-                .thinking
-                .as_deref()
-                .and_then(baiji_ai::ThinkingLevel::parse),
-            external_agents: cfg.external_agents.unwrap_or_default(),
-        };
         Ok(PreparedSession {
             session: SessionManager::from(built.harness)
+                .with_router(router)
                 .with_change_history(built.changes)
                 .with_project_access(built.access)
                 .with_task_limits(baiji_agent::TaskLimits {

@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 /// 应用配置根
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AppConfig {
+    /// Global routing is parsed from the raw layer before project merging.
+    #[serde(skip)]
+    pub routing: crate::routing::Settings,
     /// 厂商 ID 或别名（openai/anthropic/openrouter/bailian/tencent/glm/kimi/deepseek/minimax/mimo/opencode/xai）
     pub vendor: String,
     /// API Key，支持 $ENV_VAR / ${ENV_VAR} 展开；缺省读厂商推荐的环境变量
@@ -421,6 +424,7 @@ fn filter_project_scope(
 /// 已知顶层字段（未知字段警告用；拼写错误早发现）
 const KNOWN_TOP_FIELDS: &[&str] = &[
     "model_profiles",
+    "routing",
     "vendor",
     "api_key",
     "model",
@@ -609,7 +613,8 @@ impl AppConfig {
         let revision = ModelRevision::of(global.as_object().context("配置根必须是 JSON 对象")?);
         // Parked routes must never be expanded into the active configuration.
         let map = global.as_object_mut().expect("object checked above");
-        map.remove("model_profiles");
+        let profiles = map.remove("model_profiles");
+        let routing = crate::routing::Settings::parse(map.remove("routing"), profiles)?;
         config_file::expand_values(&mut global);
         warn_unknown_fields(&global, &format!("配置 {}", global_path.display()), warn);
 
@@ -629,6 +634,7 @@ impl AppConfig {
 
         let mut config: AppConfig = serde_json::from_value(merged)
             .with_context(|| format!("解析配置失败: {}", global_path.display()))?;
+        config.routing = routing;
         config.project_config_applied = project_applied;
         if config.compaction.keep_recent_turns == 0 {
             tracing::warn!("compaction.keep_recent_turns must retain the current turn; using 1");
@@ -762,6 +768,7 @@ impl AppConfig {
             "api_key": "$ZHIPU_API_KEY",
             "model": null,
             "vision_model": null,
+            "routing":crate::routing::Settings::default(),
             "endpoint": null,
             "protocol": null,
             "base_url": null,
@@ -1624,6 +1631,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            routing: Default::default(),
             project_config_applied: false,
         };
         let resolved = config.resolve().unwrap();
@@ -1658,6 +1666,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            routing: Default::default(),
             project_config_applied: false,
         };
         assert!(config.resolve().is_err());
@@ -1682,6 +1691,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            routing: Default::default(),
             project_config_applied: false,
         };
         assert!(config.resolve().is_err());
@@ -1709,6 +1719,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            routing: Default::default(),
             project_config_applied: false,
         };
         let err = config.resolve().unwrap_err().to_string();
@@ -1738,6 +1749,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            routing: Default::default(),
             project_config_applied: false,
         };
         let resolved = config.resolve().unwrap();

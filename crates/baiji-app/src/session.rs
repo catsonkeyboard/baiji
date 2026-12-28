@@ -10,6 +10,8 @@ use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct SessionManager {
+    pub(crate) router: Option<Arc<crate::routing::Router>>,
+    pub(crate) route_choice: Option<crate::routing::Purpose>,
     pub(crate) harness: Arc<Mutex<AgentHarness>>,
     pub(crate) runtime: Arc<AgentRuntime>,
     todos: Option<Arc<TodoStore>>,
@@ -43,6 +45,8 @@ impl From<AgentHarness> for SessionManager {
             runtime: harness.runtime_handle(),
             todos: harness.todo_store(),
             harness: Arc::new(Mutex::new(harness)),
+            router: None,
+            route_choice: None,
             active_config: None,
             model_revision: Default::default(),
         }
@@ -66,6 +70,8 @@ impl SessionManager {
             verification: Default::default(),
             runtime,
             todos,
+            router: None,
+            route_choice: None,
             active_config: None,
             model_revision: Default::default(),
         }
@@ -208,7 +214,9 @@ impl SessionManager {
             .try_lock()
             .map_err(|_| anyhow::anyhow!("session is busy"))?;
         let mut revision = self.model_revision.lock().unwrap();
+        let plans = self.prepare_routes(settings, None, None)?;
         *revision = Some(settings::save(path, settings, key, *revision)?);
+        self.publish_routes(plans);
         h.apply_model(model.provider, model.provider_config, model.limits);
         Ok(())
     }

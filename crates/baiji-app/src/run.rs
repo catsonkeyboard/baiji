@@ -179,9 +179,17 @@ impl SessionManager {
                     request.vision.is_none() || has_images,
                     "vision override requires images"
                 );
+                let manual = request.vision.map(|r| r.0);
+                let model = match &self.router {
+                    Some(router) => Some(router.begin(
+                        self.route_purpose(has_images),
+                        control.followup,
+                        manual,
+                    )?),
+                    None => manual,
+                };
                 let mut temporary;
-                let runner = if let Some(route) = request.vision {
-                    let model = route.0;
+                let runner = if let Some(model) = model {
                     temporary =
                         h.temporary_model(model.provider, model.provider_config, model.limits);
                     &mut *temporary

@@ -267,7 +267,7 @@ impl crate::SessionManager {
         if !valid_model(model) || model == settings.api_key {
             return Err(Error::Model);
         }
-        if settings.model.as_deref() == Some(model) {
+        if self.router.is_none() && settings.model.as_deref() == Some(model) {
             return Ok(None);
         }
         let mut next = settings.clone();

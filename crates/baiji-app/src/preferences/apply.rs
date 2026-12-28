@@ -52,7 +52,14 @@ impl SessionManager {
             } else {
                 None
             };
+        let plans = if let Some((settings, _, _)) = &replacement {
+            self.prepare_routes(settings, None, None)
+                .map_err(|_| Error::Provider)?
+        } else {
+            None
+        };
         center.persist(candidate, scope)?;
+        self.publish_routes(plans);
         if route {
             *revision = Some(center.revision);
         }

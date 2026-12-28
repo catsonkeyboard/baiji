@@ -487,7 +487,7 @@ impl SessionManager {
         {
             return Err(Failure::TooLarge);
         }
-        let provider = self.provider();
+        let provider = self.auxiliary_provider(crate::routing::Purpose::Review);
         let reply = tokio::time::timeout(Duration::from_secs(120), async {
             let mut stream = provider
                 .chat_stream(payload)

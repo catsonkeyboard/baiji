@@ -104,7 +104,7 @@ impl SessionManager {
             return None;
         }
         let (payload, context_count) = request(question, recent, self.max_response_tokens());
-        let provider = self.provider();
+        let provider = self.auxiliary_provider(crate::routing::Purpose::Chat);
         let (tx, updates) = mpsc::channel(32);
         let worker = tokio::spawn(async move {
             let finish =
