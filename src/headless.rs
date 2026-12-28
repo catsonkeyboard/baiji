@@ -1,24 +1,25 @@
 //! headless 一次性执行：流式输出到 stdout，工具活动到 stderr
 
+mod output;
 use anyhow::Result;
 use baiji_agent::AgentEvent;
 use baiji_app::{
-    AgentService, AutoContinueConfig, Continuation, RunControl, RunRequest, SessionManager,
+    AutoContinueConfig, Continuation, RunControl, RunRequest, SessionLabels, SessionLibrary,
+    SessionManager,
 };
+pub use output::Output;
 use tokio_util::sync::CancellationToken;
 
 /// headless 运行结果
 #[derive(Debug, Default)]
 pub struct Outcome {
-    /// 最终答案（已流式打印；保留给测试与后续的 --json 输出）
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Only this finalized answer may enter the result record or file.
     pub answer: String,
     /// 被 Ctrl-C 中断
     pub cancelled: bool,
     /// 被确认策略 / hook 拒绝的工具调用数
     pub denied_tools: usize,
     /// 本次 run 的 LLM 轮次数（自动接力的预算计量）
-    #[cfg_attr(not(test), allow(dead_code))]
     pub turns: u32,
 }
 
@@ -35,34 +36,73 @@ impl Outcome {
     }
 }
 
+/// A single output owner spans relays and repairs. Never publish a
+/// terminal record from an intermediate runtime event.
+pub async fn execute(
+    session: &SessionManager,
+    request: RunRequest,
+    output: &mut Output,
+    auto: bool,
+    check: bool,
+    cap: u32,
+) -> Result<i32> {
+    let cancel = output.cancel.clone();
+    let outcome = if auto {
+        run_auto(session, request, output, cancel.clone(), cap).await?
+    } else {
+        run_once(session, request, output, cancel.clone()).await?
+    };
+    if output.exhausted && outcome.exit_code() == 0 {
+        if output.diagnostics() {
+            eprintln!("[turn_limit] auto-continuation stopped with unfinished work");
+        }
+        return Ok(1);
+    }
+    if check {
+        verify(session, outcome, cancel, cap, output).await
+    } else {
+        Ok(outcome.exit_code())
+    }
+}
+
 /// 执行一条消息。
 ///
-/// - 文本增量实时打印到 stdout（`quiet = true` 关闭，测试用）
+/// - 普通模式流式打印，机器模式只由 Output 写入标准输出。
 /// - 工具开始/失败与运行错误打印到 stderr（不污染 stdout 的答案流）
 /// - `cancel`：Ctrl-C 触发后优雅收尾（终止正在跑的命令、落盘已完成的轮次）
 pub async fn run_once(
     session: &SessionManager,
-    input: &str,
-    quiet: bool,
+    input: impl Into<RunRequest>,
+    output: &mut Output,
     cancel: CancellationToken,
 ) -> Result<Outcome> {
-    run_controlled(session, input, quiet, RunControl::with_cancel(cancel)).await
+    run_controlled(
+        session,
+        input.into(),
+        output,
+        RunControl::with_cancel(cancel),
+        "prompt",
+    )
+    .await
 }
 
 async fn run_controlled(
     session: &SessionManager,
-    input: &str,
-    quiet: bool,
+    request: RunRequest,
+    output: &mut Output,
     control: RunControl,
+    phase: &str,
 ) -> Result<Outcome> {
+    output.begin_run(phase);
     use std::io::Write as _;
     let result = session
-        .run(RunRequest::text(input), &control, |event| {
-            if quiet {
+        .run(request, &control, |event| {
+            if !output.diagnostics() {
+                output.agent(event);
                 return;
             }
             match event {
-                AgentEvent::TextDelta { text } => {
+                AgentEvent::TextDelta { text } if output.text() => {
                     print!("{text}");
                     let _ = std::io::stdout().flush();
                 }
@@ -85,32 +125,50 @@ async fn run_controlled(
             }
         })
         .await;
+    if output.diagnostics()
+        && let Some(report) = session.routing_report()
+        && report.fallbacks > 0
+        && let Some(actual) = report.selected
+    {
+        eprintln!(
+            "[route] {} · {}/{} · fallbacks {} · requests {}",
+            report.purpose.name(),
+            actual.vendor,
+            actual.model,
+            report.fallbacks,
+            report.requests
+        );
+    }
     let summary = result?;
     let denied_tools = summary.denied_tools;
     let denied_by_user = summary.denied_by_user;
-    if !quiet {
+    if output.diagnostics() {
         if summary.cancelled {
             eprintln!("\n[interrupted]");
         }
-        println!();
+        if output.text() {
+            println!();
+        }
     }
-    if !quiet && denied_by_user > 0 {
+    if output.diagnostics() && denied_by_user > 0 {
         eprintln!(
             "[warning] {denied_by_user} tool call(s) were denied (headless 默认拒绝需确认的工具；加 -y 放行)"
         );
     }
-    if !quiet && denied_tools > denied_by_user {
+    if output.diagnostics() && denied_tools > denied_by_user {
         eprintln!(
             "[warning] {} tool call(s) were blocked by policy, plan mode or hooks (not unlockable with -y)",
             denied_tools - denied_by_user
         );
     }
-    Ok(Outcome {
+    let outcome = Outcome {
         answer: summary.answer,
         cancelled: summary.cancelled,
         denied_tools,
         turns: summary.turns,
-    })
+    };
+    output.end_run(&outcome.answer, outcome.cancelled);
+    Ok(outcome)
 }
 
 /// 自动接力执行（`--continue-until-done`）：run 结束后若 todo 仍有未完成项
@@ -118,8 +176,8 @@ async fn run_controlled(
 /// Ctrl-C 一旦触发即停止接力（优雅收尾当前 run）。
 pub async fn run_auto(
     session: &SessionManager,
-    input: &str,
-    quiet: bool,
+    input: impl Into<RunRequest>,
+    output: &mut Output,
     cancel: CancellationToken,
     max_turns: u32,
 ) -> Result<Outcome> {
@@ -129,42 +187,273 @@ pub async fn run_auto(
     };
     let mut turns_total = 0u32;
     let mut denied_total = 0usize;
-    let mut current = input;
+    let mut current = input.into();
     let mut last;
     loop {
         let mut control = RunControl::with_cancel(cancel.clone());
+        control.followup = turns_total > 0;
         control.turn_limit = session.remaining_turns(policy, turns_total);
-        last = run_controlled(session, current, quiet, control).await?;
+        last = run_controlled(
+            session,
+            current,
+            output,
+            control,
+            if turns_total == 0 {
+                "prompt"
+            } else {
+                "continue"
+            },
+        )
+        .await?;
         turns_total = turns_total.saturating_add(last.turns);
         denied_total += last.denied_tools;
-        let Continuation::Continue(next) =
-            session.continuation(policy, turns_total, last.cancelled || cancel.is_cancelled())
-        else {
-            break;
+        let next = match session.continuation(
+            policy,
+            turns_total,
+            last.cancelled || cancel.is_cancelled(),
+        ) {
+            Continuation::Continue(next) => next,
+            Continuation::Stop => break,
+            Continuation::BudgetExhausted => {
+                session.record_turn_limit()?;
+                output.exhausted = true;
+                break;
+            }
         };
-        if !quiet {
+        if output.diagnostics() {
             eprintln!("[auto-continue {turns_total}/{max_turns} turns] todo 仍有未完成项，继续");
         }
-        current = next;
+        current = RunRequest::text(next);
     }
     last.turns = turns_total;
     last.denied_tools = denied_total;
     Ok(last)
 }
 
-/// 打印会话列表（--sessions）。直接读存储，不创建新会话。
-/// 按项目分组：当前目录所属项目在最前，其余按最近活动排序，旧会话最后。
-pub fn print_sessions(service: &AgentService) -> Result<()> {
-    let groups = service.session_groups(std::env::current_dir().ok().as_deref())?;
-    if groups.is_empty() {
-        println!("（暂无会话，位于 ~/.baiji/sessions/）");
-    } else {
-        print!("{}", format_session_groups(&groups));
+/// Verification never writes check output to stdout. Repairs share the
+/// original chain's turn budget, cancellation token and file journal.
+pub async fn verify(
+    session: &SessionManager,
+    mut outcome: Outcome,
+    cancel: CancellationToken,
+    cap: u32,
+    output: &mut Output,
+) -> Result<i32> {
+    use baiji_app::verification::Status;
+    let mut repairs = 0;
+    let limit = session.verification().repairs;
+    let mut used = outcome.turns;
+    let initial = used;
+    let mut previous = None;
+    loop {
+        let changed_files = || session.change_history().map_or(0, |h| h.task_file_count());
+        if cancel.is_cancelled() || outcome.cancelled {
+            if output.diagnostics() {
+                eprintln!("[verification] interrupted");
+            }
+            output.verified(&baiji_app::verification::Report::stopped(
+                Status::Interrupted,
+                changed_files(),
+                "",
+            ));
+            return Ok(130);
+        }
+        if outcome.denied_tools > 0 {
+            if output.diagnostics() {
+                eprintln!("[verification] blocked by denied tools");
+            }
+            output.verified(&baiji_app::verification::Report::stopped(
+                Status::Blocked,
+                changed_files(),
+                "",
+            ));
+            return Ok(2);
+        }
+        output.stage = "verification";
+        let mut index = 0;
+        let report = session
+            .verify(false, previous.as_ref(), &cancel, |command| {
+                index += 1;
+                if output.diagnostics() {
+                    eprintln!("[verify] {command}");
+                }
+                output.checking(index);
+                std::future::ready(())
+            })
+            .await;
+        output.verified(&report);
+        if output.diagnostics() {
+            for check in &report.checks {
+                eprintln!(
+                    "[{} · {}ms] {}",
+                    check.status.as_str(),
+                    check.duration_ms,
+                    check.command
+                );
+                if !check.detail.is_empty() {
+                    eprintln!("{}", check.detail);
+                }
+            }
+            let state = report.status.label();
+            if let Some((added, removed)) = report.lines {
+                eprintln!("[changes] +{added} -{removed}");
+            }
+            eprintln!(
+                "[verification] {state} · {} · {}/{} checks · {} files · {} repairs {}",
+                report.plan.project,
+                report.passed(),
+                report.plan.commands.len(),
+                report.files,
+                repairs,
+                report.reason
+            );
+            if let Some(class) = report.failure() {
+                eprintln!("[verification] category {}", class.label());
+            }
+        }
+        if cancel.is_cancelled() {
+            return Ok(130);
+        }
+        let remaining = session
+            .verification()
+            .remaining_repair_turns(used.saturating_sub(initial), cap.saturating_sub(used));
+        let Some(request) = report
+            .repair_request(repairs, limit)
+            .filter(|_| remaining > 0)
+        else {
+            return Ok(report.status.exit_code());
+        };
+        previous = Some(report.plan);
+        repairs += 1;
+        if output.diagnostics() {
+            eprintln!("[verification] repair {repairs}/{limit}");
+        }
+        let mut control = RunControl::with_cancel(cancel.clone());
+        control.followup = true;
+        control.turn_limit = Some(remaining);
+        outcome = run_controlled(session, request, output, control, "repair").await?;
+        used = used.saturating_add(outcome.turns);
+    }
+}
+
+/// 所有会话管理操作都在配置、日志及工具初始化之前运行。
+pub fn manage_session(library: &SessionLibrary, command: crate::cli::SessionCommand) -> Result<()> {
+    use crate::cli::SessionCommand;
+    match command {
+        SessionCommand::Edit(id, edit) => {
+            library.edit(&id, edit)?;
+            println!("已更新会话 {id}");
+        }
+        SessionCommand::Export(id, dest) => {
+            let count = library.export(&id, std::path::Path::new(&dest))?;
+            println!("已导出 {count} 条消息至 {dest}");
+        }
+        SessionCommand::Summary(id, json) => {
+            let summary = library.summary(&id)?;
+            if !json {
+                println!(
+                    "{}  {}\n提问 {} · 工具 {} · 待办完成 {}/{}\n首问  {}\n最近回答  {}",
+                    id,
+                    terminal_text(summary.meta.title.as_deref().unwrap_or("(无标题)")),
+                    summary.turns,
+                    summary.tool_calls,
+                    summary.total_todos - summary.open_todos,
+                    summary.total_todos,
+                    summary.first_question,
+                    summary.last_answer
+                );
+                if let Some(task) = &summary.task {
+                    println!("任务 {:?} · {}/{}", task.status, task.done, task.total);
+                    println!(
+                        "模型轮次 {} · {}{} tokens · 无进展接力 {}",
+                        task.turns,
+                        if task.estimated { "~" } else { "" },
+                        task.tokens,
+                        task.stagnant_runs
+                    );
+                    if let Some(goal) = &task.goal {
+                        println!("目标  {}", terminal_text(goal));
+                    }
+                    if let (Some(slug), Some(phase)) = (&task.spec, task.phase) {
+                        println!("Spec  {} · {:?}", terminal_text(slug), phase);
+                    }
+                    if let Some(next) = &task.next {
+                        println!("下一项  {}", terminal_text(next));
+                    }
+                    if let Some(note) = &task.next_note {
+                        println!("备注  {}", terminal_text(note));
+                    }
+                    if let Some(reason) = task.blocker {
+                        println!("阻塞  {reason:?}");
+                    }
+                    if let Some(v) = &task.verification {
+                        println!("验证  {:?} · {}/{}", v.status, v.passed, v.planned);
+                    }
+                }
+            } else {
+                println!("{}", serde_json::to_string(&summary)?);
+            }
+        }
     }
     Ok(())
 }
 
-fn format_session_groups(groups: &[baiji_app::SessionGroup]) -> String {
+pub fn print_sessions(library: &SessionLibrary, options: &crate::cli::CliOptions) -> Result<()> {
+    let catalog = library.catalog(
+        options.search.as_deref().unwrap_or_default(),
+        &CancellationToken::new(),
+    )?;
+    let labels = catalog.labels;
+    let visible = catalog
+        .sessions
+        .into_iter()
+        .filter(|meta| {
+            let flags = labels.get(&meta.id);
+            flags.is_some_and(|f| f.archived) == options.archived
+                && (!options.favorites || flags.is_some_and(|f| f.favorite))
+        })
+        .collect();
+    let groups = baiji_app::SessionGroup::with_pins(visible, library.project(), |id| {
+        labels.get(id).is_some_and(|flags| flags.pinned)
+    });
+    if options.json {
+        let entries: Vec<_> = groups
+            .iter()
+            .flat_map(|group| &group.entries)
+            .map(|(depth, meta)| {
+                let flags = labels.get(&meta.id);
+                serde_json::json!({
+                    "id": meta.id,
+                    "title": meta.title,
+                    "project": meta.project,
+                    "created_at": meta.created_at,
+                    "parent_id": meta.parent_id,
+                    "depth": depth,
+                    "archived": options.archived,
+                    "favorite": flags.is_some_and(|f| f.favorite),
+                    "pinned": flags.is_some_and(|f| f.pinned)
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&entries)?);
+    } else if groups.is_empty() {
+        println!("（暂无会话，位于 ~/.baiji/sessions/）");
+    } else {
+        print!("{}", format_session_groups(&groups, &labels));
+    }
+    Ok(())
+}
+
+fn terminal_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn format_session_groups(
+    groups: &[baiji_app::SessionGroup],
+    labels: &std::collections::HashMap<String, SessionLabels>,
+) -> String {
     let mut out = String::new();
     for group in groups {
         let header = match &group.project {
@@ -172,8 +461,19 @@ fn format_session_groups(groups: &[baiji_app::SessionGroup]) -> String {
             Some(key) => format!("⌂ {key}"),
             None => "⌂ （未记录项目——旧版会话）".to_string(),
         };
-        out.push_str(&format!("{header}\n"));
+        out.push_str(&format!("{}\n", terminal_text(&header)));
         for (depth, meta) in &group.entries {
+            let flags = labels.get(&meta.id);
+            let pin = if flags.is_some_and(|f| f.pinned) {
+                "[置顶] "
+            } else {
+                ""
+            };
+            let favorite = if flags.is_some_and(|f| f.favorite) {
+                "★ "
+            } else {
+                ""
+            };
             let branch = if *depth > 16 {
                 format!("…{depth} └ ")
             } else if *depth > 0 {
@@ -182,11 +482,14 @@ fn format_session_groups(groups: &[baiji_app::SessionGroup]) -> String {
                 String::new()
             };
             out.push_str(&format!(
-                "  {:<28} {:<20} {}{}\n",
+                "  {:<28} {:<20} {pin}{favorite}{}{}\n",
                 meta.id,
-                meta.created_at.chars().take(19).collect::<String>(),
+                terminal_text(&meta.created_at)
+                    .chars()
+                    .take(19)
+                    .collect::<String>(),
                 branch,
-                meta.title.as_deref().unwrap_or("(无标题)"),
+                terminal_text(meta.title.as_deref().unwrap_or("(无标题)")),
             ));
         }
         out.push('\n');
@@ -246,7 +549,7 @@ mod tests {
             let outcome = run_once(
                 &SessionManager::from(harness),
                 "你好",
-                true,
+                &mut Output::quiet(),
                 CancellationToken::new(),
             )
             .await
@@ -411,9 +714,15 @@ mod tests {
             dir.path(),
         );
 
-        let outcome = run_auto(&session, "做个三步任务", true, CancellationToken::new(), 20)
-            .await
-            .unwrap();
+        let outcome = run_auto(
+            &session,
+            "做个三步任务",
+            &mut Output::quiet(),
+            CancellationToken::new(),
+            20,
+        )
+        .await
+        .unwrap();
 
         // 4 次 run(初始 + 3 次接力)× 每次 2 轮 = 8 轮
         assert_eq!(outcome.turns, 8, "expected 4 runs x 2 turns");
@@ -449,9 +758,15 @@ mod tests {
             dir.path(),
         );
         session.set_plan_mode(true);
-        let outcome = run_auto(&session, "plan only", true, CancellationToken::new(), 10)
-            .await
-            .unwrap();
+        let outcome = run_auto(
+            &session,
+            "plan only",
+            &mut Output::quiet(),
+            CancellationToken::new(),
+            10,
+        )
+        .await
+        .unwrap();
         assert!(todos.has_open());
         assert_eq!(outcome.turns, 2);
         assert_eq!(
@@ -493,9 +808,14 @@ mod tests {
         let runtime = Arc::new(AgentRuntime::new(provider).with_tools(tools));
         let harness = AgentHarness::new(runtime, dir.path()).unwrap();
         let id = harness.session().meta.id.clone();
-        let outcome = run_once(&harness.into(), "add tasks", true, CancellationToken::new())
-            .await
-            .unwrap();
+        let outcome = run_once(
+            &harness.into(),
+            "add tasks",
+            &mut Output::quiet(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!((outcome.exit_code(), outcome.denied_tools), (2, 3));
         let saved = baiji_harness::JsonlStore::new(dir.path())
             .load(&id)
@@ -518,9 +838,15 @@ mod tests {
             calls: std::sync::atomic::AtomicU32::new(0),
         });
         let (session, _) = todo_harness(provider.clone(), dir.path());
-        let error = run_auto(&session, "limited", true, CancellationToken::new(), 0)
-            .await
-            .unwrap_err();
+        let error = run_auto(
+            &session,
+            "limited",
+            &mut Output::quiet(),
+            CancellationToken::new(),
+            0,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("turn budget exhausted"));
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(session.history().await.is_empty());
@@ -535,9 +861,15 @@ mod tests {
         });
         let (session, _) = todo_harness(provider.clone(), dir.path());
         // 代理即使在最后一轮仍请求工具，整个接力链也不能再调用第 4 次模型。
-        let error = run_auto(&session, "limited", true, CancellationToken::new(), 3)
-            .await
-            .unwrap_err();
+        let error = run_auto(
+            &session,
+            "limited",
+            &mut Output::quiet(),
+            CancellationToken::new(),
+            3,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("达到最大迭代次数 (1)"));
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
@@ -553,9 +885,15 @@ mod tests {
             dir.path(),
         );
 
-        let outcome = run_auto(&session, "无限任务", true, CancellationToken::new(), 4)
-            .await
-            .unwrap();
+        let outcome = run_auto(
+            &session,
+            "无限任务",
+            &mut Output::quiet(),
+            CancellationToken::new(),
+            4,
+        )
+        .await
+        .unwrap();
 
         // 2 次 run × 2 轮 = 4 轮触顶停止；todo 仍有未完成项
         assert_eq!(outcome.turns, 4);
@@ -584,7 +922,7 @@ mod tests {
             mk("a1", Some("alpha-1111"), "2026-02-01T10:00:00+00:00"),
         ];
         let groups = baiji_app::SessionGroup::from_sessions(sessions, Some("alpha-1111"));
-        let out = format_session_groups(&groups);
+        let out = format_session_groups(&groups, &Default::default());
         // 当前项目组在最前，附标注；旧会话组殿后
         let alpha_pos = out.find("alpha-1111（当前项目）").unwrap();
         let beta_pos = out.find("beta-2222").unwrap();

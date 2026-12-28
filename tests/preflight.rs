@@ -43,6 +43,18 @@ impl Sandbox {
 }
 
 #[test]
+fn init_requires_a_terminal_before_creating_any_files() {
+    let env = Sandbox::new();
+    let result = env.run(&["init"], 1);
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("TTY"));
+    assert!(!env.root().exists());
+    let help = env.run(&["init", "--help"], 0);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("baiji init"));
+    assert!(!env.root().exists());
+}
+
+#[test]
 fn version_help_and_empty_session_list_are_read_only() {
     let env = Sandbox::new();
     for flag in ["--version", "-V"] {
@@ -207,4 +219,331 @@ fn workspace_release_metadata_agrees_with_the_binary() {
         );
         assert_eq!(package["edition"], "2024", "{name}");
     }
+}
+
+#[test]
+fn reference_preview_and_invalid_mentions_run_before_configuration() {
+    let env = Sandbox::new();
+    fs::write(env.work.path().join("file one.txt"), "preview only").unwrap();
+    let preview = env.run(&["--preview-refs", "-e", "read @\"file one.txt\""], 0);
+    let json: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json[0]["content"], "preview only");
+    assert_eq!(json[0]["truncated"], false);
+    for flag in ["--refs", "--preview-refs"] {
+        for input in ["@missing", "@../outside", "@.env", "mail@example.com"] {
+            let output = env.run(&["-e", input, flag], 1);
+            assert!(output.stdout.is_empty());
+        }
+    }
+    assert!(!env.root().exists());
+}
+
+#[test]
+fn verification_plan_is_offline_and_never_executes_project_commands() {
+    let env = Sandbox::new();
+    let root = env.work.path();
+    fs::write(root.join("Cargo.toml"), "").unwrap();
+    let builtin = env.run(&["--verify-plan"], 0);
+    assert!(String::from_utf8_lossy(&builtin.stdout).contains("cargo test --workspace"));
+    fs::create_dir(root.join(".baiji")).unwrap();
+    let file = root.join(".baiji/verify.json");
+    fs::write(&file, r#"{"commands":["printf synthetic > executed"]}"#).unwrap();
+    let custom = env.run(&["--verify-plan"], 0);
+    assert!(String::from_utf8_lossy(&custom.stdout).contains("printf synthetic"));
+    fs::write(&file, r#"{"commands":[]}"#).unwrap();
+    env.run(&["--verify-plan"], 1);
+    env.run(&["--verify"], 1);
+    env.run(&["--verify", "-e", "hi", "--plan"], 1);
+    assert!(!root.join("executed").exists());
+    assert!(!env.root().exists());
+}
+
+#[test]
+fn invalid_arguments_fail_before_setup_trust_logging_and_model_requests() {
+    let env = Sandbox::new();
+    for args in [
+        &["-e", "not-for-errors", "--plna"][..],
+        &["serve", "--unknown"],
+        &["--trust-mcp", "--doctor"],
+        &["init", "--verify"],
+        &["--continue", "--session", "id"],
+        &["--sessions", "--search"],
+        &["session", "sumary", "id"],
+        &["--sesions=not-for-errors"],
+        &["--yes", "-y", "-e", "not-for-errors"],
+    ] {
+        let result = env.run(args, 1);
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            result.stdout.is_empty() && err.contains("--help"),
+            "{args:?} {err}"
+        );
+        assert!(!err.contains("not-for-errors"));
+        assert!(!env.root().exists());
+    }
+    let result = env.run(&["--sesions"], 1);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--sessions"));
+}
+
+#[test]
+fn line_range_preview_is_offline_and_rejects_invalid_selectors_atomically() {
+    let env = Sandbox::new();
+    fs::write(
+        env.work.path().join("résumé 1"),
+        "OUTSIDE\n第二行\nthird\nOUTSIDE",
+    )
+    .unwrap();
+    let preview = env.run(&["--preview-refs", "-e", "review @\"résumé 1\"#L2-3"], 0);
+    let json: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json[0]["lines"], serde_json::json!({"start":2,"end":3}));
+    assert_eq!(json[0]["path"], "résumé 1");
+    assert_eq!(json[0]["content"], "第二行\nthird\n");
+    for flag in ["--refs", "--preview-refs"] {
+        let result = env.run(&[flag, "-e", "@\"résumé 1\"#L1 @\"résumé 1\"#L3-1"], 1);
+        assert!(result.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("OUTSIDE"));
+    }
+    assert!(!env.root().exists());
+}
+
+#[test]
+fn revoking_project_mcp_trust_works_offline_with_changed_or_invalid_configuration() {
+    let env = Sandbox::new();
+    let config = env.work.path().join("mcporter.json");
+    fs::write(
+        &config,
+        r#"{"mcpServers":{"local":{"command":"not-started","env":{"SECRET":"SENSITIVE"}}}}"#,
+    )
+    .unwrap();
+    env.run(&["--trust-mcp"], 0);
+    let record = fs::read_dir(env.root().join("mcp-trust"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read_to_string(&record).unwrap().len(), 64);
+    fs::write(&config, "unparseable").unwrap();
+    for args in [
+        ["--untrust-mcp", "--trust-mcp"],
+        ["--untrust-mcp", "--plan"],
+        ["--untrust-mcp", "--doctor"],
+    ] {
+        env.run(&args, 1);
+        assert!(record.is_file());
+    }
+    env.run(&["--untrust-mcp"], 0);
+    assert!(!record.exists());
+    env.run(&["--untrust-mcp"], 0);
+    assert!(!env.root().join("config.json").exists());
+    assert!(!env.root().join("sessions").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn git_reference_preview_is_offline_scoped_and_never_executes_workspace_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Sandbox::new();
+    let root = env.work.path();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(root)
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    git(&["init", "-b", "main"]);
+    fs::write(root.join("git"), "#!/bin/sh\nprintf ran > unexpected\n").unwrap();
+    fs::set_permissions(root.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("sample"), "staged\n").unwrap();
+    fs::write(root.join(".env.fixture"), "PROTECTED-VALUE").unwrap();
+    git(&["add", "sample", ".env.fixture"]);
+    fs::write(root.join("sample"), "working\n").unwrap();
+    let out = env.run(&["--preview-refs", "-e", "@git:staged @git:diff"], 0);
+    let items: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(items[0]["path"], "git:staged");
+    assert_eq!(items[0]["omitted"], 1);
+    assert!(items[0]["content"].as_str().unwrap().contains("+staged"));
+    assert!(!items[0]["content"].as_str().unwrap().contains("working"));
+    assert!(items[1]["content"].as_str().unwrap().contains("+working"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("PROTECTED-VALUE"));
+    for invalid in [
+        "@git:last",
+        "@git:--help",
+        "@git:diff#L1",
+        "@git:diff @git:missing",
+    ] {
+        assert!(
+            env.run(&["--preview-refs", "-e", invalid], 1)
+                .stdout
+                .is_empty()
+        );
+    }
+    assert!(!env.root().exists() && !root.join("unexpected").exists());
+}
+
+#[test]
+fn machine_errors_have_one_envelope_and_reject_invalid_arguments_before_setup() {
+    let env = Sandbox::new();
+    for args in [
+        &["--json", "-e", "x", "--stream-json"][..],
+        &["-e", "x", "--json", "--model"],
+        &["-e", "x", "--stream-json", "--model", "bad model"],
+        &["--stream-json", "--exec", "message", "--bogus"],
+        &["--json", "-e", "secret prompt", "--output", "--output"],
+    ] {
+        let out = env.run(args, 1);
+        let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["type"], "result");
+        assert_eq!(row["error"]["code"], "invalid_arguments");
+        assert_eq!(row["exit_code"], 1);
+        assert!(row["answer"].is_null() && row["session_id"].is_null());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("secret prompt"));
+    }
+    assert!(env.run(&["-e", "--json", "--bogus"], 1).stdout.is_empty());
+    assert!(!env.root().exists());
+}
+
+#[test]
+fn structured_preparation_failures_include_ids_and_do_not_print_the_raw_error() {
+    let env = Sandbox::new();
+    for (args, code) in [
+        (
+            &["-e", "@missing", "--refs", "--stream-json"][..],
+            "references",
+        ),
+        (
+            &["--session", "nonexistent", "-e", "hello", "--json"],
+            "session",
+        ),
+    ] {
+        let out = env.run(args, 1);
+        let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["error"]["code"], code);
+        assert!(row["task_id"].as_str().is_some_and(|v| !v.is_empty()));
+        assert!(row["session_id"].is_null() && row["answer"].is_null());
+        assert_eq!(row["runs"], 0);
+    }
+    fs::create_dir_all(env.root()).unwrap();
+    let config = env.root().join("config.json");
+    let before = r#"{"vendor":"NO-SUCH-PROVIDER","api_key":"private-key-for-fixture"}"#;
+    fs::write(&config, before).unwrap();
+    let out = env.run(
+        &[
+            "--model",
+            "one-shot",
+            "--json",
+            "--output",
+            "报告.json",
+            "-e",
+            "x",
+        ],
+        1,
+    );
+    assert_eq!(
+        fs::read(env.work.path().join("报告.json")).unwrap(),
+        out.stdout
+    );
+    for bytes in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("private-key-for-fixture") && !text.contains("NO-SUCH-PROVIDER"));
+    }
+    let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["error"]["code"], "config");
+    assert_eq!(fs::read_to_string(config).unwrap(), before);
+    assert!(!env.root().join("sessions").exists());
+}
+
+#[test]
+fn output_preflight_never_clobbers_or_follows_existing_targets() {
+    let env = Sandbox::new();
+    let root = env.work.path();
+    fs::write(root.join("keep"), "user data").unwrap();
+    fs::create_dir(root.join("folder")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("new", root.join("link")).unwrap();
+    for dest in ["keep", "folder", "missing/out", "new/"] {
+        let out = env.run(&["-e", "message", "--output", dest, "--json"], 1);
+        let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["error"]["code"], "output");
+    }
+    #[cfg(unix)]
+    env.run(&["-e", "message", "--output", "link"], 1);
+    assert!(!root.join("new").exists() && !env.root().exists());
+    assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "user data");
+}
+
+#[test]
+fn image_preview_is_offline_and_never_serializes_bytes_or_directories() {
+    let env = Sandbox::new();
+    let dir = env.work.path().join("private-name");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("a b.png");
+    image::RgbImage::from_pixel(12, 9, image::Rgb([3, 4, 5]))
+        .save(&file)
+        .unwrap();
+    let args = [
+        "--image",
+        "private-name/a b.png",
+        "-e",
+        "look",
+        "--preview-refs",
+    ];
+    let output = env.run(&args, 0);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result[0]["name"], "a b.png");
+    assert_eq!(result[0]["kind"], "image");
+    assert_eq!(result[0]["width"], 12);
+    assert_eq!(result[0]["height"], 9);
+    let text = result.to_string();
+    assert!(!text.contains("private-name") && !text.contains("base64") && !text.contains("iVBOR"));
+    fs::write(env.work.path().join("readme"), "copy").unwrap();
+    let mixed = env.run(
+        &[
+            "--image",
+            file.to_str().unwrap(),
+            "-e",
+            "look @readme",
+            "--preview-refs",
+        ],
+        0,
+    );
+    let result: serde_json::Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    assert_eq!(result[0]["content"], "copy");
+    assert_eq!(result[1]["name"], "a b.png");
+    fs::write(file, b"not an image").unwrap();
+    for invalid in ["private-name/a b.png", "../private.png", "absent.webp"] {
+        let output = env.run(&["-e", "look", "--image", invalid, "--json"], 1);
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["error"]["code"], "images");
+        assert!(!result.to_string().contains(invalid));
+    }
+    assert!(!env.root().exists());
+}
+
+#[test]
+fn absent_vision_model_rejected_before_provider_and_session() {
+    let env = Sandbox::new();
+    fs::create_dir(env.root()).unwrap();
+    fs::write(
+        env.root().join("config.json"),
+        r#"{"vendor":"glm","model":"text","api_key":"dummy"}"#,
+    )
+    .unwrap();
+    image::RgbImage::new(2, 3)
+        .save(env.work.path().join("a.png"))
+        .unwrap();
+    let output = env.run(&["--json", "-e", "look", "--image", "a.png"], 1);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error"]["code"], "vision_model");
+    assert!(!env.root().join("sessions").exists());
 }

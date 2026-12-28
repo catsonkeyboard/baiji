@@ -1,0 +1,419 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Baiji one-shot result or JSON Lines event",
+  "type": "object",
+  "required": [ "schema_version", "task_id", "session_id", "seq", "duration_ms", "type" ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_id": {
+      "type": [ "string", "null" ]
+    },
+    "seq": { "$ref": "#/$defs/number" },
+    "duration_ms": { "$ref": "#/$defs/count" },
+    "type": { "type": "string" }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/result" },
+    {
+      "type": "object",
+      "required": [ "type", "vendor", "model", "plan" ],
+      "properties": {
+        "type": { "const": "task_started" },
+        "vendor": { "type": "string" },
+        "model": { "type": "string" },
+        "plan": { "type": "boolean" }
+      }
+    },
+    {
+      "type": "object",
+      "required": [ "type", "run", "phase" ],
+      "properties": {
+        "type": { "const": "run_started" },
+        "run": { "$ref": "#/$defs/number" },
+        "phase": {
+          "enum": [ "prompt", "continue", "repair" ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [ "type", "run", "cancelled" ],
+      "properties": {
+        "type": { "const": "run_finished" },
+        "run": { "$ref": "#/$defs/number" },
+        "cancelled": { "type": "boolean" }
+      }
+    },
+    {
+      "type": "object",
+      "required": [ "type", "run", "turn" ],
+      "properties": {
+        "type": {
+          "enum": [ "turn_started", "turn_finished", "text_reset" ]
+        },
+        "run": { "$ref": "#/$defs/number" },
+        "turn": { "$ref": "#/$defs/number" }
+      }
+    },
+    {
+      "type": "object",
+      "required": [ "type", "run", "turn", "text" ],
+      "properties": {
+        "type": { "const": "text_delta" },
+        "run": { "$ref": "#/$defs/number" },
+        "turn": { "$ref": "#/$defs/number" },
+        "text": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "required": [ "type", "run", "turn", "input_tokens", "output_tokens" ],
+      "properties": {
+        "type": { "const": "usage" },
+        "run": { "$ref": "#/$defs/number" },
+        "turn": { "$ref": "#/$defs/number" },
+        "input_tokens": { "$ref": "#/$defs/count" },
+        "output_tokens": { "$ref": "#/$defs/count" }
+      }
+    },
+    {
+      "type": "object",
+      "required": [ "type", "run", "turn", "attempt", "code", "delay_ms" ],
+      "properties": {
+        "type": { "const": "retry" },
+        "run": { "$ref": "#/$defs/number" },
+        "turn": { "$ref": "#/$defs/number" },
+        "attempt": { "$ref": "#/$defs/number" },
+        "code": { "type": "string" },
+        "delay_ms": { "$ref": "#/$defs/count" }
+      }
+    },
+    {
+      "type": "object",
+      "required": [ "type", "run", "turn", "call_id", "name" ],
+      "properties": {
+        "type": { "const": "tool_started" },
+        "run": { "$ref": "#/$defs/number" },
+        "turn": { "$ref": "#/$defs/number" },
+        "call_id": { "type": "string" },
+        "name": { "type": "string" }
+      }
+    },
+    {
+      "allOf": [
+        {
+          "type": "object",
+          "required": [ "type" ],
+          "properties": {
+            "type": { "const": "tool_finished" }
+          }
+        },
+        { "$ref": "#/$defs/tool" }
+      ]
+    },
+    {
+      "type": "object",
+      "required": [ "type", "run", "attempt", "index" ],
+      "properties": {
+        "type": { "const": "check_started" },
+        "run": { "$ref": "#/$defs/number" },
+        "attempt": { "$ref": "#/$defs/number" },
+        "index": { "$ref": "#/$defs/number" }
+      }
+    },
+    {
+      "type": "object",
+      "required": [ "type", "run", "verification" ],
+      "properties": {
+        "type": { "const": "verification_finished" },
+        "run": { "$ref": "#/$defs/number" },
+        "verification": { "$ref": "#/$defs/verification" }
+      }
+    }
+  ],
+  "$defs": {
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "toolStatus": {
+      "enum": [ "success", "failed", "denied_by_user", "denied_by_policy", "denied_by_hook", "cancelled", "timed_out", "skipped" ]
+    },
+    "tool": {
+      "type": "object",
+      "required": [ "run", "turn", "call_id", "name", "status", "is_error", "tool_duration_ms", "output_bytes", "original_bytes" ],
+      "properties": {
+        "run": { "$ref": "#/$defs/number" },
+        "turn": { "$ref": "#/$defs/number" },
+        "call_id": { "type": "string" },
+        "name": { "type": "string" },
+        "status": { "$ref": "#/$defs/toolStatus" },
+        "is_error": { "type": "boolean" },
+        "tool_duration_ms": { "$ref": "#/$defs/count" },
+        "output_bytes": { "$ref": "#/$defs/count" },
+        "original_bytes": {
+          "anyOf": [
+            { "$ref": "#/$defs/count" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "change": {
+      "type": "object",
+      "required": [ "path", "kind", "operations", "added", "deleted", "conflict" ],
+      "properties": {
+        "path": { "type": "string" },
+        "kind": {
+          "enum": [ "created", "modified" ]
+        },
+        "operations": { "$ref": "#/$defs/number" },
+        "added": { "$ref": "#/$defs/count" },
+        "deleted": { "$ref": "#/$defs/count" },
+        "conflict": { "type": "boolean" }
+      }
+    },
+    "usage": {
+      "type": "object",
+      "required": [ "input_tokens", "output_tokens", "total_tokens", "estimated", "cache_read_tokens", "cache_write_tokens" ],
+      "properties": {
+        "input_tokens": { "$ref": "#/$defs/count" },
+        "output_tokens": { "$ref": "#/$defs/count" },
+        "total_tokens": { "$ref": "#/$defs/count" },
+        "estimated": { "type": "boolean" },
+        "cache_read_tokens": { "$ref": "#/$defs/count" },
+        "cache_write_tokens": { "$ref": "#/$defs/count" }
+      }
+    },
+    "task": {
+      "type": "object",
+      "required": [ "status", "blocker", "done", "total", "can_continue" ],
+      "properties": {
+        "status": { "type": "string" },
+        "blocker": {
+          "type": [ "string", "null" ]
+        },
+        "done": { "$ref": "#/$defs/count" },
+        "total": { "$ref": "#/$defs/count" },
+        "can_continue": { "type": "boolean" }
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": [ "index", "command", "status", "duration_ms" ],
+      "properties": {
+        "index": { "$ref": "#/$defs/number" },
+        "command": {
+          "type": [ "string", "null" ]
+        },
+        "status": { "$ref": "#/$defs/toolStatus" },
+        "duration_ms": { "$ref": "#/$defs/count" }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "required": [ "attempt", "status", "project", "custom", "planned", "passed", "files", "lines", "failure_kind", "checks" ],
+      "properties": {
+        "attempt": { "$ref": "#/$defs/number" },
+        "status": {
+          "enum": [ "passed", "failed", "blocked", "unverified", "interrupted" ]
+        },
+        "project": { "type": "string" },
+        "custom": { "type": "boolean" },
+        "planned": { "$ref": "#/$defs/count" },
+        "passed": { "$ref": "#/$defs/count" },
+        "files": { "$ref": "#/$defs/count" },
+        "lines": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [ "added", "deleted" ],
+              "properties": {
+                "added": { "$ref": "#/$defs/count" },
+                "deleted": { "$ref": "#/$defs/count" }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "failure_kind": {
+          "type": [ "string", "null" ]
+        },
+        "checks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/check" }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": [ "code", "stage", "message", "http_status", "retryable" ],
+      "properties": {
+        "code": { "type": "string" },
+        "stage": { "type": "string" },
+        "message": { "type": "string" },
+        "http_status": {
+          "anyOf": [
+            { "$ref": "#/$defs/number" },
+            { "type": "null" }
+          ]
+        },
+        "retryable": { "type": "boolean" }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "required": ["purpose", "requests", "limit", "fallbacks", "last_failure", "selected", "by_purpose"],
+      "properties": {
+        "purpose": { "enum": ["chat", "coding", "architecture", "vision", "summary", "subagent", "review"] },
+        "requests": { "$ref": "#/$defs/count" },
+        "limit": { "$ref": "#/$defs/count" },
+        "fallbacks": { "$ref": "#/$defs/count" },
+        "last_failure": { "type": ["string", "null"] },
+        "selected": {
+          "type": ["object", "null"],
+          "required": ["vendor", "model"],
+          "properties": {
+            "vendor": { "type": "string" },
+            "model": { "type": "string" },
+            "profile": { "type": "string" }
+          }
+        },
+        "by_purpose": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/count" }
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": [
+        "type",
+        "exit_code",
+        "status",
+        "error",
+        "answer",
+        "vendor",
+        "model",
+        "task",
+        "runs",
+        "turns",
+        "retries",
+        "stream_resets",
+        "repairs",
+        "usage",
+        "tools",
+        "tool_count",
+        "tools_truncated",
+        "denied_tools",
+        "failed_tools",
+        "changes",
+        "changes_complete",
+        "verification",
+        "verification_history"
+      ],
+      "properties": {
+        "type": { "const": "result" },
+        "exit_code": { "$ref": "#/$defs/count" },
+        "status": { "type": "string" },
+        "error": {
+          "anyOf": [
+            { "$ref": "#/$defs/error" },
+            { "type": "null" }
+          ]
+        },
+        "answer": {
+          "type": [ "string", "null" ]
+        },
+        "vendor": {
+          "type": [ "string", "null" ]
+        },
+        "model": {
+          "type": [ "string", "null" ]
+        },
+        "task": {
+          "anyOf": [
+            { "$ref": "#/$defs/task" },
+            { "type": "null" }
+          ]
+        },
+        "runs": { "$ref": "#/$defs/count" },
+        "turns": { "$ref": "#/$defs/count" },
+        "routing": { "$ref": "#/$defs/routing" },
+        "retries": { "$ref": "#/$defs/count" },
+        "stream_resets": { "$ref": "#/$defs/count" },
+        "repairs": { "$ref": "#/$defs/count" },
+        "usage": { "$ref": "#/$defs/usage" },
+        "tools": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/tool" },
+          "maxItems": 1024
+        },
+        "tool_count": { "$ref": "#/$defs/count" },
+        "tools_truncated": { "type": "boolean" },
+        "denied_tools": { "$ref": "#/$defs/count" },
+        "failed_tools": { "$ref": "#/$defs/count" },
+        "changes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/change" }
+        },
+        "changes_complete": { "type": "boolean" },
+        "verification": {
+          "anyOf": [
+            { "$ref": "#/$defs/verification" },
+            { "type": "null" }
+          ]
+        },
+        "verification_history": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/verification" }
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "status": { "const": "completed" },
+            "exit_code": { "const": 0 },
+            "error": { "type": "null" }
+          }
+        },
+        {
+          "properties": {
+            "status": { "const": "failed" },
+            "exit_code": { "const": 1 },
+            "error": { "$ref": "#/$defs/error" }
+          }
+        },
+        {
+          "properties": {
+            "status": { "const": "blocked" },
+            "exit_code": { "const": 2 },
+            "error": { "$ref": "#/$defs/error" }
+          }
+        },
+        {
+          "properties": {
+            "status": { "const": "unverified" },
+            "exit_code": { "const": 3 },
+            "error": { "$ref": "#/$defs/error" }
+          }
+        },
+        {
+          "properties": {
+            "status": { "const": "cancelled" },
+            "exit_code": { "const": 130 },
+            "error": { "$ref": "#/$defs/error" }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,20 +1,39 @@
 //! CLI 参数解析（无外部依赖的手写解析）
 
 /// 解析后的 CLI 选项
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct CliOptions {
+    /// 单独运行全局配置向导，不创建聊天会话。
+    pub init: bool,
     /// `-e/--exec <msg>`：headless 一次性执行
     pub exec: Option<String>,
-    /// `--session <id>`：恢复指定会话（配合 --exec；TUI 下忽略）
+    /// Only explicitly opted-in one-shot requests can expand local paths.
+    pub refs: bool,
+    pub preview_refs: bool,
+    pub images: Vec<String>,
+    pub verify: bool,
+    pub verify_plan: bool,
+    /// `--session <id>`：TUI 或 headless 恢复指定会话
     pub session: Option<String>,
+    pub resume_latest: bool,
+    pub session_command: Option<SessionCommand>,
+    pub search: Option<String>,
+    pub archived: bool,
+    pub favorites: bool,
+    pub json: bool,
+    pub stream_json: bool,
+    pub output: Option<String>,
+    pub model: Option<String>,
+    pub route: Option<baiji_app::routing::Purpose>,
     /// `--yes/-y`：headless 模式自动放行确认名单内的工具（默认拒绝）
     pub yes: bool,
-    /// `--sessions`：列出全部会话后退出
+    /// `--sessions`：按条件列出会话后退出
     pub list_sessions: bool,
     /// 离线只读检查。Some(true) 表示输出 JSON。
     pub doctor: Option<bool>,
     /// 仅信任本目录当前的 mcporter.json，不启动服务。
     pub trust_mcp: bool,
+    pub untrust_mcp: bool,
     /// `--continue-until-done`：headless 自动接力（todo 未完成则继续，直到完成或轮次上限）
     pub continue_until_done: bool,
     /// `--plan`：以计划模式（只读规划态）启动
@@ -32,11 +51,29 @@ baiji — 终端 AI coding agent
 
 用法:
   baiji                        交互式 TUI
+  baiji init                   配置语言、厂商、端点、API Key 和模型
   baiji -e \"<消息>\" [--yes]    headless 一次性执行（回答打印到 stdout）
+  baiji -e \"<消息>\" [--json | --stream-json] [--output <文件>] [--model <模型名>]
   baiji -e \"<消息>\" --session <id>
                                在指定历史会话上继续
-  baiji --sessions             列出全部会话
+  baiji -e \"分析 @src/main.rs#L10-100 和 @src/\" --refs
+                               附加项目文件、指定行或目录清单，仅本次运行有效
+  baiji -e \"分析 @git:diff\" --preview-refs
+                               离线预览引用，也支持 @git:staged、@git:last，不创建会话
+  baiji --verify-plan          只读列出本项目验证命令，不加载模型
+  baiji -e \"<消息>\" --verify   任务结束后执行验证，报告输出至 stderr
+  baiji --continue             继续当前项目最近一次有对话的会话（可配合 -e）
+  baiji --session <id> -e /continue
+                               明确继续已保存的未完成任务
+  baiji --session <id>         恢复指定会话（可配合 -e）
+  baiji --sessions [--search <关键词>] [--favorites] [--archived] [--json]
+                               查看会话，默认隐藏归档，--archived 仅看归档
+  baiji session rename <id> <标题>
+  baiji session favorite|unfavorite|pin|unpin|archive|unarchive <id>
+  baiji session summary <id> [--json]
+  baiji session export <id> <文件.md|文件.json>
   baiji --doctor [--json]       只读检查配置、模型与 MCP 信任状态，不联网
+  baiji --untrust-mcp          撤销当前项目的 MCP 信任，不启动任何服务
   baiji --trust-mcp            信任当前目录已审核的 mcporter.json，配置变化后需重新授权
   baiji serve                  给桌面程序调用的常驻模式（标准输入输出，按行 JSON）
   baiji -e \"<消息>\" --plan     只读规划模式（给出计划，不改文件；亦可直接进 TUI）
@@ -50,155 +87,565 @@ baiji — 终端 AI coding agent
       --continue-until-done
                        自动接力：todo 未完成则继续，直到完成或轮次上限
       --plan           计划模式启动：仅只读工具可用，用于先规划后执行
-      --sessions       列出会话
+      --sessions       列出会话（别名 --list-sessions）
+      --search <词>    限 --sessions，匹配标题、正文、ID 或项目
+      --favorites      限 --sessions，只列收藏
+      --archived       限 --sessions，只列归档
+      --json           -e 输出唯一 JSON 结果，也支持 --doctor、--sessions 和 session summary
+      --stream-json    -e 逐行输出 JSON 事件，最后一条 result 为准
+      --output <文件>   -e 保存最终回答或 JSON 结果，不覆盖已有文件
+      --image <路径>    -e 附加工作区图片，可重复指定 8 次。配合 --preview-refs 离线预览
+      --route <任务>    仅本次 -e 选择 chat、coding 或 architecture 路由
+      --model <模型名>  仅覆盖本次 -e 的模型，不修改配置
+  除 --image 外，未知、重复或冲突的选项会在启动前报错。-e 后的一个参数始终作为消息读取。
   环境变量 BAIJI_TELEMETRY=file 时，把 span/event 追加写入 ~/.baiji/traces/";
 
-/// 解析参数（未知参数忽略，保持前向兼容）
-pub fn parse(args: &[String]) -> CliOptions {
-    // serve 是子命令，只认第一个参数：`-e serve` 里的 serve 是消息正文，不是子命令
-    let mut opts = CliOptions {
-        serve: args.first().is_some_and(|a| a == "serve"),
-        ..CliOptions::default()
-    };
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => opts.help = true,
-            "-V" | "--version" => opts.version = true,
-            "--doctor" if args.len() == 1 => opts.doctor = Some(false),
-            "--doctor" if args.len() == 2 && args.iter().any(|a| a == "--json") => {
-                opts.doctor = Some(true)
-            }
-            "--doctor" => opts.help = true,
-            "--trust-mcp" if args.len() == 1 => opts.trust_mcp = true,
-            "--trust-mcp" => opts.help = true,
-            "--sessions" | "--list-sessions" => opts.list_sessions = true,
-            "-y" | "--yes" => opts.yes = true,
-            "--continue-until-done" => opts.continue_until_done = true,
-            "--plan" => opts.plan = true,
-            "-e" | "--exec" => {
-                if let Some(msg) = args.get(i + 1) {
-                    opts.exec = Some(msg.clone());
-                    i += 1;
-                } else {
-                    opts.help = true; // -e 缺参数 → 显示用法
-                }
-            }
-            "--session" => {
-                // 缺值 / 后面跟的是另一个选项 → 显示用法，而不是静默开一个新会话
-                match args.get(i + 1).filter(|v| !v.starts_with('-')) {
-                    Some(id) => {
-                        opts.session = Some(id.clone());
-                        i += 1;
-                    }
-                    None => opts.help = true,
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    opts
+#[derive(Debug)]
+pub enum SessionCommand {
+    Edit(String, baiji_app::SessionEdit),
+    Summary(String, bool),
+    Export(String, String),
 }
 
+const SESSION_ACTIONS: &[&str] = &[
+    "rename",
+    "favorite",
+    "unfavorite",
+    "pin",
+    "unpin",
+    "archive",
+    "unarchive",
+    "summary",
+    "export",
+];
+const FLAGS: &[&str] = &[
+    "--help",
+    "--version",
+    "--exec",
+    "--yes",
+    "--session",
+    "--sessions",
+    "--list-sessions",
+    "--search",
+    "--archived",
+    "--favorites",
+    "--continue",
+    "--continue-until-done",
+    "--doctor",
+    "--untrust-mcp",
+    "--trust-mcp",
+    "--verify",
+    "--verify-plan",
+    "--plan",
+    "--refs",
+    "--preview-refs",
+    "--image",
+    "--route",
+    "--json",
+    "--stream-json",
+    "--output",
+    "--model",
+];
+
+fn unknown(raw: &str, choices: &[&str]) -> String {
+    // Avoid echoing argument values, control characters and unbounded input.
+    let name = raw.split('=').next().unwrap_or_default();
+    let hint = baiji_agent::suggest_name(name, choices.iter().copied())
+        .map(|n| format!("，是否想用 {n}？"))
+        .unwrap_or_default();
+    let shown: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+    format!("无法识别参数或命令 {shown}{hint}")
+}
+
+fn session(args: &[String]) -> Result<SessionCommand, String> {
+    use baiji_app::SessionEdit;
+    let Some((action, tail)) = args.split_first() else {
+        return Err("session 缺少操作和会话 ID".into());
+    };
+    if !SESSION_ACTIONS.contains(&action.as_str()) {
+        return Err(unknown(action, SESSION_ACTIONS));
+    }
+    let Some((id, rest)) = tail
+        .split_first()
+        .filter(|(id, _)| !id.starts_with('-') && !id.is_empty())
+    else {
+        return Err(format!("session {action} 缺少会话 ID"));
+    };
+    let op = match (action.as_str(), rest) {
+        ("rename", [title]) => SessionEdit::Rename(title.clone()),
+        ("favorite", []) => SessionEdit::Favorite(true),
+        ("unfavorite", []) => SessionEdit::Favorite(false),
+        ("pin", []) => SessionEdit::Pin(true),
+        ("unpin", []) => SessionEdit::Pin(false),
+        ("archive", []) => SessionEdit::Archive(true),
+        ("unarchive", []) => SessionEdit::Archive(false),
+        ("summary", []) => return Ok(SessionCommand::Summary(id.clone(), false)),
+        ("summary", [flag]) if flag == "--json" => {
+            return Ok(SessionCommand::Summary(id.clone(), true));
+        }
+        ("summary", [flag]) => return Err(unknown(flag, &["--json"])),
+        ("export", [dest]) if !dest.trim().is_empty() => {
+            return Ok(SessionCommand::Export(id.clone(), dest.clone()));
+        }
+        ("rename", []) => return Err("session rename 缺少标题".into()),
+        ("export", []) => return Err("session export 缺少导出路径".into()),
+        _ => {
+            return Err(format!(
+                "session {action} 参数数量或选项错误，请查看 baiji session --help"
+            ));
+        }
+    };
+    Ok(SessionCommand::Edit(id.clone(), op))
+}
+
+/// Infer the requested output contract for syntax errors only. Never treat
+/// a literal prompt as a format flag or change the standalone commands.
+pub fn execution_format(args: &[String]) -> (bool, bool) {
+    if args
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "init" | "serve" | "session"))
+    {
+        return (false, false);
+    }
+    let (mut exec, mut json, mut stream) = (false, false, false);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-e" | "--exec" => {
+                exec = true;
+                args.next();
+            }
+            "--stream-json" => stream = true,
+            "--json" => json = true,
+            _ => {}
+        }
+    }
+    (exec && json, exec && stream)
+}
+
+/// Parse all arguments before touching HOME, project files, MCP or a model.
+/// The token after -e is always literal, including "--help" and subcommand names.
+pub fn parse(args: &[String]) -> Result<CliOptions, String> {
+    let mut opts = CliOptions::default();
+    if let Some((subcommand, tail)) = args
+        .split_first()
+        .filter(|(s, _)| matches!(s.as_str(), "session" | "serve" | "init"))
+    {
+        if tail == ["--help"] || tail == ["-h"] {
+            opts.help = true;
+        } else if subcommand == "session" {
+            opts.session_command = Some(session(tail)?);
+        } else if !tail.is_empty() {
+            return Err(format!("{subcommand} 需要单独使用，不接受额外参数"));
+        } else {
+            opts.serve = subcommand == "serve";
+            opts.init = subcommand == "init";
+        }
+        return Ok(opts);
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut iter = args.iter();
+    while let Some(raw) = iter.next() {
+        let name = match raw.as_str() {
+            "-h" => "--help",
+            "-V" => "--version",
+            "-e" => "--exec",
+            "-y" => "--yes",
+            "--list-sessions" => "--sessions",
+            other => other,
+        };
+        if !seen.insert(name) && name != "--image" {
+            return Err(format!("重复指定 {name}"));
+        }
+        let mut value = || {
+            iter.next()
+                .filter(|s| !s.trim().is_empty() && (name == "--exec" || !s.starts_with('-')))
+                .cloned()
+                .ok_or_else(|| format!("{name} 缺少有效参数"))
+        };
+        match name {
+            "--help" => opts.help = true,
+            "--version" => opts.version = true,
+            "--exec" => opts.exec = Some(value()?),
+            "--session" => opts.session = Some(value()?),
+            "--search" => opts.search = Some(value()?),
+            "--yes" => opts.yes = true,
+            "--plan" => opts.plan = true,
+            "--verify" => opts.verify = true,
+            "--verify-plan" => opts.verify_plan = true,
+            "--image" => {
+                if opts.images.len() >= baiji_app::vision::MAX_IMAGES {
+                    return Err("每次请求最多附加 8 张图片".into());
+                }
+                opts.images.push(value()?);
+            }
+            "--refs" => opts.refs = true,
+            "--preview-refs" => opts.preview_refs = true,
+            "--sessions" => opts.list_sessions = true,
+            "--continue" => opts.resume_latest = true,
+            "--continue-until-done" => opts.continue_until_done = true,
+            "--archived" => opts.archived = true,
+            "--favorites" => opts.favorites = true,
+            "--untrust-mcp" => opts.untrust_mcp = true,
+            "--trust-mcp" => opts.trust_mcp = true,
+            "--doctor" => opts.doctor = Some(false),
+            "--json" => opts.json = true,
+            "--stream-json" => opts.stream_json = true,
+            "--output" => opts.output = Some(value()?),
+            "--route" => {
+                opts.route = Some(
+                    baiji_app::routing::Purpose::parse_task(&value()?)
+                        .ok_or("--route 仅支持 chat、coding、architecture")?,
+                );
+            }
+            "--model" => {
+                let id = value()?;
+                if id.len() > 256 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    return Err(
+                        "--model 需要有效的模型名，不得包含空白或控制字符，最多 256 字节".into(),
+                    );
+                }
+                opts.model = Some(id);
+            }
+            _ if name.starts_with('-') => return Err(unknown(name, FLAGS)),
+            _ => return Err(unknown(name, &["session", "init", "serve"])),
+        }
+    }
+
+    // Standalone operations and lists have a closed set of companions.
+    for (mode, allowed) in [
+        ("--help", &[][..]),
+        ("--version", &[]),
+        ("--untrust-mcp", &[]),
+        ("--trust-mcp", &[]),
+        ("--verify-plan", &[]),
+        ("--doctor", &["--json"]),
+        (
+            "--sessions",
+            &["--json", "--search", "--favorites", "--archived"],
+        ),
+        ("--preview-refs", &["--exec", "--image"]),
+    ] {
+        if seen.contains(mode)
+            && let Some(other) = seen
+                .iter()
+                .find(|&&arg| arg != mode && !allowed.contains(&arg))
+        {
+            return Err(format!("{mode} 不能与 {other} 同时使用"));
+        }
+    }
+    if !opts.list_sessions {
+        for flag in ["--search", "--favorites", "--archived"] {
+            if seen.contains(flag) {
+                return Err(format!("{flag} 需要配合 --sessions 使用"));
+            }
+        }
+    }
+    if opts.doctor.is_some() {
+        opts.doctor = Some(opts.json);
+    } else if opts.json && !opts.list_sessions && opts.exec.is_none() {
+        return Err("--json 需要搭配 -e、--doctor、--sessions 或 session summary".into());
+    }
+    if opts.json && opts.stream_json {
+        return Err("--json 和 --stream-json 不能同时指定".into());
+    }
+    if opts.exec.is_none() {
+        for flag in [
+            "--model",
+            "--route",
+            "--image",
+            "--output",
+            "--stream-json",
+            "--yes",
+            "--verify",
+            "--refs",
+            "--preview-refs",
+            "--continue-until-done",
+        ] {
+            if seen.contains(flag) {
+                return Err(format!("{flag} 需要配合 -e <消息> 使用"));
+            }
+        }
+    }
+    if opts.route.is_some() && (opts.model.is_some() || !opts.images.is_empty()) {
+        return Err("--route 不能与 --model 或 --image 同时指定".into());
+    }
+    if opts.resume_latest && opts.session.is_some() {
+        return Err("--continue 与 --session 不能同时使用".into());
+    }
+    if opts.plan && (opts.verify || opts.continue_until_done) {
+        return Err("--plan 不能与 --verify 或 --continue-until-done 同时使用".into());
+    }
+    if opts
+        .exec
+        .as_deref()
+        .is_some_and(|text| text.trim() == "/continue")
+        && ((!opts.resume_latest && opts.session.is_none())
+            || opts.plan
+            || opts.refs
+            || !opts.images.is_empty()
+            || opts.preview_refs)
+    {
+        return Err("请用 --continue -e /continue 或 --session <id> -e /continue 继续已有任务，不能与计划模式或引用选项合用".into());
+    }
+    Ok(opts)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| String::from(*s)).collect()
+    fn try_parse(args: &[&str]) -> Result<CliOptions, String> {
+        parse(&args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>())
+    }
+    fn ok(args: &[&str]) -> CliOptions {
+        try_parse(args).unwrap()
+    }
+    #[test]
+    fn only_an_empty_invocation_defaults_to_tui() {
+        let opts = ok(&[]);
+        assert!(!opts.help && !opts.version && opts.exec.is_none() && !opts.serve);
+        assert!(ok(&["--plan"]).plan);
+        assert!(ok(&["--continue"]).resume_latest);
+        assert_eq!(ok(&["--session", "id"]).session.as_deref(), Some("id"));
+        assert!(ok(&["-h"]).help && ok(&["--help"]).help);
+        assert!(ok(&["-V"]).version && ok(&["--version"]).version);
     }
 
     #[test]
-    fn doctor_is_standalone_and_never_intercepts_an_exec_prompt() {
-        assert_eq!(parse(&args(&["--doctor"])).doctor, Some(false));
-        assert_eq!(parse(&args(&["--doctor", "--json"])).doctor, Some(true));
-        assert!(parse(&args(&["--doctor", "--trust-mcp"])).help);
-        assert!(parse(&args(&["serve", "--doctor"])).help);
-        assert_eq!(parse(&args(&["-e", "--doctor"])).doctor, None);
+    fn prompt_is_always_a_value_even_when_it_looks_like_a_command() {
+        for msg in [
+            "--untrust-mcp",
+            "--trust-mcp",
+            "--doctor",
+            "--refs",
+            "--verify",
+            "--help",
+            "-e",
+            "serve",
+            "session",
+            "init",
+            "--bogus",
+            "继续",
+        ] {
+            let opts = ok(&["-e", msg]);
+            assert_eq!(opts.exec.as_deref(), Some(msg));
+            assert!(
+                !opts.serve
+                    && !opts.help
+                    && !opts.untrust_mcp
+                    && !opts.trust_mcp
+                    && !opts.refs
+                    && !opts.init
+                    && !opts.verify
+            );
+            assert!(opts.doctor.is_none() && opts.session_command.is_none());
+        }
     }
 
     #[test]
-    fn test_parse_defaults_to_tui() {
-        assert_eq!(parse(&[]), CliOptions::default());
-    }
-
-    #[test]
-    fn test_parse_exec_and_flags() {
-        let opts = parse(&args(&["-e", "帮我修这个 bug"]));
-        assert_eq!(opts.exec.as_deref(), Some("帮我修这个 bug"));
-        assert!(!opts.yes);
-
-        let opts = parse(&args(&["--exec", "hello", "--yes"]));
-        assert_eq!(opts.exec.as_deref(), Some("hello"));
-        assert!(opts.yes);
-
-        let opts = parse(&args(&["--exec", "继续", "--session", "sess_1", "-y"]));
+    fn compatible_execution_flags_and_aliases() {
+        let opts = ok(&[
+            "--exec",
+            "继续",
+            "--session",
+            "sess_1",
+            "-y",
+            "--continue-until-done",
+            "--verify",
+        ]);
+        assert_eq!(opts.exec.as_deref(), Some("继续"));
         assert_eq!(opts.session.as_deref(), Some("sess_1"));
-        assert!(opts.yes);
+        assert!(opts.yes && opts.continue_until_done && opts.verify);
+        let opts = ok(&["-e", "@a", "--refs", "--plan", "--continue"]);
+        assert!(opts.refs && opts.plan && opts.resume_latest && !opts.yes);
+        assert!(ok(&["--preview-refs", "-e", "@a"]).preview_refs);
+        assert!(ok(&["--continue", "-e", "/continue"]).resume_latest);
+        assert!(ok(&["--verify-plan"]).verify_plan);
+        assert!(ok(&["--trust-mcp"]).trust_mcp);
+        assert_eq!(ok(&["--doctor"]).doctor, Some(false));
+        assert_eq!(ok(&["--json", "--doctor"]).doctor, Some(true));
     }
 
     #[test]
-    fn test_parse_exec_without_value_shows_help() {
-        let opts = parse(&args(&["-e"]));
-        assert!(opts.help);
-        assert_eq!(opts.exec, None);
-    }
-
-    #[test]
-    fn test_trust_mcp_must_be_explicit_and_standalone() {
-        assert!(parse(&args(&["--trust-mcp"])).trust_mcp);
-        assert!(!parse(&args(&["-e", "--trust-mcp"])).trust_mcp);
-        assert!(parse(&args(&["--trust-mcp", "--plan"])).help);
-        assert!(!parse(&args(&["--yes"])).trust_mcp);
-    }
-
-    #[test]
-    fn test_parse_list_and_help() {
-        assert!(parse(&args(&["-e", "x", "--session"])).help);
-        assert!(parse(&args(&["--session", "-y", "-e", "x"])).help);
-        assert!(parse(&args(&["--sessions"])).list_sessions);
-        assert!(parse(&args(&["--list-sessions"])).list_sessions);
-        assert!(parse(&args(&["-h"])).help);
-        assert!(parse(&args(&["--help"])).help);
-    }
-
-    #[test]
-    fn test_parse_continue_until_done() {
-        let opts = parse(&args(&["-e", "做个大任务", "--continue-until-done"]));
-        assert!(opts.continue_until_done);
-        assert_eq!(opts.exec.as_deref(), Some("做个大任务"));
-        assert!(!parse(&args(&["-e", "x"])).continue_until_done);
-    }
-
-    #[test]
-    fn test_parse_plan() {
-        let opts = parse(&args(&["-e", "先规划", "--plan"]));
-        assert!(opts.plan);
-        assert_eq!(opts.exec.as_deref(), Some("先规划"));
-        assert!(!parse(&args(&["-e", "x"])).plan);
-    }
-
-    #[test]
-    fn test_parse_serve_only_as_first_argument() {
-        assert!(parse(&args(&["serve"])).serve);
-        assert!(!parse(&args(&["-e", "serve"])).serve);
-        assert_eq!(
-            parse(&args(&["-e", "serve"])).exec.as_deref(),
-            Some("serve")
+    fn subcommands_validate_their_own_arguments() {
+        assert!(ok(&["init"]).init && ok(&["serve"]).serve);
+        for cmd in ["init", "serve", "session"] {
+            assert!(ok(&[cmd, "--help"]).help);
+        }
+        let opts = ok(&[
+            "--list-sessions",
+            "--search",
+            "回归",
+            "--archived",
+            "--favorites",
+            "--json",
+        ]);
+        assert!(opts.list_sessions && opts.archived && opts.favorites && opts.json);
+        assert_eq!(opts.search.as_deref(), Some("回归"));
+        assert!(
+            matches!(ok(&["session","rename","id","--continue"]).session_command,Some(SessionCommand::Edit(_,baiji_app::SessionEdit::Rename(title))) if title=="--continue")
         );
-        assert!(!parse(&args(&["--yes", "serve"])).serve);
+        assert!(matches!(
+            ok(&["session", "summary", "id", "--json"]).session_command,
+            Some(SessionCommand::Summary(_, true))
+        ));
+        for args in [
+            &["init", "-e", "oops"][..],
+            &["serve", "--doctor"],
+            &["serve", "--yes"],
+            &["--yes", "serve"],
+            &["session"],
+            &["session", "rename", "id"],
+            &["session", "export", "id"],
+            &["session", "pin", "id", "extra"],
+        ] {
+            assert!(try_parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
-    fn test_parse_version() {
-        assert!(parse(&args(&["--version"])).version);
-        assert!(parse(&args(&["-V"])).version);
+    fn missing_values_duplicates_and_incompatible_modes_are_errors() {
+        for args in [
+            &["-e"][..],
+            &["--exec", " "],
+            &["--session"],
+            &["--session", "-y", "-e", "x"],
+            &["--sessions", "--search", "--json"],
+            &["--doctor", "--trust-mcp"],
+            &["--trust-mcp", "--plan"],
+            &["--continue", "--session", "id"],
+            &["--verify-plan", "--yes"],
+            &["--verify", "--plan", "-e", "x"],
+            &["--plan", "--continue-until-done", "-e", "x"],
+            &["--preview-refs", "--continue", "-e", "@a"],
+            &["--preview-refs", "--refs", "-e", "@a"],
+            &["--sessions", "--continue"],
+            &["--sessions", "-e", "x"],
+            &["--sessions", "--yes"],
+            &["--sessions", "--list-sessions"],
+            &["--doctor", "--doctor"],
+            &["-e", "x", "--exec", "y"],
+            &["-y", "--yes", "-e", "x"],
+            &["-e", "/continue"],
+            &["-e", "/continue", "--continue", "--plan"],
+            &["--json", "--stream-json", "-e", "hi"],
+            &["--output", "name"],
+            &["--model", "-e", "hi"],
+            &["--model", "name with space", "-e", "hi"],
+            &["-e", "hi", "--model", "one", "--model", "two"],
+            &["-e", "hi", "--output", "one", "--output", "two"],
+            &["-e", "hi", "--output", "--json"],
+            &["--sessions", "--stream-json"],
+            &["--doctor", "--model", "name"],
+            &["-e", "hi", "--preview-refs", "--json"],
+        ] {
+            assert!(try_parse(args).is_err(), "{args:?}");
+        }
+        for flag in [
+            "--json",
+            "--stream-json",
+            "--output",
+            "--model",
+            "--favorites",
+            "--archived",
+            "--continue-until-done",
+            "--refs",
+            "--verify",
+            "--yes",
+            "--preview-refs",
+        ] {
+            assert!(try_parse(&[flag]).is_err());
+        }
     }
 
     #[test]
-    fn test_parse_ignores_unknown() {
-        let opts = parse(&args(&["--future-flag", "positional"]));
-        assert_eq!(opts, CliOptions::default());
+    fn task_route_is_explicit_and_conflicts_with_pinned_models_and_images() {
+        for id in ["chat", "coding", "architecture"] {
+            assert_eq!(ok(&["-e", "ask", "--route", id]).route.unwrap().name(), id);
+        }
+        for invalid in [
+            &["--route", "coding"][..],
+            &["--route", "vision", "-e", "ask"],
+            &["--route", "review", "-e", "ask"],
+            &["--route", "chat", "-e", "ask", "--image", "demo.png"],
+            &["--route", "coding", "--model", "x", "-e", "ask"],
+            &["--route", "chat", "--route", "coding", "-e", "ask"],
+        ] {
+            assert!(try_parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn repeated_image_paths_preserve_order_and_never_change_standalone_commands() {
+        let opts = ok(&[
+            "--image", "a b.png", "-e", "--image", "--image", "c.webp", "--model", "vision",
+            "--json",
+        ]);
+        assert_eq!(opts.images, ["a b.png", "c.webp"]);
+        assert_eq!(opts.exec.as_deref(), Some("--image"));
+        for args in [
+            &["--image", "a.png"][..],
+            &["--image", "a.png", "--doctor"],
+            &["-e", "hello", "--image", "--json"],
+            &["--continue", "-e", "/continue", "--image", "x.png"],
+            &["--image", "x.png", "--trust-mcp"],
+        ] {
+            assert!(try_parse(args).is_err(), "{args:?}");
+        }
+        let mut flags = vec!["-e", "look"];
+        for _ in 0..8 {
+            flags.extend(["--image", "a.png"]);
+        }
+        assert!(try_parse(&flags).is_ok());
+        flags.extend(["--image", "b.png"]);
+        assert!(try_parse(&flags).is_err());
+    }
+
+    #[test]
+    fn automation_flags_are_limited_to_one_shot_and_prompt_stays_literal() {
+        let opts = ok(&[
+            "--json",
+            "-e",
+            "--model",
+            "--output",
+            "result.json",
+            "--model",
+            "acme/model:latest",
+        ]);
+        assert!(opts.json && !opts.stream_json);
+        assert_eq!(opts.exec.as_deref(), Some("--model"));
+        assert_eq!(opts.model.as_deref(), Some("acme/model:latest"));
+        assert_eq!(opts.output.as_deref(), Some("result.json"));
+        assert!(
+            ok(&[
+                "-e",
+                "run",
+                "--stream-json",
+                "--verify",
+                "--continue-until-done"
+            ])
+            .stream_json
+        );
+        assert!(!ok(&["-e", "--stream-json"]).stream_json);
+    }
+
+    #[test]
+    fn misspellings_get_bounded_suggestions_without_echoing_values() {
+        for (args, expected) in [
+            (&["--sesions"][..], "--sessions"),
+            (&["inti"], "init"),
+            (&["session", "archvie", "id"], "archive"),
+            (&["session", "summary", "id", "--jsno"], "--json"),
+        ] {
+            let error = try_parse(args).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        let error = try_parse(&["--sesions=secret-value"]).unwrap_err();
+        assert!(!error.contains("secret-value"));
+        assert!(
+            !try_parse(&["--long-unrelated-flag"])
+                .unwrap_err()
+                .contains('？')
+        );
     }
 }

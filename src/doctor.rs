@@ -50,7 +50,7 @@ impl Report {
                 "config",
                 Level::Error,
                 "config_missing",
-                "缺少全局配置，请先配置 ~/.baiji/config.json",
+                "缺少全局配置，请在终端运行 baiji init 或配置 ~/.baiji/config.json",
             );
             return;
         }
@@ -87,12 +87,12 @@ impl Report {
             Err(SetupIssue::UnresolvedKey) => (
                 Level::Error,
                 "key_unresolved",
-                "API Key 环境变量未展开，请检查当前进程的环境",
+                "API Key 环境变量未展开，请检查当前进程的环境或运行 baiji init",
             ),
             Err(SetupIssue::MissingKey(_)) => (
                 Level::Error,
                 "key_missing",
-                "未找到 API Key，请检查全局配置或厂商环境变量",
+                "未找到 API Key，请检查厂商环境变量或运行 baiji init",
             ),
             Err(SetupIssue::InvalidProvider(_)) => (
                 Level::Error,
