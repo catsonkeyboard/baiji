@@ -629,22 +629,83 @@ fn reads_script_from_stdin(args: &[Token]) -> bool {
         .all(|t| t.is_flag() || matches!(t.text.as_str(), "-" | "/dev/stdin" | "/dev/fd/0"))
 }
 
+fn git_subcommand(tokens: &[Token]) -> Option<(&str, usize)> {
+    // Skip global options (`-C dir`, `--no-pager`, `-c k=v`) to the subcommand.
+    let mut index = 1;
+    while let Some(token) = tokens.get(index) {
+        match token.text.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => {
+                index += 2
+            }
+            text if text.starts_with('-') => index += 1,
+            _ => break,
+        }
+    }
+    let sub = tokens.get(index)?.text.as_str();
+    Some((sub, index))
+}
+
+/// Count recognizable Git mutations that must never share a blanket
+/// approval. This is separate from risk severity: a regular push still needs
+/// its own decision even though it is not a force push.
+pub fn independent_git_actions(command: &str) -> usize {
+    let mut count = 0;
+    for segment in tokenize::split_segments(command) {
+        for (i, token) in segment.iter().enumerate() {
+            let name = token.basename();
+            if SHELL_COMMANDS.contains(&name.as_str())
+                && let Some(payload) = segment[i + 1..]
+                    .windows(2)
+                    .find(|pair| pair[0].is_flag() && pair[0].text.contains('c'))
+            {
+                count += independent_git_actions(&payload[1].text);
+                break;
+            }
+            if name != "git" {
+                continue;
+            }
+            let Some((op, index)) = git_subcommand(&segment[i..]) else {
+                break;
+            };
+            let tail = &segment[i + index + 1..];
+            let changes = match op {
+                "commit" | "commit-tree" | "update-ref" | "push" | "rebase" | "switch"
+                | "checkout" | "cherry-pick" | "merge" | "reset" | "revert" | "am" => true,
+                "branch" => {
+                    !tail.is_empty()
+                        && !tail.iter().all(|t| {
+                            matches!(
+                                t.text.as_str(),
+                                "--list"
+                                    | "--show-current"
+                                    | "-a"
+                                    | "-r"
+                                    | "-v"
+                                    | "-vv"
+                                    | "--all"
+                                    | "--remotes"
+                            )
+                        })
+                }
+                _ => false,
+            };
+            count += usize::from(changes);
+            break;
+        }
+    }
+    for sub in tokenize::embedded_substitutions(command) {
+        count += independent_git_actions(&sub);
+    }
+    count
+}
+
 /// Git operations that throw away work no reflog or remote can bring back
 /// (uncommitted changes, stashes) or that rewrite shared history.
 ///
 /// A model "cleaning up" with `git reset --hard` loses the user's uncommitted
 /// edits just as surely as `rm`, so these are assessed like destructive commands.
 fn assess_git(tokens: &[Token]) -> Option<RiskFinding> {
-    // Skip global options (`-C dir`, `--no-pager`, `-c k=v`) to the subcommand.
-    let mut index = 1;
-    while let Some(token) = tokens.get(index) {
-        match token.text.as_str() {
-            "-C" | "-c" | "--git-dir" | "--work-tree" => index += 2,
-            text if text.starts_with('-') => index += 1,
-            _ => break,
-        }
-    }
-    let sub = tokens.get(index)?.text.as_str();
+    let (sub, index) = git_subcommand(tokens)?;
     let args: Vec<&str> = tokens[index + 1..]
         .iter()
         .map(|t| t.text.as_str())

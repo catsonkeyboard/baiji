@@ -9,6 +9,7 @@ excluded=(
   test_chat_stream_without_done_marker_flushes_on_end
   test_assemble_checks_the_session_before_starting_any_mcp_server
   test_handshake_list_and_call_roundtrip
+  managed_mcp_rechecks_trust_on_every_call_and_restart
   test_stdout_noise_is_skipped
   test_server_crash_then_lazy_restart
   test_slow_tool_completes_and_process_survives

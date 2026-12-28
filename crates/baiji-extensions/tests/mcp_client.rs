@@ -126,3 +126,50 @@ async fn test_slow_tool_completes_and_process_survives() {
         .unwrap();
     assert_eq!(quick.text, "echo: alive");
 }
+
+#[tokio::test]
+async fn managed_mcp_rechecks_trust_on_every_call_and_restart() {
+    use baiji_agent::ToolRegistry;
+    use baiji_extensions::mcp::{ProjectMcp, ServerStatus};
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let path = work.path().join("mcporter.json");
+    let raw = json!({"mcpServers":{"demo":{"command":mock_spec().command}}}).to_string();
+    std::fs::write(&path, &raw).unwrap();
+    let config = ProjectMcp::read(work.path()).unwrap().unwrap();
+    config.trust(home.path()).unwrap();
+    let mut tools = ToolRegistry::new();
+    let services = config
+        .register_managed(&mut tools, home.path())
+        .await
+        .unwrap();
+    let service = &services[0];
+    let echo = tools.get("mcp__demo__echo").unwrap();
+    assert_eq!(service.status(), ServerStatus::Running);
+    assert!(echo.available());
+    service.set_enabled(false).unwrap();
+    assert_eq!(service.status(), ServerStatus::Disabled);
+    assert!(!echo.available());
+    assert!(echo.execute(json!({})).await.unwrap().is_error);
+    service.set_enabled(true).unwrap();
+    assert_eq!(service.status(), ServerStatus::Dormant);
+    assert!(
+        !echo
+            .execute(json!({"text":"hello"}))
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert_eq!(service.status(), ServerStatus::Running);
+    std::fs::write(&path, format!("{raw}\n")).unwrap();
+    assert_eq!(service.status(), ServerStatus::Untrusted);
+    assert!(echo.execute(json!({})).await.unwrap().is_error);
+    assert_eq!(service.status(), ServerStatus::Disabled);
+    assert!(service.set_enabled(true).is_err());
+    assert!(config.trust(home.path()).is_err());
+    std::fs::write(&path, &raw).unwrap();
+    service.set_enabled(true).unwrap();
+    assert!(ProjectMcp::revoke(home.path(), work.path()).unwrap());
+    assert!(echo.execute(json!({})).await.unwrap().is_error);
+    assert_eq!(service.status(), ServerStatus::Disabled);
+}

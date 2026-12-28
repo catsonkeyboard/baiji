@@ -22,7 +22,10 @@ use std::sync::Arc;
 
 pub use command_hook::{CommandHookSpec, CommandHooks, HooksConfig};
 pub use mcp::{McpClient, McpTool, ServerSpec, register_mcp_tools};
-pub use safety::{SafetyPlugin, irreversible_escalation, readonly_auto_approve};
+pub use safety::{
+    SafetyPlugin, command_class, individual_git_actions, irreversible_escalation,
+    readonly_auto_approve,
+};
 
 /// 插件注册上下文：插件把工具/hooks 塞进来
 #[derive(Default)]

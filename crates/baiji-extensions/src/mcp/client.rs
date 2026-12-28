@@ -40,7 +40,8 @@ pub struct ServerSpec {
 /// 常驻 MCP server 客户端
 pub struct McpClient {
     spec: ServerSpec,
-    workdir: Option<std::path::PathBuf>,
+    binding: Option<super::trust::Binding>,
+    enabled: std::sync::atomic::AtomicBool,
     inner: tokio::sync::Mutex<Option<RunningServer>>,
 }
 
@@ -79,19 +80,69 @@ impl McpClient {
     pub fn new(spec: ServerSpec) -> Self {
         Self {
             spec,
-            workdir: None,
+            binding: None,
+            enabled: true.into(),
             inner: tokio::sync::Mutex::new(None),
         }
     }
 
-    pub(super) fn in_project(mut self, workdir: &std::path::Path) -> Self {
-        self.workdir = Some(workdir.to_path_buf());
+    pub(super) fn in_project(mut self, binding: super::trust::Binding) -> Self {
+        self.binding = Some(binding);
         self
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn trusted(&self) -> bool {
+        self.binding.as_ref().is_none_or(|b| b.valid())
+    }
+
+    pub(super) fn status(&self) -> super::ServerStatus {
+        use super::ServerStatus::*;
+        if !self.enabled() {
+            return Disabled;
+        }
+        if !self.trusted() {
+            return Untrusted;
+        }
+        let Ok(mut guard) = self.inner.try_lock() else {
+            return Busy;
+        };
+        match guard.as_mut().map(|r| r.child.try_wait()) {
+            Some(Ok(None)) => Running,
+            Some(Err(_)) => Failed,
+            _ => Dormant,
+        }
+    }
+
+    pub(super) fn set_enabled(&self, enabled: bool) -> Result<()> {
+        let mut guard = self
+            .inner
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("MCP busy"))?;
+        anyhow::ensure!(!enabled || self.trusted(), "MCP trust changed");
+        self.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            *guard = None;
+        } // Child is kill_on_drop. Never launch on enable.
+        Ok(())
+    }
+
+    fn check_access(&self, running: &mut Option<RunningServer>) -> Result<()> {
+        if !self.enabled() || !self.trusted() {
+            *running = None;
+            self.enabled.store(false, Ordering::Release);
+            bail!("MCP disabled or project trust changed");
+        }
+        Ok(())
     }
 
     /// 确保 server 存活且已握手（惰性启动/重启）
     async fn ensure_started(&self) -> Result<()> {
         let mut guard = self.inner.lock().await;
+        self.check_access(&mut guard)?;
         match guard.as_mut() {
             Some(running) => {
                 // 尝试探测：进程已退出则回收并重启
@@ -125,8 +176,8 @@ impl McpClient {
     async fn spawn_and_init(&self) -> Result<RunningServer> {
         let spec = &self.spec;
         let mut command = Command::new(&spec.command);
-        if let Some(workdir) = &self.workdir {
-            command.current_dir(workdir);
+        if let Some(binding) = &self.binding {
+            command.current_dir(&binding.workdir);
         }
         command
             .args(&spec.args)
@@ -221,6 +272,7 @@ impl McpClient {
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         self.ensure_started().await?;
         let mut guard = self.inner.lock().await;
+        self.check_access(&mut guard)?;
         let running = guard
             .as_mut()
             .context("MCP server not running (start failed)")?;

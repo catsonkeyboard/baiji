@@ -107,6 +107,89 @@ pub fn readonly_auto_approve(roots: Vec<PathBuf>, trusted: &[String]) -> AutoApp
     })
 }
 
+/// A deliberately small vocabulary for scoped approvals. Matching the
+/// executable alone, or treating arbitrary trailing words as safe, would
+/// silently extend an approval to shell scripts and different subcommands.
+pub fn command_class(args: &Value) -> Option<&'static str> {
+    if args["run_in_background"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let cmd = command_of(args)?;
+    if !cmd
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'.' | b'/'))
+    {
+        return None;
+    }
+    let words: Vec<_> = cmd.split_ascii_whitespace().collect();
+    match words.as_slice() {
+        ["cargo", sub, flags @ ..]
+            if flags.iter().all(|f| {
+                matches!(
+                    *f,
+                    "--workspace"
+                        | "--all-targets"
+                        | "--offline"
+                        | "--locked"
+                        | "--quiet"
+                        | "--lib"
+                        | "--tests"
+                        | "--release"
+                        | "-q"
+                )
+            }) =>
+        {
+            match *sub {
+                "test" => Some("cargo test"),
+                "check" => Some("cargo check"),
+                "clippy" => Some("cargo clippy"),
+                "build" => Some("cargo build"),
+                _ => None,
+            }
+        }
+        ["npm", "test"] => Some("npm test"),
+        ["npm", "run", "lint"] => Some("npm run lint"),
+        ["go", "test"] | ["go", "test", "./..."] => Some("go test"),
+        ["pytest"] | ["pytest", "-q"] => Some("pytest"),
+        _ => None,
+    }
+}
+
+#[test]
+fn scoped_commands_only_accept_foreground_build_and_test_forms() {
+    for (line, expected) in [
+        ("cargo test --workspace --offline", Some("cargo test")),
+        ("cargo check --tests", Some("cargo check")),
+        ("cargo build", Some("cargo build")),
+        ("go test ./...", Some("go test")),
+        ("npm run lint", Some("npm run lint")),
+        ("cargo test --config x", None),
+        ("cargo test -- foo", None),
+        ("cargo test; ls", None),
+        ("cargo test\nls", None),
+        ("cargo test $(ls)", None),
+        ("npm test | cat", None),
+        ("cargo test >log", None),
+        ("npm run lint foo", None),
+    ] {
+        assert_eq!(
+            command_class(&serde_json::json!({"command":line})),
+            expected
+        );
+        assert_eq!(
+            command_class(&serde_json::json!({"command":line,"run_in_background":true})),
+            None
+        );
+    }
+}
+
+pub fn individual_git_actions(tool: &str, args: &Value) -> usize {
+    if tool != BASH {
+        return 0;
+    }
+    command_of(args).map_or(0, baiji_command_risk::independent_git_actions)
+}
+
 /// Confirm 级 bash 命令升级为必弹确认（无视 AllowAll），原因附模型的 justification
 pub fn irreversible_escalation(working_dir: PathBuf) -> EscalateFn {
     Arc::new(move |tool, args| {
@@ -214,5 +297,103 @@ mod tests {
         .expect("escalated");
         assert!(reason.contains("rewrites shared history"), "{reason}");
         assert!(reason.contains("justification: user asked"), "{reason}");
+    }
+}
+
+#[cfg(test)]
+mod git_approval_tests {
+    use super::*;
+    use baiji_agent::{
+        Approver, AutoApprover, ConfirmationDecision as Decision, ConfirmationGate,
+        ConfirmationRequest,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    struct Interactive(AtomicUsize);
+    #[async_trait]
+    impl Approver for Interactive {
+        fn interactive(&self) -> bool {
+            true
+        }
+        async fn confirm(
+            &self,
+            _request: ConfirmationRequest,
+            _cancel: &CancellationToken,
+        ) -> Decision {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Decision::AllowAll
+        }
+    }
+    fn request(cmd: &str) -> ConfirmationRequest {
+        ConfirmationRequest::new("bash", serde_json::json!({"command":cmd}))
+    }
+    fn gate(approver: Arc<dyn Approver>) -> ConfirmationGate {
+        ConfirmationGate::new(vec!["bash".into()], approver)
+            .with_individual_actions(individual_git_actions)
+            .with_mandatory_escalation("bash", irreversible_escalation("/workspace".into()))
+    }
+
+    #[tokio::test]
+    async fn git_changes_need_distinct_decisions_even_after_allow_all() {
+        let user = Arc::new(Interactive::default());
+        let gate = gate(user.clone());
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            gate.confirm(request("make"), &cancel).await,
+            Decision::AllowAll
+        );
+        assert_eq!(
+            gate.confirm(request("make"), &cancel).await,
+            Decision::Allow
+        );
+        for line in [
+            "git commit -m message",
+            "git -C repo push origin main",
+            "git switch main",
+            "git branch feature",
+            "git rebase main",
+        ] {
+            assert_eq!(gate.confirm(request(line), &cancel).await, Decision::Allow);
+        }
+        assert_eq!(user.0.load(Ordering::SeqCst), 6);
+        assert!(matches!(
+            gate.confirm(request("git commit -m note && git push"), &cancel)
+                .await,
+            Decision::Deny(_)
+        ));
+        assert_eq!(user.0.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn unattended_git_mutation_is_not_a_normal_auto_approval() {
+        let gate = gate(Arc::new(AutoApprover));
+        for line in [
+            "git push",
+            "env git commit --amend",
+            "sh -c 'git rebase main'",
+            "git checkout -b test",
+        ] {
+            assert!(
+                matches!(
+                    gate.confirm(request(line), &CancellationToken::new()).await,
+                    Decision::Deny(_)
+                ),
+                "{line}"
+            );
+        }
+        for line in [
+            "git log --oneline",
+            "git branch --list",
+            "git diff --cached",
+            "git status",
+            "git branch --show-current",
+        ] {
+            assert_eq!(
+                individual_git_actions("bash", &serde_json::json!({"command":line})),
+                0
+            );
+        }
     }
 }

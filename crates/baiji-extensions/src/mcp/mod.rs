@@ -14,6 +14,35 @@ mod trust;
 pub use client::{CallToolResult, McpClient, ServerSpec};
 pub use trust::ProjectMcp;
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ServerStatus {
+    Failed,
+    Disabled,
+    Running,
+    Busy,
+    Dormant,
+    Untrusted,
+}
+
+pub struct ManagedServer {
+    pub name: String,
+    pub tools: usize,
+    client: Option<Arc<McpClient>>,
+}
+impl ManagedServer {
+    pub fn status(&self) -> ServerStatus {
+        self.client
+            .as_ref()
+            .map_or(ServerStatus::Failed, |c| c.status())
+    }
+    pub fn set_enabled(&self, enabled: bool) -> Result<()> {
+        self.client
+            .as_ref()
+            .context("MCP server unavailable")?
+            .set_enabled(enabled)
+    }
+}
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use baiji_agent::{AgentTool, ToolOutput, ToolRegistry};
@@ -146,6 +175,10 @@ impl AgentTool for McpTool {
         self.parameters.clone()
     }
 
+    fn available(&self) -> bool {
+        self.client.enabled()
+    }
+
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
         match self.client.call_tool(&self.tool_name, args).await {
             Ok(result) => {
@@ -175,19 +208,23 @@ pub async fn register_mcp_tools(tools: &mut ToolRegistry, config_path: PathBuf) 
     let Some(servers) = parse_config(&config_path)? else {
         return Ok(0);
     };
-    register_servers(tools, servers, None).await
+    Ok(register_servers(tools, servers, None)
+        .await?
+        .iter()
+        .map(|s| s.tools)
+        .sum())
 }
 
 async fn register_servers(
     tools: &mut ToolRegistry,
     servers: Vec<(String, ServerSpec)>,
-    workdir: Option<&Path>,
-) -> Result<usize> {
+    binding: Option<&trust::Binding>,
+) -> Result<Vec<ManagedServer>> {
     // 并发启动 + 握手：串行时每个慢 server 都给启动加最多 INIT 超时
     let results = futures::future::join_all(servers.into_iter().map(|(name, spec)| {
         let mut client = McpClient::new(spec);
-        if let Some(dir) = workdir {
-            client = client.in_project(dir);
+        if let Some(binding) = binding {
+            client = client.in_project(binding.clone());
         }
         let client = Arc::new(client);
         async move {
@@ -197,6 +234,7 @@ async fn register_servers(
     }))
     .await;
 
+    let mut managed = Vec::new();
     let mut count = 0;
     for (name, client, list) in results {
         match list {
@@ -207,14 +245,27 @@ async fn register_servers(
                     tools.register(Arc::new(mcp_tool));
                     count += 1;
                 }
+                managed.push(ManagedServer {
+                    name,
+                    tools: tool_defs.len(),
+                    client: Some(client),
+                });
             }
-            Err(e) => warn!("MCP server '{name}' unavailable, skipped: {e}"),
+            Err(_) => {
+                warn!("MCP server '{name}' unavailable, skipped");
+                managed.push(ManagedServer {
+                    name,
+                    tools: 0,
+                    client: None,
+                });
+            }
         }
     }
     if count > 0 {
         info!("registered {count} MCP tool(s) via resident stdio processes");
     }
-    Ok(count)
+    managed.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(managed)
 }
 
 #[cfg(test)]
