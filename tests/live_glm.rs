@@ -182,3 +182,623 @@ async fn headless_write_requires_approval() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn explicit_references_deliver_a_snapshot_without_a_read_tool_call() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let marker = format!(
+        "REF{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    let guard = "UNRELATED-SYNTHETIC-LINE";
+    fs::write(
+        cli.work.path().join("sample note.txt"),
+        format!("ticket={marker}\ncomment={guard}"),
+    )?;
+    let prompt = "只看本次消息附带的 @\"sample note.txt\" 内容，不使用任何工具。只输出 ticket 等号后的完整编号。";
+    let response = cli.run(&["--plan", "--refs", "-e", prompt], 0).await?;
+    ensure!(
+        response.contains(&marker),
+        "missing ticket in attached context"
+    );
+    let session = cli.store.load(&cli.session_id()?)?;
+    ensure!(
+        session.messages.len() == 2,
+        "expected a single direct reply"
+    );
+    ensure!(session.messages[0].content == prompt);
+    ensure!(
+        session
+            .messages
+            .iter()
+            .all(|msg| msg.tool_calls.as_ref().is_none_or(Vec::is_empty))
+    );
+    ensure!(!session.messages[0].content.contains(guard));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn explicitly_continue_an_interrupted_goal_and_finish_its_saved_todo() -> Result<()> {
+    use baiji_harness::{Record, SessionLibrary, TaskStatus, TodoItem, TodoStatus, project_key};
+
+    let cli = LiveCli::new()?;
+    let project = project_key(cli.work.path());
+    let id = cli.store.empty_session(project.clone())?;
+    let marker = format!(
+        "TASK{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    // The ticket lives only in the stored goal. There is no old answer to copy.
+    let goal = format!("完成已有待办后，最终只回复编号 {marker}。不要创建新任务，不要访问文件。");
+    let started: Record = serde_json::from_value(json!({
+        "record":"task","state":{"status":"running","goal":goal}
+    }))?;
+    cli.store.append(&id, &started)?;
+    cli.store.append(
+        &id,
+        &Record::Todo {
+            items: vec![TodoItem {
+                id: 1,
+                content:
+                    "只调用一次 todo 工具，用 action=update 将本项 id=1 标为 done，不使用其他工具。"
+                        .into(),
+                status: TodoStatus::InProgress,
+                note: None,
+            }],
+        },
+    )?;
+    let library = SessionLibrary::new(cli.home.path().join(".baiji/sessions"), Some(project));
+    let before = library.summary(&id)?.task.context("missing saved task")?;
+    ensure!(before.status == TaskStatus::Interrupted && before.can_continue);
+    let response = cli.run(&["--session", &id, "-e", "/continue"], 0).await?;
+    ensure!(
+        response.contains(&marker),
+        "missing ticket from restored goal"
+    );
+    ensure!(cli.session_id()? == id);
+    let log = cli.store.load(&id)?;
+    let calls: Vec<_> = log
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .collect();
+    ensure!(calls.len() == 1 && calls[0].name == "todo");
+    ensure!(
+        log.todos.len() == 1 && log.todos[0].id == 1 && log.todos[0].status == TodoStatus::Done
+    );
+    let after = library
+        .summary(&id)?
+        .task
+        .context("missing task after continuation")?;
+    ensure!(after.status == TaskStatus::Completed && !after.can_continue && after.done == 1);
+    ensure!(
+        after.turns >= 2 && after.tokens > 0,
+        "task usage was not checkpointed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn side_question_reads_synthetic_context_without_writing_a_session() -> Result<()> {
+    use baiji_app::side_question::{Finish, Update};
+    let cli = LiveCli::new()?;
+    let root = cli.home.path().join(".baiji");
+    let mut settings: AppConfig = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    settings.api_key = Some(cli.key.clone());
+    let route = settings.resolve().ok().context("invalid test route")?;
+    let provider = baiji_ai::build_provider(route.config)
+        .ok()
+        .context("cannot build test provider")?;
+    let runtime = std::sync::Arc::new(baiji_agent::AgentRuntime::new(provider));
+    let harness = baiji_harness::AgentHarness::new(runtime, root.join("sessions"))?;
+    let session = baiji_app::SessionManager::from(harness);
+    let log = root
+        .join("sessions")
+        .join(format!("{}.jsonl", cli.session_id()?));
+    let before = fs::read(&log)?;
+    let marker = format!(
+        "SIDE{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    let context = format!("本轮临时测试的编号为 {marker}");
+    let mut aside = session
+        .side_question(
+            "只回答上文给出的完整编号。",
+            [(Role::User, context.as_str())].into_iter(),
+        )
+        .context("missing side question")?;
+    let mut answer = String::new();
+    loop {
+        match aside.recv().await.context("side question closed")? {
+            Update::Text(text) => answer.push_str(&text),
+            Update::End(Finish::Complete) => break,
+            Update::End(_) => anyhow::bail!("side question did not complete"),
+        }
+    }
+    ensure!(
+        answer.contains(&marker) && !answer.contains(&cli.key),
+        "side answer mismatch"
+    );
+    ensure!(fs::read(log)? == before && session.history().await.is_empty());
+    ensure!(session.task_usage().turns == 0 && session.task_usage().tokens == 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn only_selected_lines_reach_the_model_without_persisting_the_attachment() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let target = format!("INSIDE{id:X}");
+    let other = format!("OUTSIDE{id:X}");
+    fs::write(
+        cli.work.path().join("lines.txt"),
+        format!("ticket={other}\nticket={target}\nticket={other}\n"),
+    )?;
+    let prompt = "请只根据本次附件 @lines.txt#L2 里的内容，输出看到的所有 ticket 编号，每行一个。不要调用任何工具。";
+    let response = cli.run(&["--plan", "--refs", "-e", prompt], 0).await?;
+    ensure!(
+        response.contains(&target) && !response.contains(&other),
+        "unexpected range answer"
+    );
+    let session = cli.store.load(&cli.session_id()?)?;
+    ensure!(session.messages.len() == 2 && session.messages[0].content == prompt);
+    ensure!(session.messages.iter().all(|m| !m.content.contains(&other) && m.tool_calls.as_ref().is_none_or(Vec::is_empty)));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn staged_git_reference_excludes_unstaged_bytes_and_needs_no_tool_call() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let staged = format!("INDEX{id:X}");
+    let other = format!("OTHER{id:X}");
+    let file = cli.work.path().join("sample.txt");
+    fs::write(&file, format!("ticket={staged}\n"))?;
+    for args in [["init", "--quiet"], ["add", "sample.txt"]] {
+        let status = Command::new("git")
+            .current_dir(cli.work.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .output()
+            .await?;
+        ensure!(status.status.success(), "cannot prepare isolated Git index");
+    }
+    fs::write(file, format!("ticket={other}\n"))?;
+    let prompt =
+        "仅看消息附件 @git:staged 的差异内容，不调用工具。只输出新增行 ticket 等号后的完整编号。";
+    let response = cli.run(&["--plan", "--refs", "-e", prompt], 0).await?;
+    ensure!(
+        response.contains(&staged) && !response.contains(&other),
+        "unexpected staged answer"
+    );
+    let session = cli.store.load(&cli.session_id()?)?;
+    ensure!(session.messages.len() == 2 && session.messages[0].content == prompt);
+    ensure!(session.messages.iter().all(|m| !m.content.contains(&other) && m.tool_calls.as_ref().is_none_or(Vec::is_empty)));
+    Ok(())
+}
+
+fn git_analysis_session(cli: &LiveCli) -> Result<baiji_app::SessionManager> {
+    let root = cli.home.path().join(".baiji");
+    let mut settings: AppConfig = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    settings.api_key = Some(cli.key.clone());
+    let route = settings.resolve().ok().context("invalid test route")?;
+    let provider = baiji_ai::build_provider(route.config)
+        .ok()
+        .context("cannot build test provider")?;
+    let runtime =
+        std::sync::Arc::new(baiji_agent::AgentRuntime::new(provider).with_max_tokens(3072));
+    let harness = baiji_harness::AgentHarness::new(runtime, root.join("sessions"))?;
+    Ok(baiji_app::SessionManager::from(harness))
+}
+
+fn fixture_git(cli: &LiveCli, args: &[&str]) -> Result<()> {
+    let status = std::process::Command::new("git")
+        .current_dir(cli.work.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()?;
+    ensure!(
+        status.status.success(),
+        "cannot prepare isolated repository"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn review_identifies_an_introduced_failure_at_a_verified_patch_location() -> Result<()> {
+    use baiji_app::git::{
+        Repository,
+        advice::{Answer, Mode},
+    };
+    let cli = LiveCli::new()?;
+    let session = git_analysis_session(&cli)?;
+    fixture_git(&cli, &["init", "-q"])?;
+    let file = cli.work.path().join("average.py");
+    fs::write(
+        &file,
+        "def average(values):\n    if not values:\n        return 0\n    return sum(values) / len(values)\n",
+    )?;
+    fixture_git(&cli, &["add", "average.py"])?;
+    fixture_git(&cli, &["commit", "-q", "-m", "initial"])?;
+    fs::write(file, "def average(values):\n    return sum(values) / 0\n")?;
+    let repo = Repository::open(cli.work.path())?;
+    let before = repo.status()?;
+    let snapshot = repo.advice(Mode::Working, &[])?;
+    let answer = session
+        .analyze_patch(&snapshot, &snapshot.all(), true)
+        .await
+        .map_err(|e| anyhow::anyhow!("review failed: {e:?}"))?;
+    let Answer::Review(items) = answer else {
+        anyhow::bail!("missing review")
+    };
+    ensure!(
+        items.iter().any(|f| f.file == 1
+            && f.anchor == "N2"
+            && format!("{} {}", f.title, f.impact).contains(['0', '零'])),
+        "missing verified issue at the changed line"
+    );
+    ensure!(items.iter().all(|f| !f.title.contains(&cli.key)
+        && !f.impact.contains(&cli.key)
+        && !f.fix.contains(&cli.key)));
+    ensure!(
+        repo.status()? == before
+            && session.history().await.is_empty()
+            && session.task_usage().turns == 0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn bilingual_commit_groups_cover_only_the_isolated_staged_features() -> Result<()> {
+    use baiji_app::git::{
+        Repository,
+        advice::{Answer, Mode},
+    };
+    let cli = LiveCli::new()?;
+    let session = git_analysis_session(&cli)?;
+    fixture_git(&cli, &["init", "-q"])?;
+    fs::write(
+        cli.work.path().join("billing.py"),
+        "def invoice_total(items):\n    return sum(x.price * x.quantity for x in items)\n",
+    )?;
+    fs::write(
+        cli.work.path().join("avatar.js"),
+        "export const avatarUrl = name => '/images/' + encodeURIComponent(name);\n",
+    )?;
+    fixture_git(&cli, &["add", "billing.py", "avatar.js"])?;
+    let repo = Repository::open(cli.work.path())?;
+    let before = repo.status()?;
+    let snapshot = repo.advice(Mode::Commit { split: true }, &[])?;
+    let answer = session
+        .analyze_patch(&snapshot, &snapshot.all(), false)
+        .await
+        .map_err(|e| anyhow::anyhow!("draft failed: {e:?}"))?;
+    let Answer::Drafts(groups) = answer else {
+        anyhow::bail!("missing drafts")
+    };
+    ensure!(
+        groups.len() == 2
+            && groups.iter().all(|g| g.files().len() == 1
+                && g.message(true) != g.message(false)
+                && !g.message(true).contains(&cli.key)
+                && !g.message(false).contains(&cli.key)),
+        "missing distinct bilingual groups"
+    );
+    ensure!(
+        repo.status()? == before
+            && session.history().await.is_empty()
+            && session.task_usage().turns == 0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn headless_stream_has_one_final_answer_and_a_reusable_session() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let config = cli.home.path().join(".baiji/config.json");
+    let original = fs::read(&config)?;
+    let settings: serde_json::Value = serde_json::from_slice(&original)?;
+    let model = settings["model"].as_str().context("model not configured")?;
+    let marker = format!(
+        "CLI{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    let prompt = format!("不要调用工具。只回复这一编号，不要附加任何解释。{marker}");
+    let output = cli
+        .run(
+            &[
+                "--stream-json",
+                "--plan",
+                "--model",
+                model,
+                "--output",
+                "result.json",
+                "-e",
+                &prompt,
+            ],
+            0,
+        )
+        .await?;
+    let rows: Vec<serde_json::Value> = output
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    let last = rows.last().context("missing result")?;
+    ensure!(rows.iter().filter(|e| e["type"] == "result").count() == 1 && last["type"] == "result");
+    ensure!(
+        rows.iter()
+            .enumerate()
+            .all(|(i, e)| e["task_id"] == last["task_id"]
+                && e["session_id"] == last["session_id"]
+                && e["seq"] == i + 1)
+    );
+    ensure!(
+        last["status"] == "completed"
+            && last["exit_code"] == 0
+            && last["session_id"] == cli.session_id()?
+            && last["model"] == model
+    );
+    ensure!(
+        last["answer"].as_str().is_some_and(|s| s.contains(&marker))
+            && last["usage"]["total_tokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+    );
+    let saved = fs::read(cli.work.path().join("result.json"))?;
+    ensure!(!String::from_utf8_lossy(&saved).contains(&cli.key));
+    ensure!(
+        serde_json::from_slice::<serde_json::Value>(&saved)? == *last
+            && fs::read(config)? == original
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn profile_catalog_and_minimal_probe_use_only_the_selected_route() -> Result<()> {
+    use baiji_app::profiles::{Check, Library};
+    const CHILD: &str = "BAIJI_PROFILE_CHECK_CHILD";
+    const TEST: &str = "profile_catalog_and_minimal_probe_use_only_the_selected_route";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let cli = LiveCli::new()?;
+        let path = cli.home.path().join(".baiji/config.json");
+        let original = fs::read(&path)?;
+        // Expand the temporary $ZHIPU_API_KEY binding in an isolated process.
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.env_clear()
+            .env("HOME", cli.home.path())
+            .env("ZHIPU_API_KEY", &cli.key)
+            .env(CHILD, "1")
+            .env("BAIJI_LIVE_GLM", "1")
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .current_dir(cli.work.path())
+            .kill_on_drop(true)
+            .stdin(Stdio::null());
+        let output = tokio::time::timeout(Duration::from_secs(45), cmd.output()).await??;
+        ensure!(!String::from_utf8_lossy(&output.stderr).contains(&cli.key));
+        let log = String::from_utf8_lossy(&output.stdout);
+        ensure!(!log.contains(&cli.key));
+        for line in log.lines().filter(|s| s.starts_with("Profile check ")) {
+            println!("{line}");
+        }
+        ensure!(
+            output.status.success() && log.contains("1 passed"),
+            "isolated profile check failed"
+        );
+        ensure!(fs::read(path)? == original && cli.store.list()?.is_empty());
+        return Ok(());
+    }
+    ensure!(std::env::var("BAIJI_LIVE_GLM").as_deref() == Ok("1"));
+    let path = AppConfig::default_path()?;
+    let work = std::env::current_dir()?;
+    let (cfg, _) = AppConfig::inspect(&path, &work.join(".baiji/config.json"))
+        .ok()
+        .context("invalid isolated config")?;
+    ensure!(
+        cfg.vendor == "glm"
+            && cfg.endpoint.as_deref() == Some("coding")
+            && cfg.base_url.is_none()
+            && cfg.protocol.is_none()
+    );
+    let lib = Library::open(&path, &work).ok().context("profile open")?;
+    let mut passed = true;
+    for check in [Check::List, Check::Inference] {
+        let report = lib
+            .request("main", None, check)
+            .ok()
+            .context("profile request")?
+            .execute()
+            .await;
+        let elapsed = report.elapsed.as_millis();
+        let status = match report.result {
+            Ok(models) if check == Check::List && models.is_empty() => {
+                passed = false;
+                "empty"
+            }
+            Ok(_) => "ok",
+            Err(kind) => {
+                passed = false;
+                kind.as_str()
+            }
+        };
+        println!("Profile check {check:?} {status} {elapsed}ms");
+    }
+    ensure!(passed);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding vision model with a synthetic swatch"]
+async fn image_prompt_uses_vision_and_resumed_text_uses_original_model() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let (user, _) = AppConfig::inspect(
+        &AppConfig::default_path()?,
+        &cli.work.path().join(".baiji/config.json"),
+    )
+    .ok()
+    .context("read vision settings")?;
+    let vision = user
+        .vision_model()
+        .context("set vision_model to enable this check")?;
+    let file = cli.home.path().join(".baiji/config.json");
+    let mut cfg: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+    cfg["vision_model"] = json!(vision);
+    fs::write(&file, cfg.to_string())?;
+    let path = cli.work.path().join("sample.png");
+    let pixels = image::RgbImage::from_pixel(224, 224, image::Rgb([0, 0, 255]));
+    pixels.save(&path)?;
+    let payload = baiji_ai::image::encode_base64(&fs::read(path)?);
+    let output = cli
+        .run(
+            &[
+                "-e",
+                "图片的主要颜色是什么？请只用一个中文颜色词回答，不使用任何工具。",
+                "--image",
+                "sample.png",
+                "--plan",
+                "--json",
+            ],
+            0,
+        )
+        .await?;
+    let first: serde_json::Value = serde_json::from_str(&output)?;
+    ensure!(
+        first["model"] == vision && first["answer"].as_str().is_some_and(|s| s.contains('蓝')),
+        "vision answer or route mismatch"
+    );
+    let id = cli.session_id()?;
+    let next = cli
+        .run(
+            &[
+                "-e",
+                "不要调用工具，只回答 OK。",
+                "--session",
+                &id,
+                "--plan",
+                "--json",
+            ],
+            0,
+        )
+        .await?;
+    let second: serde_json::Value = serde_json::from_str(&next)?;
+    ensure!(second["model"] == cfg["model"] && second["session_id"] == id);
+    ensure!(!output.contains(&payload) && !next.contains(&payload));
+    let saved = fs::read_to_string(
+        cli.home
+            .path()
+            .join(".baiji/sessions")
+            .join(format!("{id}.jsonl")),
+    )?;
+    ensure!(saved.contains("[图片：sample.png]") && !saved.contains(&payload));
+    ensure!(fs::read_to_string(&file)? == cfg.to_string());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses one configured GLM Coding chat request"]
+async fn routed_chat_reports_selected_model_and_does_not_rewrite_the_profile() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let file = cli.home.path().join(".baiji/config.json");
+    let mut cfg: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+    let model = cfg["model"].clone();
+    cfg["routing"] = json!({
+        "default_task":"coding","max_requests_per_task":1,"max_output_tokens":512,
+        "routes":{"chat":{"primary":{"model":model}}}
+    });
+    let original = serde_json::to_vec(&cfg)?;
+    fs::write(&file, &original)?;
+    let result = cli
+        .run(
+            &[
+                "--route",
+                "chat",
+                "--plan",
+                "-e",
+                "只回答 OK，不要调用工具。",
+                "--json",
+            ],
+            0,
+        )
+        .await?;
+    let response: serde_json::Value = serde_json::from_str(&result)?;
+    ensure!(
+        response["routing"]["purpose"] == "chat"
+            && response["routing"]["requests"] == 1
+            && response["routing"]["fallbacks"] == 0
+            && response["routing"]["selected"]["model"] == model
+    );
+    ensure!(
+        response["model"] == model
+            && response["answer"]
+                .as_str()
+                .is_some_and(|s| s.contains("OK"))
+    );
+    ensure!(fs::read(file)? == original);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API with a synthetic project tag"]
+async fn new_session_reads_shared_project_memory_without_writing_a_management_prompt() -> Result<()>
+{
+    use baiji_harness::memory::{Book, Edit, Expiry, MemoryKind, MemoryStore, project_key};
+    let cli = LiveCli::new()?;
+    let marker = format!(
+        "BJ{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    let store = std::sync::Arc::new(MemoryStore::open(cli.home.path().join(".baiji/memory")));
+    let mut book = Book::open(store, project_key(cli.work.path()))?;
+    let change = book.edit(
+        None,
+        Edit {
+            fact: format!("当前项目的集成测试代号是 {marker}。"),
+            kind: MemoryKind::Fact,
+            expiry: Expiry::Days(1),
+            pinned: true,
+            local_only: false,
+        },
+    )?;
+    book.apply(&change)?;
+    let prompt = "项目记忆中记录的集成测试代号是什么？只返回代号原文，不要调用工具。";
+    let answer = cli.run(&["-e", prompt, "--json", "--plan"], 0).await?;
+    let result: serde_json::Value = serde_json::from_str(&answer)?;
+    ensure!(
+        result["answer"]
+            .as_str()
+            .is_some_and(|s| s.contains(&marker))
+            && result["tool_count"] == 0,
+        "project memory was not used directly"
+    );
+    let history = cli.store.load(&cli.session_id()?)?.messages;
+    ensure!(
+        history
+            .iter()
+            .filter(|msg| msg.role == Role::User)
+            .all(|m| m.content == prompt)
+    );
+    Ok(())
+}
