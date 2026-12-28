@@ -39,6 +39,11 @@ impl Panel {
 
 impl App {
     pub(super) fn start_btw(&mut self, args: &str) {
+        if self.images.running.is_some() {
+            self.lines
+                .push(ChatLine::System(self.strings.cmd_blocked_running.into()));
+            return;
+        }
         let args = args.trim();
         let plain = args == "--no-context"
             || args

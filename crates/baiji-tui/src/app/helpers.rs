@@ -110,6 +110,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/history [路径|show <提交号>] · 查看最近提交或指定提交的差异",
     ),
     (
+        "image",
+        "/image [add <path>|paste|capture|model <id>|remove <n>|clear] · Review images with F4",
+        "/image [add <路径>|paste|capture|model <模型>|remove <序号>|clear] · F4 管理图片",
+    ),
+    (
         "kill",
         "Stop a background job: /kill <id> (list via /tasks)",
         "停止后台任务：/kill <id>（列表见 /tasks）",

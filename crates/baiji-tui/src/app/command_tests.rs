@@ -1464,6 +1464,99 @@ async fn models_probe_is_opt_in_and_escape_drops_an_unpolled_request() {
     assert!(screen(&mut app, 110, 26).contains("Settings changed"));
 }
 
+async fn load_test_images(app: &mut App) {
+    let loaded = tokio::time::timeout(Duration::from_secs(5), app.images.receive())
+        .await
+        .unwrap();
+    app.show_images(loaded);
+}
+
+#[tokio::test]
+async fn image_mentions_are_snapshots_with_separate_review_and_task_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    let png = image::RgbImage::from_pixel(32, 20, image::Rgb([128, 190, 255]));
+    png.save(dir.path().join("a b.png")).unwrap();
+    png.save(dir.path().join("other.png")).unwrap();
+    app.input.set(r#"compare @"a b.png" @other.png"#);
+    press(&mut app, K::Enter, M::NONE).await;
+    load_test_images(&mut app).await;
+    let page = screen(&mut app, 104, 26);
+    assert!(
+        page.contains("Review before sending") && page.contains("a b.png") && page.contains("▀"),
+        "{page}"
+    );
+    assert!(app.images.batch.items().len() == 2 && app.input.text() == "compare");
+    assert!(!app.agent_running && !app.history.contains("compare"));
+    press(&mut app, K::Right, M::NONE).await;
+    type_str(&mut app, "d").await;
+    assert_eq!(app.images.batch.items().len(), 1);
+    app.handle_paste("y".into());
+    press(&mut app, K::Char('y'), M::CONTROL).await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(!app.agent_running);
+    type_str(&mut app, "y").await;
+    assert!(screen(&mut app, 96, 22).contains("Set vision_model"));
+    type_str(&mut app, "mvision-test").await;
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(app.image_model().as_deref(), Some("vision-test"));
+    let _ = screen(&mut app, 24, 6);
+    press(&mut app, K::Esc, M::NONE).await;
+    assert_eq!(app.input.text(), "compare");
+    assert!(app.images.panel.is_none());
+    press(&mut app, K::F(4), M::NONE).await;
+    type_str(&mut app, "x").await;
+    assert!(app.images.batch.is_empty() && app.image_model().is_none());
+    assert!(app.session.history().await.is_empty());
+}
+
+#[tokio::test]
+async fn image_controls_block_steering_and_session_changes_and_keep_failed_batches_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    image::RgbImage::new(2, 2)
+        .save(dir.path().join("ok.png"))
+        .unwrap();
+    app.input.set("/image add ok.png");
+    press(&mut app, K::Enter, M::NONE).await;
+    load_test_images(&mut app).await;
+    press(&mut app, K::Esc, M::NONE).await;
+    assert!(!app.history.contains("/image add ok.png"));
+    app.input.set("ask @ok.png @missing.png");
+    press(&mut app, K::Enter, M::NONE).await;
+    load_test_images(&mut app).await;
+    assert_eq!(app.images.batch.items().len(), 1);
+    assert!(app.input.text().contains("missing.png"));
+    let id = app.session_id.clone();
+    app.input.set("/new");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert_eq!(app.session_id, id);
+    press(&mut app, K::Char('o'), M::CONTROL).await;
+    assert!(app.picker.is_none());
+    app.input.set("/image clear");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.images.batch.is_empty());
+    app.agent_running = true;
+    app.input.set("steer @ok.png");
+    press(&mut app, K::Enter, M::NONE).await;
+    assert!(app.control.steering.drain().is_empty());
+    assert!(app.images.panel.is_none());
+}
+
+#[tokio::test]
+async fn image_capture_shortcuts_are_explicit_and_cancellable_before_polling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    app.input.set("keep draft");
+    for shortcut in ['g', 'v'] {
+        press(&mut app, K::Char(shortcut), M::CONTROL).await;
+        assert!(app.images.panel.as_ref().unwrap().busy);
+        press(&mut app, K::Esc, M::NONE).await;
+        assert!(app.images.panel.is_none() && app.images.batch.is_empty());
+        assert_eq!(app.input.text(), "keep draft");
+    }
+}
+
 #[tokio::test]
 async fn routing_is_local_completable_and_blocked_while_running() {
     use baiji_app::routing::Purpose;

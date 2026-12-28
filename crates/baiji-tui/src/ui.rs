@@ -11,6 +11,7 @@
 mod advice;
 mod commands;
 mod git;
+mod images;
 mod preferences;
 mod profiles;
 mod references;
@@ -107,6 +108,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     // Keep keyboard focus in a live search or side panel. Announce a pending
     // approval there so typed search text cannot accidentally grant it.
+    if app.images.panel.is_some() {
+        images::draw(frame, app);
+        return;
+    }
     if app.profiles.is_some() {
         profiles::draw(frame, app);
         return;
@@ -984,7 +989,17 @@ fn draw_changes(frame: &mut Frame, app: &mut App) {
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let theme = app.theme();
     let dim = Style::default().fg(theme.system);
-    let left = if app.agent_running() {
+    let left = if !app.images.batch.is_empty() {
+        Line::styled(
+            format!(
+                "{}  ·  F4",
+                app.strings()
+                    .lang
+                    .image_count(app.images.batch.items().len())
+            ),
+            Style::default().fg(theme.accent),
+        )
+    } else if app.agent_running() {
         Line::styled(
             format!("{} {}", spinner(app.frame()), app.status_left()),
             Style::default().fg(theme.accent),

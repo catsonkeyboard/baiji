@@ -52,6 +52,7 @@ pub(crate) mod commands;
 pub(crate) mod git;
 mod helpers;
 mod history;
+pub(crate) mod images;
 mod input;
 mod lifecycle;
 pub(crate) mod permissions;
@@ -200,6 +201,7 @@ pub struct App {
     workdir: std::path::PathBuf,
     /// 启动时的 git 分支（向上查找 .git/HEAD）
     git_branch: Option<String>,
+    pub(crate) images: images::State,
     pub(crate) profiles: Option<profiles::Panel>,
     pub(crate) preferences: Option<preferences::Panel>,
     pub(crate) advice: Option<advice::Panel>,
@@ -316,6 +318,7 @@ impl App {
             confirm_rx,
             workdir,
             git_branch: None,
+            images: images::State::default(),
             profiles: None,
             preferences: None,
             advice: None,
@@ -384,6 +387,7 @@ impl App {
             Dialog(ConfirmDialog),
             Models,
             Sessions,
+            Images(images::Loaded),
             References(anyhow::Result<references::Loaded>),
             /// 未提交变更数刷新结果（Some(n) / None=非 git 或失败）
             Dirty(git::Refresh),
@@ -414,6 +418,7 @@ impl App {
 
             let event = tokio::select! {
                 _ = tick => LoopEvent::Tick,
+                result = self.images.receive() => LoopEvent::Images(result),
                 _ = profiles::Panel::receive(&mut self.profiles) => LoopEvent::Models,
                 _ = btw::Panel::receive(&mut self.btw) => LoopEvent::Tick,
                 count = ui_rx.recv_many(&mut inputs, FRAME_BATCH) => {
@@ -487,6 +492,10 @@ impl App {
                     self.show_confirmation(dialog);
                     terminal.draw(|frame| crate::ui::draw(frame, self)).ok();
                 }
+                LoopEvent::Images(result) => {
+                    self.show_images(result);
+                    terminal.draw(|frame| crate::ui::draw(frame, self))?;
+                }
                 LoopEvent::References(result) => {
                     self.show_references(result);
                     terminal.draw(|frame| crate::ui::draw(frame, self))?;
@@ -523,6 +532,10 @@ impl App {
             return true;
         }
 
+        if self.images.panel.is_some() {
+            self.image_key(key, ui_tx);
+            return false;
+        }
         if self.profiles.is_some() {
             self.profiles_key(key);
             return false;
@@ -629,6 +642,10 @@ impl App {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
         match key.code {
+            KeyCode::Char('v') if ctrl => self.image_command("paste"),
+            KeyCode::Char('g') if ctrl => self.image_command("capture"),
+            KeyCode::F(4) => self.image_command(""),
+            KeyCode::Esc if !self.images.batch.is_empty() => self.images.clear(),
             KeyCode::Esc => {
                 if self.agent_running {
                     self.control.cancel.cancel();
@@ -659,6 +676,7 @@ impl App {
             }
             // Ctrl+J（LF）：不依赖修饰键上报的换行
             KeyCode::Char('j') if ctrl => self.input.insert_newline(),
+            KeyCode::Char('o') if ctrl && !self.images.batch.is_empty() => self.image_blocked(),
             KeyCode::Char('o') if ctrl => {
                 self.open_picker("");
             }
@@ -707,7 +725,7 @@ impl App {
             self.open_help("");
             return false;
         }
-        if text.is_empty() || self.review_references(&text) {
+        if self.intercept_images(&text) || text.is_empty() || self.review_references(&text) {
             return false;
         }
         self.submit_prepared(ui_tx, text, None).await
@@ -719,6 +737,10 @@ impl App {
         text: String,
         references: Option<baiji_app::references::References>,
     ) -> bool {
+        if !self.images.batch.is_empty() {
+            self.review_images(text, references);
+            return false;
+        }
         if let Some((cmd, args)) = split_slash(&text) {
             // Never record side questions (including invalid ones) in prompt
             // history. Looking up a command also preserves a pending plan.
@@ -1373,7 +1395,7 @@ impl App {
 
     fn finish_run(&mut self) {
         self.agent_running = false;
-        if self.session.routing_report().is_some() {
+        if self.images.running.take().is_some() || self.session.routing_report().is_some() {
             if let Some(report) = self.session.routing_report()
                 && report.fallbacks > 0
             {
@@ -1744,7 +1766,8 @@ impl App {
 
     /// 是否有覆盖层（会话选择器 / 子代理面板 / 向导 / 确认弹窗）：此时不显示输入框光标
     pub(crate) fn overlay_active(&self) -> bool {
-        self.profiles.is_some()
+        self.images.panel.is_some()
+            || self.profiles.is_some()
             || self.preferences.is_some()
             || self.advice.is_some()
             || self.git.panel.is_some()
@@ -1771,6 +1794,9 @@ impl App {
 
     /// 输入框 footer 行的设置提示（"智谱 GLM · glm-4.7"）
     pub(crate) fn hint(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(model) = &self.images.running {
+            return model.as_str().into();
+        }
         let task = self.session.route_purpose(false);
         let actual = if self.agent_running {
             self.session.routing_report().and_then(|r| r.selected)
@@ -1928,6 +1954,10 @@ impl App {
     /// 粘贴并入输入框（光标处）：保留多行结构；≥5 行显示为占位符、提交时展开。
     /// 向导输入步骤（API Key / 模型名）保持单行净化语义
     pub(crate) fn handle_paste(&mut self, text: String) {
+        if self.images.panel.is_some() {
+            self.images.paste(&text);
+            return;
+        }
         if let Some(panel) = self.profiles.as_mut() {
             panel.paste(&text);
             return;

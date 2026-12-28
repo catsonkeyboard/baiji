@@ -27,7 +27,9 @@ fn group(name: &str) -> Group {
         "new" | "session" | "resume" | "fork" | "compact" | "context" => Group::Session,
         "diff" | "changes" | "redo" | "checkpoint" | "undo" | "restore" | "verify" => Group::Files,
         "git" | "branch" | "history" | "blame" | "review" | "commit" => Group::Git,
-        "route" | "model" | "models" | "config" | "settings" | "thinking" | "usage" => Group::Model,
+        "route" | "image" | "model" | "models" | "config" | "settings" | "thinking" | "usage" => {
+            Group::Model
+        }
         "experts" | "subagents" | "tasks" | "kill" | "permissions" => Group::Tools,
         _ => Group::General,
     }
@@ -36,6 +38,7 @@ fn group(name: &str) -> Group {
 fn arguments(cmd: &str) -> &'static [&'static str] {
     match cmd {
         "route" => &["auto", "chat", "coding", "architecture"],
+        "image" => &["add", "paste", "capture", "model", "remove", "clear"],
         "models" => &["add", "show", "use"],
         "settings" => &[
             "global", "project", "model", "routing", "ui", "tools", "verify", "context", "retry",
