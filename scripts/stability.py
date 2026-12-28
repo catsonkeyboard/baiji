@@ -80,6 +80,7 @@ class Fixture:
             elif headers.startswith(b"POST /v1/chat/completions "):
                 length = int(re.search(rb"(?im)^content-length:\s*(\d+)", headers)[1])
                 req = json.loads(await reader.readexactly(length))
+                self.last_model = req["model"]
                 self.last_messages = req["messages"]
                 last = self.last_messages[-1]
                 if last["role"] == "tool" or last["content"] == "large":
@@ -147,10 +148,19 @@ class Fixture:
         with file.open("ab") as writer:
             writer.write(b'{"record":"message","message":{"role":"assistant","content":"\xe7\x94')
         before = file.read_bytes()
+        async with self.process("session", "summary", file.stem, "--json") as proc:
+            out, _ = await asyncio.wait_for(proc.communicate(), 15)
+        assert json.loads(out)["task"]["status"] == "interrupted" and file.read_bytes() == before
         await self.check_request("resume", 1, 0, "--session", file.stem)
         raw = file.read_bytes()
         assert raw.startswith(before + b"\n")
         assert b"OK-resume" in raw and b"DISCARD" not in raw
+
+        # 最新会话仍是同一条受损后恢复的日志，且上轮回答已进入新请求。
+        await self.check_request("continued", 1, 0, "--continue")
+        assert self.sessions() == [file] and file.read_bytes().startswith(raw)
+        history = [m["content"] for m in self.last_messages if m["role"] == "assistant"]
+        assert history[-1] == "OK-resume"
 
     def tool_step(self, message):
         # 使用模型实际收到的句柄，验证跨轮次 read → expand → read。
@@ -329,6 +339,208 @@ def sample(pid, step, start):
     print("step", step, "s", round(time.monotonic() - start, 1), "rssKiB", rss, "fds", fds, flush=True)
 
 
+class TaskGuardFixture(Fixture):
+    """A deterministic loop, a usage overrun and a chain with no todo progress."""
+    def call(self, tool, args, overrun=False):
+        self.calls += 1
+        fn = dict(name=tool, arguments=json.dumps(args))
+        item = dict(index=0, id=f"tool-{self.calls}", type="function", function=fn)
+        data = frame({"tool_calls": [item]}) + frame({}, "tool_calls")
+        if overrun:
+            data += b'data: {"choices":[],"usage":{"prompt_tokens":500000,"completion_tokens":10,"total_tokens":500010}}\n\n'
+        return response(data + b"data: [DONE]\n\n")
+
+    async def reply(self, key, reader, writer):
+        if key == "repeat":
+            writer.write(self.call("read", {"path": "sample.txt"}))
+        elif key == "overrun":
+            writer.write(self.call("write", {"path": "never.txt", "content": "bad"}, overrun=True))
+        elif key == "stuck":
+            writer.write(self.call("todo", {"action": "add", "content": "pending"}))
+        else:
+            writer.write(response(delta("still waiting") + b"data: [DONE]\n\n"))
+
+    def tool_step(self, last):
+        if self.mode == "repeat":
+            return self.call("read", {"path": "sample.txt"})
+        return response(delta("initial response") + b"data: [DONE]\n\n")
+
+    async def check_guard(self, mode, blocker):
+        self.mode, self.calls = mode, 0
+        cfg_file = self.data / "config.json"
+        cfg = json.loads(cfg_file.read_text())
+        cfg["policy"].update(max_task_tokens=200000, no_progress_limit=2,
+                             repeated_tool_limit=3, require_confirmation_tools=[])
+        cfg_file.write_text(json.dumps(cfg))
+        (self.work / "sample.txt").write_text("unchanged")
+        before = set(self.sessions())
+        async with self.process("-e", mode, "--continue-until-done") as proc:
+            _, err = await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 1, (mode, proc.returncode, err[-300:])
+        log, = set(self.sessions()) - before
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        state = [row["state"] for row in rows if row["record"] == "task"][-1]
+        assert state["status"] == "blocked" and state["blocker"] == blocker, state
+        if mode == "repeat":
+            assert self.calls == 3
+            messages = [row["message"] for row in rows if row["record"] == "message"]
+            assert sum(m["role"] == "tool" for m in messages) == 3
+        if mode == "overrun":
+            assert not (self.work / "never.txt").exists()
+        if mode == "stuck":
+            assert state["stagnant_runs"] == 2 and state["turns"] == 4
+        print(mode, blocker, "passed")
+
+
+async def check_task_guards(root, binary):
+    fx = TaskGuardFixture(Path(root) / "task-guards", binary)
+    async with await asyncio.start_server(fx.handle, "127.0.0.1", 0) as server:
+        fx.configure(server.sockets[0].getsockname()[1])
+        for mode, blocker in [("repeat", "repeated_tools"), ("overrun", "token_limit"), ("stuck", "no_progress")]:
+            await fx.check_guard(mode, blocker)
+
+
+class RecoveryFixture(Fixture):
+    """Verify the explicit resume path across separate CLI processes."""
+
+    async def reply(self, key, reader, writer):
+        if key == "start-task":
+            args = {"action": "add", "content": "resume-step"}
+        else:
+            assert key.startswith("Continue the saved task")
+            system = "".join(m["content"] for m in self.last_messages if m["role"] == "system")
+            assert "resume-step" in system
+            args = {"action": "update", "id": 1, "status": "done"}
+        fn = dict(name="todo", arguments=json.dumps(args))
+        call = dict(index=0, id=args["action"], type="function", function=fn)
+        writer.write(response(frame({"tool_calls": [call]}) + frame({}, "tool_calls") + b"data: [DONE]\n\n"))
+
+    def tool_step(self, message):
+        return response(delta("SAVED-" + message["tool_call_id"]) + b"data: [DONE]\n\n")
+
+    async def check_recovery(self):
+        async with self.process("-e", "start-task") as proc:
+            out, _ = await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 0 and b"SAVED-add" in out
+        log, = self.sessions()
+        before = log.read_bytes()
+        async with self.process("session", "summary", log.stem, "--json") as proc:
+            out, _ = await asyncio.wait_for(proc.communicate(), 15)
+        task = json.loads(out)["task"]
+        assert task["paused"] and task["status"] == "pending" and task["next"] == "resume-step"
+        assert log.read_bytes() == before and len(self.requests) == 1
+        async with self.process("--continue", "-e", "/continue") as proc:
+            out, _ = await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 0 and b"SAVED-update" in out
+        after = log.read_bytes()
+        assert self.sessions() == [log] and after.startswith(before)
+        rows = [json.loads(line) for line in after.splitlines()]
+        assert [r["state"]["status"] for r in rows if r["record"] == "task"][-1] == "completed"
+        assert [r["items"] for r in rows if r["record"] == "todo"][-1][0]["status"] == "done"
+        requests = sum(map(len, self.requests.values()))
+        async with self.process("--session", log.stem, "-e", "/continue") as proc:
+            await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 1 and sum(map(len, self.requests.values())) == requests
+        assert log.read_bytes() == after
+        print("task recovery: read-only progress, explicit continuation, no repeated work passed")
+
+
+class GitApprovalFixture(Fixture):
+    """The ordinary --yes shortcut cannot stand in for a Git decision."""
+    async def reply(self, key, reader, writer):
+        args = json.dumps({"command": "git branch demo"})
+        call = dict(index=0, id="git-approval", type="function",
+                    function=dict(name="bash", arguments=args))
+        writer.write(response(frame({"tool_calls": [call]}) + frame({}, "tool_calls") + b"data: [DONE]\n\n"))
+
+    def tool_step(self, message):
+        self.tool_outputs[message["tool_call_id"]] = message["content"]
+        return response(delta("done"))
+
+    async def check_git(self):
+        cfg = self.data / "config.json"
+        body = json.loads(cfg.read_text())
+        body["policy"].update(require_confirmation_tools=[], trusted_commands=["git branch"])
+        cfg.write_text(json.dumps(body))
+        async with self.process("-e", "branch", "--yes") as proc:
+            _, err = await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 2 and "interactive approval" in self.tool_outputs["git-approval"], err
+        print("Git action requires independent approval despite --yes and trusted prefix")
+
+
+class VerificationFixture(Fixture):
+    """Isolated check that fails once and requires a new model run."""
+    async def reply(self, key, reader, writer):
+        # A two-turn repair gets a budget notice as the final user message.
+        if key.startswith("[system notice] FINAL TURN"):
+            writer.write(response(delta("ANSWER-DONE")))
+            return
+        if key.startswith("[system notice] You have ONE turn"):
+            key = self.last_messages[-2]["content"]
+        repair = key.startswith("Fix the failed verification")
+        if repair:
+            assert "SYNTHETIC-FAILURE" in key
+            self.repairs += 1
+        if key == "no-changes":
+            writer.write(response(delta("no changes")))
+            return
+        body = "fixed" if repair and self.can_fix else "broken"
+        args = json.dumps({"path": "task.txt", "content": body})
+        call = dict(index=0, id=f"write{self.repairs}", type="function",
+                    function=dict(name="write", arguments=args))
+        writer.write(response(frame({"tool_calls": [call]}) + frame({}, "tool_calls") + b"data: [DONE]\n\n"))
+
+    def tool_step(self, message):
+        return response(delta("ANSWER-DONE"))
+
+    def prepare_checks(self, limit=1):
+        self.repairs = 0
+        self.can_fix = True
+        settings = self.data / "config.json"
+        cfg = json.loads(settings.read_text())
+        cfg["policy"].update(verify_repair_attempts=limit, require_confirmation_tools=[])
+        settings.write_text(json.dumps(cfg))
+        dest = self.work / ".baiji"
+        dest.mkdir(exist_ok=True)
+        command = "grep -qx fixed task.txt || { printf 'SYNTHETIC-FAILURE'; exit 1; }"
+        (dest / "verify.json").write_text(json.dumps({"commands": [command, "printf checked > checked.txt"]}))
+
+    async def check_verification(self):
+        self.prepare_checks()
+        async with self.process("-e", "no-changes", "--verify") as proc:
+            out, err = await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 2 and b"blocked" in err and b"no changes" in out
+        assert not (self.work / "checked.txt").exists()
+        async with self.process("-e", "start", "--verify", "--yes") as proc:
+            out, err = await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 0 and b"2/2 checks" in err and self.repairs == 1, (proc.returncode, err)
+        assert out.count(b"ANSWER-DONE") == 2 and b"SYNTHETIC-FAILURE" not in out
+        assert (self.work / "checked.txt").read_text() == "checked"
+        assert (self.work / "task.txt").read_text() == "fixed"
+        assert all(b"SYNTHETIC-FAILURE" not in p.read_bytes() for p in self.sessions())
+        self.prepare_checks(9)
+        self.can_fix = False
+        async with self.process("-e", "unfixable", "--verify", "--yes") as proc:
+            out, err = await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 1 and b"failed" in err and self.repairs == 2, (proc.returncode, err)
+        self.prepare_checks(2)
+        self.can_fix = False
+        settings = self.data / "config.json"
+        cfg = json.loads(settings.read_text())
+        cfg["policy"]["verify_repair_turns"] = 2
+        settings.write_text(json.dumps(cfg))
+        async with self.process("-e", "bounded", "--verify", "--yes") as proc:
+            out, err = await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 1 and self.repairs == 1 and out.count(b"ANSWER-DONE") == 2
+        self.repairs = 0
+        (self.work / ".baiji/verify.json").write_text(
+            json.dumps({"commands": ["nonexistent_baiji_test_dependency"]}))
+        async with self.process("-e", "env", "--verify", "--yes") as proc:
+            _, err = await asyncio.wait_for(proc.communicate(), 15)
+        assert proc.returncode == 1 and self.repairs == 0 and b"category environment" in err
+        print("verification: approvals, repair turns, environment failures, recheck and history passed")
+
+
 async def main(args):
     with tempfile.TemporaryDirectory(prefix="baiji-stability-") as tmp:
         fx = Fixture(Path(tmp), args.binary)
@@ -347,6 +559,19 @@ async def main(args):
             assert all(b"DISCARD" not in path.read_bytes() for path in fx.sessions())
             if args.rounds:
                 await fx.soak(args.rounds, args.period, args.fixed_history, args.idle_seconds)
+        await check_task_guards(tmp,args.binary)
+        git = GitApprovalFixture(Path(tmp) / "git", args.binary)
+        async with await asyncio.start_server(git.handle, "127.0.0.1", 0) as server:
+            git.configure(server.sockets[0].getsockname()[1])
+            await git.check_git()
+        recovery = RecoveryFixture(Path(tmp) / "recovery", args.binary)
+        async with await asyncio.start_server(recovery.handle, "127.0.0.1", 0) as server:
+            recovery.configure(server.sockets[0].getsockname()[1])
+            await recovery.check_recovery()
+        verification = VerificationFixture(Path(tmp) / "verification", args.binary)
+        async with await asyncio.start_server(verification.handle, "127.0.0.1", 0) as server:
+            verification.configure(server.sockets[0].getsockname()[1])
+            await verification.check_verification()
         if args.previous:
             upgrade = Fixture(Path(tmp) / "migration", args.binary)
             async with await asyncio.start_server(upgrade.handle, "127.0.0.1", 0) as server:
