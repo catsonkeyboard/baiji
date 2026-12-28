@@ -10,6 +10,8 @@ pub struct CliOptions {
     /// Only explicitly opted-in one-shot requests can expand local paths.
     pub refs: bool,
     pub preview_refs: bool,
+    pub auto_refs: bool,
+    pub index: Option<baiji_app::knowledge::Request>,
     pub images: Vec<String>,
     pub verify: bool,
     pub verify_plan: bool,
@@ -60,6 +62,10 @@ baiji — 终端 AI coding agent
                                附加项目文件、指定行或目录清单，仅本次运行有效
   baiji -e \"分析 @git:diff\" --preview-refs
                                离线预览引用，也支持 @git:staged、@git:last，不创建会话
+  baiji index [status|build|rebuild|overview] [--json]
+                               本地代码索引、增量更新和架构概览
+  baiji index <search|related|flow|task> <关键词或符号> [--json]
+                               查询定义、跨文件关联、调用链或任务候选
   baiji --verify-plan          只读列出本项目验证命令，不加载模型
   baiji -e \"<消息>\" --verify   任务结束后执行验证，报告输出至 stderr
   baiji --continue             继续当前项目最近一次有对话的会话（可配合 -e）
@@ -94,6 +100,7 @@ baiji — 终端 AI coding agent
       --json           -e 输出唯一 JSON 结果，也支持 --doctor、--sessions 和 session summary
       --stream-json    -e 逐行输出 JSON 事件，最后一条 result 为准
       --output <文件>   -e 保存最终回答或 JSON 结果，不覆盖已有文件
+      --auto-refs          按 -e 任务选择代码，可用 --preview-refs 先预览
       --image <路径>    -e 附加工作区图片，可重复指定 8 次。配合 --preview-refs 离线预览
       --route <任务>    仅本次 -e 选择 chat、coding 或 architecture 路由
       --model <模型名>  仅覆盖本次 -e 的模型，不修改配置
@@ -138,6 +145,7 @@ const FLAGS: &[&str] = &[
     "--verify-plan",
     "--plan",
     "--refs",
+    "--auto-refs",
     "--preview-refs",
     "--image",
     "--route",
@@ -203,7 +211,7 @@ fn session(args: &[String]) -> Result<SessionCommand, String> {
 pub fn execution_format(args: &[String]) -> (bool, bool) {
     if args
         .first()
-        .is_some_and(|s| matches!(s.as_str(), "init" | "serve" | "session"))
+        .is_some_and(|s| matches!(s.as_str(), "init" | "serve" | "session" | "index"))
     {
         return (false, false);
     }
@@ -229,10 +237,28 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
     if let Some((subcommand, tail)) = args
         .split_first()
-        .filter(|(s, _)| matches!(s.as_str(), "session" | "serve" | "init"))
+        .filter(|(s, _)| matches!(s.as_str(), "session" | "serve" | "init" | "index"))
     {
         if tail == ["--help"] || tail == ["-h"] {
             opts.help = true;
+        } else if subcommand == "index" {
+            let (args, json) = tail
+                .strip_suffix(&["--json".to_owned()])
+                .map_or((tail, false), |rest| (rest, true));
+            if args
+                .iter()
+                .any(|s| s.starts_with('-') || s.trim().is_empty())
+            {
+                return Err("index 只接受操作、查询及末尾的 --json".into());
+            }
+            let raw = if args.is_empty() {
+                "status".into()
+            } else {
+                args.join(" ")
+            };
+            let usage = "用法 baiji index [status|build|refresh|rebuild|overview|search|related|flow|task] [关键词] [--json]";
+            opts.index = Some(baiji_app::knowledge::Request::parse(&raw).map_err(|_| usage)?);
+            opts.json = json;
         } else if subcommand == "session" {
             opts.session_command = Some(session(tail)?);
         } else if !tail.is_empty() {
@@ -281,6 +307,7 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                 opts.images.push(value()?);
             }
             "--refs" => opts.refs = true,
+            "--auto-refs" => opts.auto_refs = true,
             "--preview-refs" => opts.preview_refs = true,
             "--sessions" => opts.list_sessions = true,
             "--continue" => opts.resume_latest = true,
@@ -309,7 +336,7 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                 opts.model = Some(id);
             }
             _ if name.starts_with('-') => return Err(unknown(name, FLAGS)),
-            _ => return Err(unknown(name, &["session", "init", "serve"])),
+            _ => return Err(unknown(name, &["session", "init", "serve", "index"])),
         }
     }
 
@@ -325,7 +352,14 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
             "--sessions",
             &["--json", "--search", "--favorites", "--archived"],
         ),
-        ("--preview-refs", &["--exec", "--image"]),
+        (
+            "--preview-refs",
+            if opts.auto_refs {
+                &["--exec", "--image", "--auto-refs", "--refs"][..]
+            } else {
+                &["--exec", "--image"][..]
+            },
+        ),
     ] {
         if seen.contains(mode)
             && let Some(other) = seen
@@ -360,6 +394,7 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
             "--yes",
             "--verify",
             "--refs",
+            "--auto-refs",
             "--preview-refs",
             "--continue-until-done",
         ] {
@@ -385,6 +420,7 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
             || opts.plan
             || opts.refs
             || !opts.images.is_empty()
+            || opts.auto_refs
             || opts.preview_refs)
     {
         return Err("请用 --continue -e /continue 或 --session <id> -e /continue 继续已有任务，不能与计划模式或引用选项合用".into());

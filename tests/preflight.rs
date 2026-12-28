@@ -547,3 +547,74 @@ fn absent_vision_model_rejected_before_provider_and_session() {
     assert_eq!(result["error"]["code"], "vision_model");
     assert!(!env.root().join("sessions").exists());
 }
+
+#[test]
+fn offline_index_and_auto_references_are_isolated_and_check_visibility() {
+    let env = Sandbox::new();
+    let work = env.work.path();
+    fs::write(
+        work.join("invoice flow.rs"),
+        "fn issue_invoice() -> u8 {\n  37\n}\nfn secret(){ /* BODY-CANARY */ }\n",
+    )
+    .unwrap();
+    fs::write(work.join("notes.txt"), "manual note").unwrap();
+    let json = |args: &[&str]| {
+        serde_json::from_slice::<serde_json::Value>(&env.run(args, 0).stdout).unwrap()
+    };
+    assert_eq!(
+        json(&["index", "status", "--json"])["stats"]["persisted"],
+        false
+    );
+    assert_eq!(
+        json(&["index", "search", "issue_invoice", "--json"])["hits"][0]["anchor"]["end"],
+        3
+    );
+    assert!(!env.root().exists());
+    assert_eq!(json(&["index", "build", "--json"])["stats"]["added"], 1);
+    let preview = json(&[
+        "--auto-refs",
+        "--preview-refs",
+        "-e",
+        "inspect issue_invoice",
+    ]);
+    assert_eq!(preview[0]["path"], "invoice flow.rs");
+    assert!(preview[0]["content"].as_str().unwrap().contains("37"));
+    assert!(!preview.to_string().contains("BODY-CANARY"));
+    let both = json(&[
+        "--refs",
+        "--preview-refs",
+        "--auto-refs",
+        "-e",
+        "inspect issue_invoice @notes.txt",
+    ]);
+    assert_eq!(both[0]["content"], "manual note");
+    assert_eq!(both[1]["path"], "invoice flow.rs");
+    fs::write(work.join(".ignore"), "invoice flow.rs\n").unwrap();
+    let refreshed = json(&["index", "refresh", "--json"]);
+    assert_eq!(refreshed["stats"]["removed"], 1);
+    let none = env.run(&["--auto-refs", "--json", "-e", "issue_invoice"], 1);
+    let result: serde_json::Value = serde_json::from_slice(&none.stdout).unwrap();
+    assert_eq!(result["error"]["code"], "references");
+    assert!(!env.root().join("sessions").exists());
+    assert!(!env.root().join("config.json").exists());
+    assert!(!env.root().join("logs").exists());
+}
+
+#[test]
+fn invalid_index_and_automatic_selection_arguments_are_rejected_before_setup() {
+    let env = Sandbox::new();
+    for args in [
+        &["index", "unknown"][..],
+        &["index", "task"],
+        &["index", "search", "--json"],
+        &["index", "overview", "extra"],
+        &["index", "rebuild", "--yes"],
+        &["index", "build", "--json", "--json"],
+        &["--auto-refs"],
+        &["--auto-refs", "--session", "abc", "-e", "/continue"],
+        &["--auto-refs", "-e", "x", "--auto-refs"],
+    ] {
+        env.run(args, 1);
+    }
+    assert!(!env.root().exists());
+}

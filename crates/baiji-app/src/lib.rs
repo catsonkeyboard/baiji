@@ -3,6 +3,7 @@ mod assemble;
 pub mod config;
 mod config_file;
 pub mod git;
+pub mod knowledge;
 pub mod memory;
 pub mod models;
 pub mod preferences;

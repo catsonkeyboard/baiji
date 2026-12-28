@@ -182,11 +182,29 @@ impl Selection {
     }
 
     pub fn prepare(&self, root: &Path, text: &str) -> Result<References> {
+        self.prepare_with_suggestions(root, text, &[])
+    }
+
+    pub(crate) fn prepare_with_suggestions(
+        &self,
+        root: &Path,
+        text: &str,
+        suggestions: &[String],
+    ) -> Result<References> {
         let env = workspace(root)?;
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         let mut remaining = MAX_TOTAL;
-        for token in tokens(text).chain(self.pins.iter().flat_map(|s| tokens(s))) {
+        let explicit = tokens(text).chain(self.pins.iter().flat_map(|s| tokens(s)));
+        for (token, optional) in explicit.map(|t| (t, false)).chain(
+            suggestions
+                .iter()
+                .flat_map(|s| tokens(s))
+                .map(|t| (t, true)),
+        ) {
+            if optional && (remaining == 0 || items.len() >= MAX_ITEMS) {
+                break;
+            }
             ensure!(token.closed, "missing closing quote after @");
             let raw = token.path;
             if raw.is_empty() && token.suffix.is_empty() {

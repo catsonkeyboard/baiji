@@ -61,6 +61,29 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
         return Ok(ExitCode::SUCCESS);
     }
 
+    if let Some(request) = options.index.take() {
+        let home = AppConfig::default_path()?
+            .parent()
+            .context("missing data directory")?
+            .to_owned();
+        let root = std::env::current_dir()?;
+        let report = tokio::task::spawn_blocking(move || {
+            baiji_app::knowledge::query(
+                &root,
+                &home,
+                &Default::default(),
+                &request,
+                &Default::default(),
+            )
+        })
+        .await??;
+        if options.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("{}", report.render());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if options.verify_plan {
         let root = std::env::current_dir()?;
         let plan =
@@ -95,18 +118,35 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
         .await??
     };
     output.stage = "references";
-    let references = if options.refs || options.preview_refs {
+    let references = if options.refs || options.preview_refs || options.auto_refs {
         let input = options.exec.as_deref().context("missing -e prompt")?;
+        let root = std::env::current_dir()?;
+        let refs = if options.auto_refs {
+            let home = AppConfig::default_path()?
+                .parent()
+                .context("missing data directory")?
+                .to_owned();
+            let text = input.to_owned();
+            let explicit = options.refs;
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    baiji_app::knowledge::for_task(&root, &home, &text, explicit)
+                })
+                .await??,
+            )
+        } else if options.refs || images.is_empty() || baiji_app::references::has_references(input)
+        {
+            Some(baiji_app::references::prepare(&root, input)?)
+        } else {
+            None
+        };
         if options.preview_refs {
-            let mut items = if images.is_empty() || baiji_app::references::has_references(input) {
-                baiji_app::references::prepare(&std::env::current_dir()?, input)?
-                    .items()
-                    .iter()
-                    .map(serde_json::to_value)
-                    .collect::<serde_json::Result<Vec<_>>>()?
-            } else {
-                Vec::new()
-            };
+            let mut items = refs
+                .as_ref()
+                .map_or(&[][..], |r| r.items())
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<serde_json::Result<Vec<_>>>()?;
             for info in images.metadata() {
                 let mut value = serde_json::to_value(info)?;
                 value["kind"] = serde_json::json!("image");
@@ -115,7 +155,7 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
             println!("{}", serde_json::to_string_pretty(&items)?);
             return Ok(ExitCode::SUCCESS);
         }
-        let refs = baiji_app::references::prepare(&std::env::current_dir()?, input)?;
+        let refs = refs.context("missing references")?;
         let omitted: usize = refs.items().iter().map(|item| item.omitted).sum();
         if omitted > 0 {
             eprintln!(
