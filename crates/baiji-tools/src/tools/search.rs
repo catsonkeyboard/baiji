@@ -54,7 +54,11 @@ impl SearchCache {
         for entry in entries {
             let file = previous
                 .remove(&entry.path)
-                .filter(|file| Arc::ptr_eq(&file.entry, &entry))
+                .filter(|file| {
+                    Arc::ptr_eq(&file.entry, &entry)
+                        || (file.entry.symbols == entry.symbols
+                            && file.entry.imports == entry.imports)
+                })
                 .unwrap_or_else(|| {
                     Arc::new(IndexedFile {
                         entry,
@@ -73,6 +77,7 @@ impl SearchCache {
 }
 
 struct Doc {
+    id: usize,
     anchor: String,
     text: String,
     len: usize,
@@ -91,6 +96,7 @@ impl FileDocs {
         let id = self.docs.len();
         self.tokens += tokens.len();
         self.docs.push(Doc {
+            id,
             anchor,
             text,
             len: tokens.len(),
@@ -215,6 +221,27 @@ fn bm25_rank<'a>(query: &[String], files: &[&'a FileDocs], top_k: usize) -> Vec<
     scored
 }
 
+/// Rank structural names without indexing source text or prompt content.
+pub(crate) fn rank_names<'a>(
+    query: &str,
+    names: impl Iterator<Item = &'a str>,
+    limit: usize,
+) -> Vec<(usize, f64)> {
+    let mut terms = tokenize(query);
+    terms.truncate(64);
+    if terms.is_empty() {
+        return vec![];
+    }
+    let mut docs = FileDocs::default();
+    for name in names {
+        docs.push(String::new(), String::new(), tokenize(name));
+    }
+    bm25_rank(&terms, &[&docs], limit)
+        .into_iter()
+        .map(|(score, doc)| (doc.id, score))
+        .collect()
+}
+
 fn symbol_display(symbol: &Symbol) -> String {
     if symbol.name.is_empty() {
         symbol.signature.clone()
@@ -238,13 +265,14 @@ impl AgentTool for SearchTool {
         "Keyword search over the project's symbol index (BM25-ranked, no exact regex needed). \
          Returns symbol anchors like 'src/foo.rs:L12-40' with the declaration line — \
          read the spans with offset/limit. Use grep for exact pattern matching; \
-         use this to find relevant code by keywords."
+         use this to find relevant code by keywords. At the project root mode=related shows incoming and outgoing edges, mode=flow traces possible calls, mode=task recommends spans, and mode=overview shows architecture. These are static hints."
     }
 
     fn parameters(&self) -> Value {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "mode":{"type":"string","enum":["symbols","related","flow","task","overview"]},
                 "query": {"type": "string", "description": "Space-separated keywords (identifiers are split on camelCase/snake_case)"},
                 "path": {"type": "string", "description": "Directory to index (default '.')"},
                 "limit": {"type": "integer", "description": "Max results (default 20)"}
@@ -266,6 +294,32 @@ impl AgentTool for SearchTool {
         };
 
         let env = self.env.clone();
+        if let Some(mode) = args["mode"].as_str().filter(|m| *m != "symbols") {
+            use crate::knowledge::{Action, Knowledge, Request};
+            let Some(action @ (Action::Related | Action::Flow | Action::Task | Action::Overview)) =
+                Action::parse(mode)
+            else {
+                return Ok(ToolOutput::err("invalid search mode"));
+            };
+            if root.canonicalize().ok() != env.workdir.canonicalize().ok() {
+                return Ok(ToolOutput::err("use project root for relationship queries"));
+            }
+            let Ok(request) = Request::new(action, if action.query() { query } else { "" }) else {
+                return Ok(ToolOutput::err("invalid query"));
+            };
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _guard = cancel.clone().drop_guard();
+            return Ok(
+                match tokio::task::spawn_blocking(move || {
+                    Knowledge::query(&env, &request, &[], &cancel)
+                })
+                .await
+                {
+                    Ok(Ok(report)) => ToolOutput::ok(self.env.truncate_output(&report.render())),
+                    _ => ToolOutput::err("project index unavailable"),
+                },
+            );
+        }
         let cache = self.cache.clone();
         let query_text = query.to_string();
         let (lines, matched, total_symbols, truncated) = tokio::task::spawn_blocking(move || {
@@ -288,7 +342,7 @@ impl AgentTool for SearchTool {
         .map_err(|e| anyhow::anyhow!("search task failed: {e}"))?;
 
         let partial = if truncated {
-            " — INDEX INCOMPLETE: file limit reached, narrow 'path'"
+            " — INDEX INCOMPLETE: safety limit reached, narrow 'path'"
         } else {
             ""
         };

@@ -90,7 +90,7 @@ impl AgentTool for ImportsTool {
                             lines
                         }
                         None => vec![format!(
-                            "'{target}' is not an indexed file (supported: rs/py/js/ts/go)"
+                            "'{target}' is not an indexed file (supported: rs/py/js/ts/go/java)"
                         )],
                     }
                 }

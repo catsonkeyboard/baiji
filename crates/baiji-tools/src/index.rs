@@ -38,7 +38,7 @@ impl Default for CodeIndex {
 }
 
 /// 最多索引的文件数
-const MAX_FILES: usize = 2000;
+pub(crate) const MAX_FILES: usize = 2000;
 
 impl CodeIndex {
     /// 扫描构建索引（同步 IO，调用方放 spawn_blocking）
@@ -56,6 +56,9 @@ impl CodeIndex {
 
     /// 保持遍历、忽略规则和访问策略实时生效，只共享已通过本次检查的文件内容。
     pub(crate) fn snapshot(root: &Path, env: &ExecutionEnv) -> CodeIndex<Arc<FileEntry>> {
+        if let Some(book) = crate::knowledge::cached(root, env) {
+            return book.into_code_index(root);
+        }
         let mut index = CodeIndex {
             entries: Vec::new(),
             truncated: false,
@@ -102,7 +105,9 @@ impl<T: Borrow<FileEntry>> CodeIndex<T> {
     }
 }
 
-const SOURCE_EXTENSIONS: &[&str] = &[".rs", ".py", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".go"];
+const SOURCE_EXTENSIONS: &[&str] = &[
+    ".rs", ".py", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".go", ".java",
+];
 
 fn has_source_extension(target: &str) -> bool {
     SOURCE_EXTENSIONS.iter().any(|ext| target.ends_with(ext))
@@ -178,7 +183,7 @@ const PARSE_CACHE_MAX: usize = 20_000;
 
 fn index_file(path: &Path, env: &ExecutionEnv) -> Option<Arc<FileEntry>> {
     let lang = signatures::Lang::detect(path)?;
-    let meta = path.metadata().ok()?;
+    let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > env.max_file_size {
         return None;
     }
@@ -216,11 +221,24 @@ pub fn extract_imports(content: &str, lang: Option<signatures::Lang>) -> Vec<Str
         let t = line.trim();
         let target = match lang {
             Some(signatures::Lang::Rust) => {
+                let t = t
+                    .strip_prefix("pub ")
+                    .or_else(|| t.strip_prefix("pub(crate) "))
+                    .unwrap_or(t);
+                if let Some(name) = t.strip_prefix("mod ").and_then(|s| s.strip_suffix(';')) {
+                    if imports.len() < 100 {
+                        imports.push(name.to_owned());
+                    }
+                    continue;
+                }
                 if !t.starts_with("use ") {
                     continue;
                 }
                 // `use a::b::{c, d};` → a::b
                 let body = t
+                    .split(';')
+                    .next()
+                    .unwrap_or(t)
                     .trim_start_matches("use ")
                     .trim_end_matches(';')
                     .split('{')
@@ -239,7 +257,14 @@ pub fn extract_imports(content: &str, lang: Option<signatures::Lang>) -> Vec<Str
                         .trim()
                         .to_string()
                 } else if let Some(rest) = t.strip_prefix("import ") {
-                    rest.split(',').next().unwrap_or("").trim().to_string()
+                    for name in rest.split('#').next().unwrap_or_default().split(',') {
+                        if let Some(module) = name.split_whitespace().next()
+                            && imports.len() < 100
+                        {
+                            imports.push(module.into());
+                        }
+                    }
+                    continue;
                 } else {
                     continue;
                 }
@@ -247,26 +272,43 @@ pub fn extract_imports(content: &str, lang: Option<signatures::Lang>) -> Vec<Str
             Some(signatures::Lang::JavaScript)
             | Some(signatures::Lang::TypeScript)
             | Some(signatures::Lang::TypeScriptTsx) => {
-                if let Some(rest) = t.strip_prefix("} from ") {
-                    // 多行 import { a,\n b\n} from './y' 的收尾行
-                    rest.trim_matches(['\'', '"', ';', ' ']).to_string()
-                } else if t.starts_with("import ") {
-                    // import x from './y' | import './y'
-                    if let Some(pos) = t.find(" from ") {
-                        t[pos + 6..].trim_matches(['\'', '"', ';', ' ']).to_string()
-                    } else if !t.contains(['\'', '"']) {
-                        // 多行 import 的起始行（`import {`）：目标在收尾行
+                let source = if let Some(body) = t.strip_prefix("import ") {
+                    body.split_once(" from ").map_or(body, |(_, v)| v)
+                } else if t.starts_with("export ") || t.starts_with("} from ") {
+                    let Some((_, v)) = t.split_once(" from ") else {
                         continue;
-                    } else {
-                        t.trim_start_matches("import ")
-                            .trim_matches(['\'', '"', ';', ' '])
-                            .to_string()
-                    }
-                } else if let Some(rest) = t.strip_prefix("export * from ") {
-                    rest.trim_matches(['\'', '"', ';', ' ']).to_string()
+                    };
+                    v
+                } else if (t.starts_with("const ")
+                    || t.starts_with("let ")
+                    || t.starts_with("var "))
+                    && let Some((_, rhs)) = t.split_once('=')
+                    && let Some(v) = rhs.trim().strip_prefix("require(")
+                {
+                    v
                 } else {
                     continue;
-                }
+                };
+                let source = source.trim();
+                let Some(quote @ ('\'' | '"')) = source.chars().next() else {
+                    continue;
+                };
+                let Some((path, _)) = source[1..].split_once(quote) else {
+                    continue;
+                };
+                path.to_owned()
+            }
+            Some(signatures::Lang::Java) => {
+                let Some(rest) = t.strip_prefix("import ") else {
+                    continue;
+                };
+                rest.strip_prefix("static ")
+                    .unwrap_or(rest)
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
             }
             Some(signatures::Lang::Go) => {
                 // import 块：`import (` … `)`，块内每行是 [别名] "路径"
@@ -370,7 +412,10 @@ mod tests {
     fn test_extract_imports_python_js_go() {
         let py = "from .utils import helper\nimport os, sys\n";
         let imports = extract_imports(py, Some(signatures::Lang::Python));
-        assert_eq!(imports, vec![".utils".to_string(), "os".to_string()]);
+        assert_eq!(
+            imports,
+            vec![".utils".to_string(), "os".to_string(), "sys".to_string()]
+        );
 
         let js = "import React from 'react';\nimport './styles.css';\nexport * from './lib';\n";
         let imports = extract_imports(js, Some(signatures::Lang::JavaScript));

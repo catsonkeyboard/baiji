@@ -1,6 +1,6 @@
 //! 符号大纲提取（tree-sitter AST 优先，正则回退）
 //!
-//! 五种语言（Rust / Python / JavaScript / TypeScript / Go）用 AST
+//! 六种语言（Rust / Python / JavaScript / TypeScript / Go / Java）用 AST
 //! 提取精确符号与**行区间**（lean-ctx signatures 的 span 语义）：
 //! `fn parse  L120-180`——LLM 可直接按区间 `read offset=120 limit=61`。
 //! 其它语言回退到正则声明行匹配（仅行号，无区间）。
@@ -8,7 +8,7 @@
 use serde_json::Value;
 
 /// 一个符号
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Symbol {
     pub name: String,
     /// fn / struct / enum / trait / impl / mod / class / interface / type / method …
@@ -18,6 +18,7 @@ pub struct Symbol {
     /// 1-based 结束行（含）
     pub line_end: usize,
     /// 展示行（声明首行，截断到 120 字符）
+    #[serde(skip)]
     pub signature: String,
 }
 
@@ -30,6 +31,7 @@ pub enum Lang {
     TypeScript,
     TypeScriptTsx,
     Go,
+    Java,
 }
 
 impl Lang {
@@ -42,6 +44,7 @@ impl Lang {
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
             "tsx" => Some(Self::TypeScriptTsx),
             "go" => Some(Self::Go),
+            "java" => Some(Self::Java),
             _ => None,
         }
     }
@@ -68,6 +71,20 @@ pub fn outline(content: &str, lang: Option<Lang>) -> Vec<Symbol> {
 const MAX_SYMBOLS: usize = 500;
 
 fn ast_outline(content: &str, lang: Lang) -> Vec<Symbol> {
+    analyze(content, lang, false).0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Use {
+    pub owner: Option<usize>,
+    pub name: String,
+    pub line: usize,
+    pub call: bool,
+    /// Last lexical receiver segment (never a full expression or literal).
+    pub qualifier: Option<String>,
+}
+
+pub(crate) fn analyze(content: &str, lang: Lang, collect: bool) -> (Vec<Symbol>, Vec<Use>) {
     let mut parser = tree_sitter::Parser::new();
     let language: tree_sitter::Language = match lang {
         Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
@@ -76,34 +93,28 @@ fn ast_outline(content: &str, lang: Lang) -> Vec<Symbol> {
         Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         Lang::TypeScriptTsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         Lang::Go => tree_sitter_go::LANGUAGE.into(),
+        Lang::Java => tree_sitter_java::LANGUAGE.into(),
     };
     if parser.set_language(&language).is_err() {
-        return regex_outline(content);
+        return (regex_outline(content), vec![]);
     }
     let Some(tree) = parser.parse(content, None) else {
-        return regex_outline(content);
+        return (regex_outline(content), vec![]);
     };
 
     let mut symbols = Vec::new();
-    walk_symbols(&mut tree.root_node().walk(), content, lang, &mut symbols);
-    symbols
-}
-
-/// 深度优先遍历，收集命中 kind 表的节点（含 impl/class 内部成员）
-fn walk_symbols(
-    cursor: &mut tree_sitter::TreeCursor,
-    content: &str,
-    lang: Lang,
-    out: &mut Vec<Symbol>,
-) {
+    let mut uses = Vec::new();
+    let mut cursor = tree.root_node().walk();
+    // Iterative traversal keeps deeply nested input off the process stack.
+    let mut parents = Vec::new();
+    let mut owner = None;
     loop {
-        if out.len() >= MAX_SYMBOLS {
-            return;
-        }
         let node = cursor.node();
-        if let Some((kind, name)) = symbol_of(node, lang, content) {
-            let line_start = node.start_position().row + 1; // 0-based → 1-based
-            let line_end = node.end_position().row + 1;
+        let start = node.start_position().row + 1;
+        let previous = owner;
+        if symbols.len() < MAX_SYMBOLS
+            && let Some((kind, name)) = symbol_of(node, lang, content)
+        {
             let signature = content[node.start_byte()..node.end_byte()]
                 .lines()
                 .next()
@@ -112,22 +123,97 @@ fn walk_symbols(
                 .chars()
                 .take(120)
                 .collect();
-            out.push(Symbol {
+            owner = Some(symbols.len());
+            symbols.push(Symbol {
                 name,
-                kind: kind.to_string(),
-                line_start,
-                line_end,
+                kind: kind.into(),
+                line_start: start,
+                line_end: node.end_position().row + 1,
                 signature,
             });
+        } else if collect
+            && uses.len() < MAX_USES
+            && let Some((name, call)) = reference(node, content)
+        {
+            uses.push(Use {
+                owner,
+                name,
+                line: start,
+                call,
+                qualifier: if call { qualifier(node, content) } else { None },
+            });
         }
-        if cursor.goto_first_child() {
-            walk_symbols(cursor, content, lang, out);
-            cursor.goto_parent();
-        }
-        if !cursor.goto_next_sibling() {
+        if symbols.len() >= MAX_SYMBOLS {
             break;
         }
+        if cursor.goto_first_child() {
+            parents.push(previous);
+            continue;
+        }
+        owner = previous;
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                if symbols.is_empty() {
+                    symbols = regex_outline(content);
+                }
+                return (symbols, uses);
+            }
+            owner = parents.pop().unwrap_or(None);
+        }
     }
+    (symbols, uses)
+}
+pub(crate) const MAX_USES: usize = 4096;
+
+fn qualifier(node: tree_sitter::Node, content: &str) -> Option<String> {
+    let expr = node.child_by_field_name("function").unwrap_or(node);
+    let receiver = ["object", "path", "operand", "value"]
+        .into_iter()
+        .find_map(|field| expr.child_by_field_name(field))?;
+    let receiver = receiver.utf8_text(content.as_bytes()).ok()?;
+    // Never index string literals, expressions or arbitrary receiver data.
+    let part = receiver.rsplit(['.', ':']).next().unwrap_or("");
+    Some(
+        if part.len() <= 100 && part.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            part.to_owned()
+        } else {
+            String::new()
+        },
+    )
+}
+
+fn reference(node: tree_sitter::Node, content: &str) -> Option<(String, bool)> {
+    let (mut name, call) = match node.kind() {
+        "call_expression" | "call" => (node.child_by_field_name("function")?, true),
+        "method_invocation" => (node.child_by_field_name("name")?, true),
+        "new_expression" => (node.child_by_field_name("constructor")?, true),
+        "object_creation_expression" => (node.child_by_field_name("type")?, false),
+        "type_identifier" => {
+            if node.parent().and_then(|p| p.child_by_field_name("name")) == Some(node) {
+                return None;
+            }
+            (node, false)
+        }
+        _ => return None,
+    };
+    for _ in 0..6 {
+        if matches!(
+            name.kind(),
+            "identifier" | "type_identifier" | "property_identifier" | "field_identifier"
+        ) {
+            break;
+        }
+        name = ["name", "property", "field", "attribute", "function", "type"]
+            .into_iter()
+            .find_map(|field| name.child_by_field_name(field))?;
+    }
+    let name = name.utf8_text(content.as_bytes()).ok()?;
+    (name.len() <= 160
+        && !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')))
+    .then(|| (name.into(), call))
 }
 
 /// 判定节点是否为目标符号；返回 (kind, name)
@@ -144,7 +230,7 @@ fn symbol_of(node: tree_sitter::Node, lang: Lang, content: &str) -> Option<(&'st
 
     match lang {
         Lang::Rust => match kind {
-            "function_item" => take("fn"),
+            "function_item" | "function_signature_item" => take("fn"),
             "struct_item" => take("struct"),
             "enum_item" => take("enum"),
             "trait_item" => take("trait"),
@@ -169,9 +255,23 @@ fn symbol_of(node: tree_sitter::Node, lang: Lang, content: &str) -> Option<(&'st
         Lang::JavaScript | Lang::TypeScript | Lang::TypeScriptTsx => match kind {
             "function_declaration" => take("fn"),
             "class_declaration" | "abstract_class_declaration" => take("class"),
-            "method_definition" => take("method"),
+            "method_definition" | "method_signature" => take("method"),
+            "variable_declarator"
+                if node.child_by_field_name("value").is_some_and(|v| {
+                    matches!(v.kind(), "arrow_function" | "function_expression")
+                }) =>
+            {
+                take("fn")
+            }
             "interface_declaration" => take("interface"),
             "type_alias_declaration" => take("type"),
+            _ => None,
+        },
+        Lang::Java => match kind {
+            "class_declaration" | "record_declaration" => take("class"),
+            "interface_declaration" | "annotation_type_declaration" => take("interface"),
+            "enum_declaration" => take("enum"),
+            "method_declaration" | "constructor_declaration" => take("method"),
             _ => None,
         },
         Lang::Go => match kind {

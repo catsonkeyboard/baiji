@@ -51,6 +51,7 @@ tree-sitter-python = "0.23"
 tree-sitter-javascript = "0.23"
 tree-sitter-typescript = "0.23"
 tree-sitter-go = "0.23"
+tree-sitter-java = "0.23.5"
 time = { version = "0.3.47", features = ["formatting", "parsing", "local-offset", "macros"] }
 ratatui = "0.30"
 crossterm = "0.29"

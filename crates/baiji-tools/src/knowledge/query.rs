@@ -1,0 +1,427 @@
+use super::*;
+use graph::Node;
+use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Status,
+    Build,
+    Rebuild,
+    Overview,
+    Search,
+    Related,
+    Flow,
+    Task,
+}
+impl Action {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "status" => Self::Status,
+            "build" | "refresh" => Self::Build,
+            "rebuild" => Self::Rebuild,
+            "overview" => Self::Overview,
+            "search" => Self::Search,
+            "related" => Self::Related,
+            "flow" => Self::Flow,
+            "task" => Self::Task,
+            _ => return None,
+        })
+    }
+    pub fn query(self) -> bool {
+        matches!(self, Self::Search | Self::Related | Self::Flow | Self::Task)
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub action: Action,
+    pub query: String,
+}
+impl Request {
+    pub fn new(action: Action, query: &str) -> Result<Self> {
+        let text = query.trim();
+        ensure!(
+            text.len() <= 8192 && action.query() != text.is_empty(),
+            "unexpected or missing index query"
+        );
+        Ok(Self {
+            action,
+            query: text.into(),
+        })
+    }
+    pub fn parse(args: &str) -> Result<Self> {
+        let (name, q) = args
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((args.trim(), ""));
+        let action = Action::parse(name).ok_or_else(|| anyhow::anyhow!("unknown index action"))?;
+        Self::new(action, q)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Hit {
+    pub anchor: Anchor,
+    pub reason: &'static str,
+    pub score: f64,
+}
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub action: Action,
+    pub stats: Stats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overview: Option<Overview>,
+    pub hits: Vec<Hit>,
+    pub links: Vec<Link>,
+    pub flows: Vec<Vec<Anchor>>,
+    pub more: bool,
+}
+
+impl Anchor {
+    pub fn label(&self) -> String {
+        if self.symbol.is_empty() {
+            return self.path.clone();
+        }
+        format!(
+            "{}:{}-{}  {} {}",
+            self.path, self.start, self.end, self.kind, self.symbol
+        )
+    }
+}
+impl Report {
+    pub(super) fn empty(action: Action) -> Self {
+        Self {
+            action,
+            stats: Stats::default(),
+            overview: None,
+            hits: vec![],
+            links: vec![],
+            flows: vec![],
+            more: false,
+        }
+    }
+    pub fn render(&self) -> String {
+        let s = &self.stats;
+        let mut out = format!(
+            "{} files · {} symbols · {} edges · {}\nparsed {} · reused {} · added {} · changed {} · removed {} · skipped {}",
+            s.files,
+            s.symbols,
+            s.edges,
+            if s.persisted {
+                "persistent"
+            } else {
+                "in memory"
+            },
+            s.parsed,
+            s.reused,
+            s.added,
+            s.changed,
+            s.removed,
+            s.skipped
+        );
+        if s.flow_warnings > 0 {
+            let _ = write!(
+                out,
+                "\nUnresolved project flow entries: {}",
+                s.flow_warnings
+            );
+        }
+        if s.truncated {
+            out.push_str("\nINDEX INCOMPLETE: safety limit reached");
+        }
+        if s.recovered {
+            out.push_str("\nInvalid or outdated snapshot rebuilt");
+        }
+        if self.action == Action::Status && !s.persisted {
+            out.push_str("\nNo saved index. Run baiji index build to enable persistence.");
+        }
+        let mut flows = &self.flows;
+        if let Some(overview) = &self.overview {
+            let _ = write!(out, "\nLanguages  {:?}", overview.languages);
+            let _ = write!(out, "\nDeclarations  {:?}", overview.declarations);
+            for (name, entry) in &overview.entries {
+                let _ = write!(out, "\n{name} → {}", entry.label());
+            }
+            for module in overview.modules.iter().take(40) {
+                let _ = write!(
+                    out,
+                    "\n{}  ({} files, {} symbols) → {}",
+                    module.path,
+                    module.files,
+                    module.symbols,
+                    module
+                        .dependencies
+                        .iter()
+                        .take(10)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            flows = &overview.flows;
+        }
+        for (i, hit) in self.hits.iter().enumerate() {
+            let _ = write!(out, "\n{}  {}  [{}]", i + 1, hit.anchor.label(), hit.reason);
+        }
+        for edge in &self.links {
+            let _ = write!(
+                out,
+                "\n{}  {}{} → {}",
+                edge.kind,
+                edge.from.label(),
+                if edge.line > 0 {
+                    format!(" (L{})", edge.line)
+                } else {
+                    String::new()
+                },
+                edge.to.label()
+            );
+        }
+        for flow in flows {
+            let _ = write!(
+                out,
+                "\nPossible flow  {}",
+                flow.iter()
+                    .map(Anchor::label)
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            );
+        }
+        if self.action.query() && self.hits.is_empty() {
+            out.push_str("\nNo matching code");
+        }
+        if self.more {
+            out.push_str("\nMore results available. Narrow the query.");
+        }
+        out
+    }
+}
+
+impl Knowledge {
+    fn rank(&self, q: &str) -> Vec<(Node, f64)> {
+        let query = q.trim_matches('"').to_lowercase();
+        if query.is_empty() {
+            return vec![];
+        }
+        if let Some((file, line)) = q.rsplit_once("#L")
+            && let Ok(start) = line.parse::<usize>()
+        {
+            let mut exact = Vec::new();
+            for (i, unit) in self
+                .units
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| u.path == file)
+            {
+                for (j, s) in unit
+                    .symbols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.line_start == start)
+                {
+                    exact.push((
+                        Node(i, Some(j)),
+                        if matches!(s.kind.as_str(), "fn" | "method" | "def") {
+                            1100.0
+                        } else {
+                            1000.0
+                        },
+                    ));
+                }
+            }
+            exact.sort_by_key(|(_, s)| std::cmp::Reverse(*s as usize));
+            return exact;
+        }
+        let mut docs = Vec::new();
+        let mut boost = Vec::new();
+        for (i, u) in self.units.iter().enumerate() {
+            let path = u.path.to_lowercase();
+            if path == query {
+                return vec![(Node(i, None), 1000.0)];
+            }
+            docs.push((Node(i, None), u.path.as_str()));
+            if path.contains(&query) {
+                boost.push((Node(i, None), 12.0));
+            }
+            for (j, s) in u.symbols.iter().enumerate() {
+                if s.name.is_empty() {
+                    continue;
+                }
+                let node = Node(i, Some(j));
+                docs.push((node, &s.name));
+                let name = s.name.to_lowercase();
+                if name == query {
+                    boost.push((
+                        node,
+                        if matches!(s.kind.as_str(), "impl" | "mod") {
+                            800.0
+                        } else {
+                            1000.0
+                        },
+                    ));
+                } else if name.contains(&query) {
+                    boost.push((node, 30.0));
+                } else if name.chars().count() >= 3 && query.contains(&name) {
+                    boost.push((node, 25.0));
+                }
+            }
+        }
+        let mut scores = BTreeMap::<Node, f64>::new();
+        for (i, score) in
+            crate::tools::search::rank_names(q, docs.iter().map(|(_, text)| *text), 256)
+        {
+            scores.insert(docs[i].0, score);
+        }
+        for (node, extra) in boost {
+            *scores.entry(node).or_default() += extra;
+        }
+        let mut ranked = scores.into_iter().collect::<Vec<_>>();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked
+    }
+
+    fn neighbors(&self, node: Node) -> impl Iterator<Item = (&graph::Edge, Node)> {
+        self.graph.edges.iter().filter_map(move |e| {
+            let matches = |n: Node| n == node || (node.1.is_none() && n.0 == node.0);
+            if matches(e.from) {
+                Some((e, e.to))
+            } else if matches(e.to) {
+                Some((e, e.from))
+            } else {
+                None
+            }
+        })
+    }
+    pub(super) fn report(self, request: &Request) -> Result<Report> {
+        let mut result = Report::empty(request.action);
+        result.stats = self.stats.clone();
+        if !request.action.query() {
+            result.overview = Some(self.overview);
+            return Ok(result);
+        }
+        let mut ranked = self.rank(&request.query);
+        let mut named = false;
+        if request.action != Action::Search {
+            let q = request.query.to_lowercase();
+            if let Some((_, entry)) = self
+                .overview
+                .entries
+                .iter()
+                .filter(|(name, _)| {
+                    q == name.to_lowercase()
+                        || request.action == Action::Task && q.contains(&name.to_lowercase())
+                })
+                .max_by_key(|(name, _)| name.len())
+                && let Some(file) = self.units.iter().position(|u| u.path == entry.path)
+                && let Some(symbol) = self.units[file]
+                    .symbols
+                    .iter()
+                    .position(|s| s.line_start == entry.start && s.name == entry.symbol)
+            {
+                named = true;
+                ranked.clear();
+                ranked.push((Node(file, Some(symbol)), 1000.0));
+            }
+        }
+        let Some(&(first, top)) = ranked.first() else {
+            return Ok(result);
+        };
+        let hit = |n: Node, score: f64, reason| Hit {
+            anchor: n.anchor(&self.units),
+            score: (score * 100.0).round() / 100.0,
+            reason,
+        };
+        match request.action {
+            Action::Search => {
+                result.more = ranked.len() > 40;
+                result.hits = ranked
+                    .into_iter()
+                    .take(40)
+                    .map(|(n, score)| hit(n, score, "match"))
+                    .collect();
+            }
+            Action::Task => {
+                let mut used = HashSet::new();
+                let mut add = |n: Node, score: f64, why| {
+                    if result.hits.len() < 8 && used.insert(n.0) {
+                        result.hits.push(hit(n, score, why));
+                    }
+                };
+                add(first, top, "match");
+                for (n, score) in ranked.iter().skip(1).take(5) {
+                    if *score >= top * 0.5 {
+                        add(*n, *score, "match");
+                    }
+                }
+                if named {
+                    for node in self.graph.flow_nodes(first, 4).into_iter().flatten() {
+                        add(node, 0.0, "flow");
+                    }
+                }
+                let mut adjacent = self.neighbors(first).collect::<Vec<_>>();
+                adjacent.sort_by_key(|(e, _)| (e.kind == "import", e.to == first));
+                for (e, n) in adjacent {
+                    add(n, 0.0, e.kind);
+                }
+                for (n, score) in ranked {
+                    add(n, score, "match");
+                }
+            }
+            Action::Related | Action::Flow => {
+                let mut seen = BTreeSet::new();
+                for (n, score) in ranked
+                    .into_iter()
+                    .take_while(|(_, score)| *score == top)
+                    .take(8)
+                {
+                    if seen.insert(n) {
+                        result.hits.push(hit(n, score, "match"));
+                    }
+                    if request.action == Action::Flow {
+                        let roots = if n.1.is_some() {
+                            vec![n]
+                        } else {
+                            (0..self.units[n.0].symbols.len())
+                                .map(|j| Node(n.0, Some(j)))
+                                .collect()
+                        };
+                        for root in roots {
+                            if result.flows.len() >= 12 {
+                                result.more = true;
+                                break;
+                            }
+                            result.flows.extend(self.graph.flows(
+                                &self.units,
+                                root,
+                                (12 - result.flows.len()).min(4),
+                            ));
+                        }
+                        for node in result.flows.iter().flatten() {
+                            if !result.hits.iter().any(|h| h.anchor == *node) {
+                                result.hits.push(Hit {
+                                    anchor: node.clone(),
+                                    score: 0.0,
+                                    reason: "call",
+                                });
+                            }
+                        }
+                    } else {
+                        for (edge, other) in self.neighbors(n) {
+                            if result.links.len() >= 64 {
+                                result.more = true;
+                                break;
+                            }
+                            result.links.push(edge.link(&self.units));
+                            if seen.insert(other) {
+                                result.hits.push(hit(other, 0.0, edge.kind));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(result)
+    }
+}

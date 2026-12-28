@@ -40,6 +40,8 @@ pub struct ExecutionEnv {
     /// 默认 true；给程序调用的常驻模式会关掉
     pub background_jobs: bool,
     /// One journal per assembled runtime. Dormant until the TUI starts a task.
+    /// Optional user cache location. Only an explicitly built index is maintained.
+    pub(crate) index_dir: Option<PathBuf>,
     pub(crate) journal: std::sync::Arc<std::sync::Mutex<crate::changes::Journal>>,
 }
 
@@ -60,8 +62,14 @@ impl ExecutionEnv {
             density_fallback: true,
             compression_enabled: true,
             background_jobs: true,
+            index_dir: None,
             journal: Default::default(),
         }
+    }
+
+    pub fn with_index_dir(mut self, dir: PathBuf) -> Self {
+        self.index_dir = Some(dir);
+        self
     }
 
     /// 关闭预算降级（read 超限回到硬截断行为）

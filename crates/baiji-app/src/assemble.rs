@@ -70,6 +70,7 @@ fn build_env(
     background_jobs: bool,
 ) -> baiji_tools::ExecutionEnv {
     let mut env = baiji_tools::ExecutionEnv::new(workdir)
+        .with_index_dir(baiji_dir.join("index"))
         .with_ctx_store(baiji_dir.join("ctx-store"))
         .with_max_output_bytes(app_config.policy.max_tool_output_bytes)
         .with_command_timeout(std::time::Duration::from_secs(
