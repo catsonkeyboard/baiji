@@ -41,7 +41,31 @@ impl AgentTool for WriteTool {
         })
     }
 
+    async fn prepare_file_change(
+        &self,
+        args: &Value,
+    ) -> Result<Option<baiji_agent::PreparedFileChange>, ToolOutput> {
+        let content = args["content"]
+            .as_str()
+            .ok_or_else(|| ToolOutput::err("[Error] missing required argument 'content'"))?;
+        let snapshot = super::change::Snapshot::read(&self.env, args).await?;
+        let message = format!(
+            "Wrote {} bytes to {}",
+            content.len(),
+            snapshot.target.display()
+        );
+        snapshot.prepare(content.to_owned(), None, message)
+    }
+
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
+        // Auto-approved calls also need an exact before-image when tracking.
+        if self.env.tracking_changes() {
+            match self.prepare_file_change(&args).await {
+                Ok(Some(prepared)) => return Ok(prepared.apply.await),
+                Err(error) => return Ok(error),
+                Ok(None) => unreachable!("built-in file change always prepares a snapshot"),
+            }
+        }
         let Some(path) = args["path"].as_str() else {
             return Ok(ToolOutput::err("[Error] missing required argument 'path'"));
         };

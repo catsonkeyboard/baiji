@@ -1,6 +1,7 @@
 //! 内置工具实现
 
 pub mod bash;
+mod change;
 pub mod edit;
 pub mod expand;
 pub mod external_agent;

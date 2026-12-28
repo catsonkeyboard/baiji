@@ -6,6 +6,7 @@
 //! 内容寻址存储（CCR），LLM 可用 `expand` 凭句柄取回。
 //! web 工具（webfetch / websearch）经 [`web_tools`] 按配置单独注册。
 
+pub mod changes;
 pub mod compressors;
 pub mod env;
 pub mod index;

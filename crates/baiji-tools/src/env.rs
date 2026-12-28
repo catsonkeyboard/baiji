@@ -39,6 +39,8 @@ pub struct ExecutionEnv {
     /// 是否允许 bash 在后台运行（run_in_background）与注册 jobs 工具。
     /// 默认 true；给程序调用的常驻模式会关掉
     pub background_jobs: bool,
+    /// One journal per assembled runtime. Dormant until the TUI starts a task.
+    pub(crate) journal: std::sync::Arc<std::sync::Mutex<crate::changes::Journal>>,
 }
 
 /// 每进程只自动清理一次（TUI 单进程长跑；重复调用无意义且有 IO 成本）
@@ -58,6 +60,7 @@ impl ExecutionEnv {
             density_fallback: true,
             compression_enabled: true,
             background_jobs: true,
+            journal: Default::default(),
         }
     }
 
@@ -142,6 +145,11 @@ impl ExecutionEnv {
     /// 解析并校验工具访问的路径：
     /// 相对路径基于 workdir；结果必须在白名单内，否则拒绝。
     pub fn resolve_path(&self, input: &str) -> Result<PathBuf> {
+        self.resolve_paths(input).map(|(path, _)| path)
+    }
+
+    /// 同时返回逻辑路径和已通过白名单检查的目标，预览时无需再次解析链接。
+    pub(crate) fn resolve_paths(&self, input: &str) -> Result<(PathBuf, PathBuf)> {
         let expanded = expand_tilde(input);
         let raw = Path::new(&expanded);
         let joined = if raw.is_absolute() {
@@ -161,7 +169,7 @@ impl ExecutionEnv {
             ));
         }
         // 词法检查挡不住符号链接：再按真实路径校验一次
-        let real = real_path(&normalized);
+        let real = real_path(&normalized)?;
         if !self.real_path_allowed(&real) {
             return Err(anyhow!(
                 "path '{}' resolves via symlink to '{}', which is outside allowed roots",
@@ -169,7 +177,7 @@ impl ExecutionEnv {
                 real.display()
             ));
         }
-        Ok(normalized)
+        Ok((normalized, real))
     }
 
     /// 目录遍历（grep/find/index/map）用：条目是指向白名单外的符号链接时返回 false
@@ -177,13 +185,13 @@ impl ExecutionEnv {
         let is_symlink = std::fs::symlink_metadata(path)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
-        !is_symlink || self.real_path_allowed(&real_path(path))
+        !is_symlink || real_path(path).is_ok_and(|real| self.real_path_allowed(&real))
     }
 
     fn real_path_allowed(&self, real: &Path) -> bool {
         self.allowed_roots
             .iter()
-            .any(|root| real.starts_with(real_path(root)))
+            .any(|root| real_path(root).is_ok_and(|base| real.starts_with(base)))
     }
 
     /// 输出截断：按字节上限在字符边界截断。
@@ -227,33 +235,48 @@ pub(crate) fn truncation_marker(cut: usize, bytes: usize, handle: Option<&str>) 
 /// 原子写：同目录临时文件 → fsync → rename。崩溃/磁盘满时原文件保持完整，
 /// 不会留下被截断的半截文件。保留原文件权限；目标是符号链接时写入其指向的文件。
 pub async fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
     // 符号链接：替换链接指向的真实文件，而不是把链接本身换成普通文件
     let target = tokio::fs::canonicalize(path)
         .await
         .unwrap_or_else(|_| path.to_path_buf());
-    let dir = target.parent().unwrap_or(Path::new("."));
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.baiji-tmp-{}", std::process::id()));
+    stage_write(&target, content)
+        .await?
+        .persist(target)
+        .map_err(|e| e.error)
+}
 
-    let result = async {
-        let mut file = tokio::fs::File::create(&tmp).await?;
-        file.write_all(content).await?;
-        file.sync_all().await?;
-        drop(file);
-        if let Ok(meta) = tokio::fs::metadata(&target).await {
-            tokio::fs::set_permissions(&tmp, meta.permissions()).await?;
-        }
-        tokio::fs::rename(&tmp, &target).await
+// The checked publication step is shared by built-in changes and manual undo.
+pub(crate) static PUBLISH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 每次写入独享临时路径。被取消或校验失败时由 TempPath 回收。
+pub(crate) async fn stage_write(
+    target: &Path,
+    content: &[u8],
+) -> std::io::Result<tempfile::TempPath> {
+    use tokio::io::AsyncWriteExt;
+    let permissions = match tokio::fs::metadata(target).await {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".baiji-tmp-");
+    #[cfg(unix)]
+    if permissions.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
-    .await;
-    if result.is_err() {
-        tokio::fs::remove_file(&tmp).await.ok();
+    let (file, tmp) = builder
+        .tempfile_in(target.parent().unwrap_or(Path::new(".")))?
+        .into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    file.write_all(content).await?;
+    file.flush().await?;
+    if let Some(mode) = permissions {
+        file.set_permissions(mode).await?;
     }
-    result
+    file.sync_all().await?;
+    Ok(tmp)
 }
 
 /// 词法归一化：消除 `.` 与 `..`，不触碰文件系统
@@ -285,39 +308,29 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 /// 真实路径：canonicalize 最深的已存在祖先（解析其中的符号链接），
 /// 再拼回尚不存在的尾部（write 新建文件时目标本身不存在）。
-fn real_path(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut ancestor = path;
+    let mut tail = Vec::new();
     loop {
-        // symlink_metadata：悬空符号链接也算"存在"，交给 canonicalize 判定
-        if std::fs::symlink_metadata(&existing).is_ok() {
-            match existing.canonicalize() {
-                Ok(real) => {
-                    let mut real = real;
-                    real.extend(tail.iter().rev());
-                    return real;
-                }
-                // 悬空链接：无法确认去向，按链接目标的字面路径处理
-                Err(_) => {
-                    if let Ok(target) = std::fs::read_link(&existing) {
-                        let base = existing.parent().unwrap_or(Path::new("/"));
-                        let mut real = real_path(&lexical_normalize(&base.join(target)));
-                        real.extend(tail.iter().rev());
-                        return real;
-                    }
-                }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                // 悬空或成环的链接无法确认去向，不能当作待创建的普通文件。
+                let mut real = ancestor.canonicalize()?;
+                real.extend(tail.into_iter().rev());
+                return Ok(real);
             }
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                existing = parent.to_path_buf();
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some((name, parent)) = ancestor.file_name().zip(ancestor.parent()) else {
+                    return Err(err);
+                };
+                tail.push(name);
+                ancestor = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
             }
-            _ => {
-                let mut real = existing;
-                real.extend(tail.iter().rev());
-                return real;
-            }
+            Err(err) => return Err(err),
         }
     }
 }

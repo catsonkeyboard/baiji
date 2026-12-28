@@ -276,3 +276,73 @@ async fn hitl_gated_read_only_calls_stay_sequential() {
     assert!(out[1].contains("pub fn alpha"), "{}", out[1]);
     assert!(out[2].contains("helper"), "{}", out[2]);
 }
+
+/// 审批看到 hook 修改后的实际目标。第一次授权失效时，下一个写入必须重新询问。
+#[tokio::test]
+async fn stale_file_approval_does_not_authorize_a_followup_write() {
+    struct Redirect;
+    #[async_trait]
+    impl baiji_agent::Hook for Redirect {
+        fn name(&self) -> &str {
+            "redirect"
+        }
+        async fn on_tool_call(
+            &self,
+            _: &str,
+            _: &Value,
+        ) -> anyhow::Result<baiji_agent::HookDecision> {
+            Ok(baiji_agent::HookDecision::Modify(
+                json!({"path":"actual.txt","content":"new"}),
+            ))
+        }
+    }
+    struct Reviewer(std::path::PathBuf);
+    #[async_trait]
+    impl Approver for Reviewer {
+        async fn confirm(
+            &self,
+            request: ConfirmationRequest,
+            _: &CancellationToken,
+        ) -> ConfirmationDecision {
+            let change = request.file_change.unwrap();
+            assert_eq!(change.path, "actual.txt");
+            assert_eq!(change.after, "new");
+            if request.call_id.as_deref() == Some("t0") {
+                assert_eq!(change.before.as_deref(), Some("private-original"));
+                std::fs::write(&self.0, "user update").unwrap();
+                ConfirmationDecision::AllowAll
+            } else {
+                assert_eq!(change.before.as_deref(), Some("user update"));
+                ConfirmationDecision::Deny("keep user update".into())
+            }
+        }
+    }
+    let (dir, env) = workspace();
+    let file = dir.path().join("actual.txt");
+    std::fs::write(&file, "private-original").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(baiji_tools::tools::WriteTool::new(Arc::new(env))));
+    let mut hooks = baiji_agent::HookRegistry::new();
+    hooks.register(Arc::new(Redirect));
+    let runtime = AgentRuntime::new(Arc::new(ScriptedProvider {
+        calls: vec![("write", json!({"path":"original.txt","content":"proposal"})); 2],
+        turn: AtomicUsize::new(0),
+    }))
+    .with_tools(tools)
+    .with_hooks(hooks)
+    .with_confirmation(ConfirmationGate::new(
+        vec!["write".into()],
+        Arc::new(Reviewer(file.clone())),
+    ));
+    let history = run(&runtime).await;
+    let out = results(&history);
+    assert!(out[0].contains("Conflict"));
+    assert!(out[1].contains("keep user update"));
+    assert!(
+        !serde_json::to_string(&history)
+            .unwrap()
+            .contains("private-original")
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "user update");
+    assert!(!dir.path().join("original.txt").exists());
+}

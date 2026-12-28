@@ -36,6 +36,31 @@ impl EditTool {
     pub fn new(env: Arc<ExecutionEnv>) -> Self {
         Self { env }
     }
+
+    async fn snapshot_edit(
+        &self,
+        args: &Value,
+        before_approval: bool,
+    ) -> Result<Option<baiji_agent::PreparedFileChange>, ToolOutput> {
+        let (ops, batch) = parse_ops(args).map_err(ToolOutput::err)?;
+        let snapshot = super::change::Snapshot::read(&self.env, args).await?;
+        let original = snapshot
+            .before
+            .as_deref()
+            .ok_or_else(|| ToolOutput::err("[Error] File to edit does not exist"))?;
+        let display = snapshot.target.display().to_string();
+        // 审批前的匹配诊断不回传原文片段。
+        let applied = apply_ops(original, &ops, &display, batch).map_err(|detail| {
+            if !before_approval {
+                return ToolOutput::err(detail);
+            }
+            ToolOutput::err(
+                "[Error] Cannot apply the complete edit. Read the file and check the replacements.",
+            )
+        })?;
+        let message = edit_message(&display, &applied, batch.then_some(ops.len()));
+        snapshot.prepare(applied.content, Some(applied.replaced), message)
+    }
 }
 
 /// 一条替换
@@ -97,7 +122,22 @@ impl AgentTool for EditTool {
         })
     }
 
+    async fn prepare_file_change(
+        &self,
+        args: &Value,
+    ) -> Result<Option<baiji_agent::PreparedFileChange>, ToolOutput> {
+        self.snapshot_edit(args, true).await
+    }
+
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
+        // Auto-approved calls also need an exact before-image when tracking.
+        if self.env.tracking_changes() {
+            match self.snapshot_edit(&args, false).await {
+                Ok(Some(prepared)) => return Ok(prepared.apply.await),
+                Err(error) => return Ok(error),
+                Ok(None) => unreachable!("built-in file change always prepares a snapshot"),
+            }
+        }
         let Some(path) = args["path"].as_str() else {
             return Ok(ToolOutput::err("[Error] missing required argument 'path'"));
         };
@@ -131,20 +171,28 @@ impl AgentTool for EditTool {
             return Ok(ToolOutput::err(format!("[Error] writing '{display}': {e}")));
         }
 
-        let mut message = format!(
-            "Edited {display}: replaced {} occurrence(s)",
-            applied.replaced
-        );
-        if batch {
-            message.push_str(&format!(" across {} edits", ops.len()));
-        }
-        let snippet = render_snippet(&applied.content, &applied.regions);
-        if !snippet.is_empty() {
-            message.push('\n');
-            message.push_str(&snippet);
-        }
-        Ok(ToolOutput::ok(message))
+        Ok(ToolOutput::ok(edit_message(
+            &display,
+            &applied,
+            batch.then_some(ops.len()),
+        )))
     }
+}
+
+fn edit_message(display: &str, applied: &Applied, batch_size: Option<usize>) -> String {
+    let mut message = format!(
+        "Edited {display}: replaced {} occurrence(s)",
+        applied.replaced
+    );
+    if let Some(count) = batch_size {
+        message.push_str(&format!(" across {count} edits"));
+    }
+    let snippet = render_snippet(&applied.content, &applied.regions);
+    if !snippet.is_empty() {
+        message.push('\n');
+        message.push_str(&snippet);
+    }
+    message
 }
 
 /// 解析参数：单次形式或 `edits` 数组（互斥）。返回 (替换列表, 是否批量形式)；
