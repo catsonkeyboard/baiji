@@ -41,6 +41,11 @@ impl AgentTool for WriteTool {
         })
     }
 
+    async fn after_file_change(&self, path: &str) -> Option<String> {
+        let feedback = self.env.lsp.as_ref()?.after_edit(path).await?;
+        Some(self.env.truncate_output(&feedback))
+    }
+
     async fn prepare_file_change(
         &self,
         args: &Value,

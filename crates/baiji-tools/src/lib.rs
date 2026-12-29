@@ -11,6 +11,7 @@ pub mod compressors;
 pub mod env;
 pub mod index;
 pub mod knowledge;
+pub mod lsp;
 pub mod signatures;
 pub mod tools;
 pub mod walk;

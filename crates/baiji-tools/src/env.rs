@@ -13,10 +13,14 @@ use std::time::Duration;
 /// 执行环境
 #[derive(Debug, Clone)]
 pub struct ExecutionEnv {
+    pub lsp: Option<crate::lsp::Manager>,
     /// 工作目录（相对路径基准；bash 的 cwd）
     pub workdir: PathBuf,
     /// 允许访问的根目录白名单（词法归一化后）
     pub allowed_roots: Vec<PathBuf>,
+    // Pin canonical targets at grant time. Replacing an approved directory
+    // with a link must never extend the grant to the new destination.
+    resolved_roots: Vec<PathBuf>,
     /// 单次工具输出最大字节数（超出截断并追加标记）
     pub max_output_bytes: usize,
     /// 跳过大于此字节数的文件（read/grep）
@@ -45,15 +49,19 @@ pub struct ExecutionEnv {
     pub(crate) journal: std::sync::Arc<std::sync::Mutex<crate::changes::Journal>>,
 }
 
-/// 每进程只自动清理一次（TUI 单进程长跑；重复调用无意义且有 IO 成本）
-static CTX_STORE_PRUNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Avoid re-scanning a store at every session start while still visiting
+/// other projects in a long-running client.
+static PRUNED: std::sync::Mutex<std::collections::VecDeque<PathBuf>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
 
 impl ExecutionEnv {
     pub fn new(workdir: impl AsRef<Path>) -> Self {
         Self {
             workdir: workdir.as_ref().to_path_buf(),
             allowed_roots: vec![workdir.as_ref().to_path_buf()],
+            resolved_roots: real_path(workdir.as_ref()).into_iter().collect(),
             max_output_bytes: 32 * 1024,
+            lsp: None,
             max_file_size: 1024 * 1024,
             max_search_depth: 10,
             command_timeout: Duration::from_secs(30),
@@ -95,7 +103,13 @@ impl ExecutionEnv {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir).ok();
         self.ctx_store = Some(dir.clone());
-        if !CTX_STORE_PRUNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let mut visited = PRUNED.lock().unwrap();
+        if !visited.contains(&dir) {
+            if visited.len() >= 64 {
+                visited.pop_front();
+            }
+            visited.push_back(dir.clone());
+            drop(visited);
             prune_ctx_store(&dir, self.ctx_store_ttl);
         }
         self
@@ -136,7 +150,11 @@ impl ExecutionEnv {
         } else {
             self.workdir.join(root)
         };
-        self.allowed_roots.push(lexical_normalize(&root));
+        let root = lexical_normalize(&root);
+        if let Ok(target) = real_path(&root) {
+            self.resolved_roots.push(target);
+        }
+        self.allowed_roots.push(root);
         self
     }
 
@@ -197,9 +215,9 @@ impl ExecutionEnv {
     }
 
     fn real_path_allowed(&self, real: &Path) -> bool {
-        self.allowed_roots
+        self.resolved_roots
             .iter()
-            .any(|root| real_path(root).is_ok_and(|base| real.starts_with(base)))
+            .any(|root| real.starts_with(root))
     }
 
     /// 输出截断：按字节上限在字符边界截断。
@@ -360,6 +378,24 @@ fn expand_tilde(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn extra_root_replacement_does_not_transfer_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let extra = tmp.path().join("extra");
+        let foreign = tmp.path().join("foreign");
+        for path in [&project, &extra, &foreign] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let env = ExecutionEnv::new(&project).with_allowed_root(&extra);
+        let file = extra.join("file");
+        assert!(env.resolve_path(file.to_str().unwrap()).is_ok());
+        std::fs::rename(&extra, tmp.path().join("old")).unwrap();
+        std::os::unix::fs::symlink(&foreign, &extra).unwrap();
+        assert!(env.resolve_path(file.to_str().unwrap()).is_err());
+    }
 
     #[test]
     fn test_resolve_path_within_workdir() {
