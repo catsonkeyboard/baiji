@@ -8,9 +8,26 @@ use crossterm::event::{KeyCode, KeyEvent};
 #[derive(Default)]
 pub(super) struct Lifecycle {
     pub snapshot: Workflow,
+    pub retry: Option<RetryWait>,
     pub pending: Option<Intervention>,
     pub approval_input: Option<InputBuffer>,
     pub approval_note: Option<String>,
+}
+
+pub(super) struct RetryWait {
+    pub attempt: u32,
+    pub kind: &'static str,
+    pub started: std::time::Instant,
+    pub delay: std::time::Duration,
+}
+
+impl RetryWait {
+    pub fn remaining_seconds(&self) -> u64 {
+        let remaining = self.delay.saturating_sub(self.started.elapsed());
+        remaining
+            .as_secs()
+            .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+    }
 }
 
 pub(super) fn local(cmd: &str) -> bool {

@@ -19,6 +19,67 @@ use ratatui::text::{Line, Span};
 use std::ops::Range;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Use the same Markdown parser as the renderer. Preserve tabs and trailing
+/// newlines from code text, never the fence or the visual line wrapping.
+pub(crate) struct CodeBlock {
+    pub language: String,
+    pub text: String,
+    pub complete: bool,
+}
+
+pub(crate) fn blocks(text: &str) -> Vec<CodeBlock> {
+    let mut options = Options::empty();
+    options
+        .insert(Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS);
+    let mut all = Vec::new();
+    let mut current = None;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let (language, complete) = match kind {
+                    CodeBlockKind::Indented => (String::new(), true),
+                    CodeBlockKind::Fenced(info) => {
+                        let source = text[range].trim_end();
+                        let first = source.lines().next().unwrap_or("").trim_start();
+                        let fence = first.chars().next().unwrap_or('`');
+                        let n = first.chars().take_while(|c| *c == fence).count();
+                        let last = source
+                            .rsplit_once('\n')
+                            .map_or("", |(_, s)| s.trim_start_matches([' ', '>', '\t']));
+                        let closed = n >= 3 && last.len() >= n && last.chars().all(|c| c == fence);
+                        (
+                            info.split_whitespace()
+                                .next()
+                                .unwrap_or_default()
+                                .chars()
+                                .take(48)
+                                .collect(),
+                            closed,
+                        )
+                    }
+                };
+                current = Some(CodeBlock {
+                    language,
+                    text: String::new(),
+                    complete,
+                });
+            }
+            Event::Text(s) => {
+                if let Some(block) = &mut current {
+                    block.text.push_str(&s)
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(block) = current.take() {
+                    all.push(block)
+                }
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
 /// 渲染 Markdown 文本为可视行（`width` 为可用显示宽度，不含聊天区两侧留白）
 pub fn render(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let mut options = Options::empty();
@@ -661,11 +722,16 @@ pub(crate) fn sanitize(text: &str) -> String {
 
 /// 单行文本按显示宽度逐字符硬切（代码块 / diff 折行；先净化，至少返回一段）
 pub(crate) fn hard_wrap(text: &str, width: usize) -> Vec<String> {
+    wrap_clean(&sanitize(text), width)
+}
+
+/// Wrap text which has already been sanitized for display and search.
+pub(crate) fn wrap_clean(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     let mut line = String::new();
     let mut used = 0usize;
-    for c in sanitize(text).chars() {
+    for c in text.chars() {
         let w = c.width().unwrap_or(0);
         if used + w > width && !line.is_empty() {
             out.push(std::mem::take(&mut line));

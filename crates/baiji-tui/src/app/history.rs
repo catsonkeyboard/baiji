@@ -1,4 +1,4 @@
-//! 提示词历史：提交过的输入持久化到 `~/.baiji/prompt-history.jsonl`，↑/↓ 跨会话召回。
+//! 提示词历史：提交过的输入持久化到 `~/.baiji/prompt-history/<project>.jsonl`，↑/↓ 跨会话召回。
 //!
 //! - 文件：追加写，每行一个 `{"text": ..., "ts": <unix 秒>}`；多进程并发追加互不覆盖，
 //!   去重在加载/压实时进行（行数超过 2×上限时整体重写一次）
@@ -50,7 +50,6 @@ impl PromptHistory {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn entries(&self) -> &[String] {
         &self.entries
     }
@@ -107,6 +106,12 @@ impl PromptHistory {
             return Some(self.entries[i + 1].clone());
         }
         Some(self.draft.take().unwrap_or_default())
+    }
+
+    pub(super) fn keep_draft(&mut self, text: String) {
+        if !text.is_empty() {
+            self.draft = Some(text);
+        }
     }
 
     /// 草稿作废（Esc 清空 / 提交时）

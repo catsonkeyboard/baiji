@@ -45,6 +45,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/changes [history|任务号|op 操作号] · 查看任务历史与变更块",
     ),
     (
+        "chat",
+        "/chat [text] · Browse, search and fold messages and tool results",
+        "/chat [关键词] · 浏览、搜索和折叠消息及工具输出",
+    ),
+    (
         "checkpoint",
         "/checkpoint [name|list|storage|persist on/off|limit MiB|drop name]",
         "/checkpoint [名称|list|storage|persist on/off|limit MiB|drop 名称] 管理检查点与本地存储",
@@ -73,6 +78,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "continue",
         "Continue an unfinished task after reviewing saved progress",
         "确认继续上次未完成的任务",
+    ),
+    (
+        "copy",
+        "/copy [text] · Preview and copy a code block",
+        "/copy [关键词] · 预览并复制代码块",
     ),
     (
         "diff",
@@ -174,6 +184,16 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "Inspect the active task, budget and blockers",
         "查看任务状态、进度、预算和阻塞原因",
     ),
+    (
+        "projects",
+        "/projects [open|new|add-dir|remove-dir|pin|unpin|forget] · F8 switch workspaces",
+        "/projects [open|new|add-dir|remove-dir|pin|unpin|forget] · F8 切换项目和管理工作目录",
+    ),
+    (
+        "prompts",
+        "/prompts [text] · Search input history for this project",
+        "/prompts [关键词] · 搜索当前项目输入历史",
+    ),
     ("quit", "Exit baiji", "退出 baiji"),
     (
         "redo",
@@ -247,6 +267,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "管理待办 /todo add|edit|next|done|remove",
     ),
     ("todos", "Show the current todo list", "显示当前任务清单"),
+    (
+        "ui",
+        "/ui [field] · Customize colors, layout, mouse and shortcuts",
+        "/ui [字段] · 自定义主题、布局、鼠标与快捷键",
+    ),
     (
         "undo",
         "Preview /undo [path|all|task ID|op ID|hunk ID N]",

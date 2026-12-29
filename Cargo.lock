@@ -288,6 +288,7 @@ dependencies = [
  "image",
  "pulldown-cmark",
  "ratatui",
+ "regex",
  "serde",
  "serde_json",
  "similar",

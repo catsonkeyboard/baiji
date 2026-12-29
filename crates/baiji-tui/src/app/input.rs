@@ -398,7 +398,7 @@ fn word_left(s: &str, from: usize) -> usize {
     pos
 }
 
-fn char_width(c: char) -> usize {
+pub(super) fn char_width(c: char) -> usize {
     c.width().unwrap_or(0)
 }
 

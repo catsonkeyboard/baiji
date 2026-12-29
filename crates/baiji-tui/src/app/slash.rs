@@ -84,6 +84,10 @@ impl App {
             _ if super::advice::local(cmd) => self.advice_command(cmd, args),
             _ if super::git::local(cmd) => self.git_command(cmd, args),
             "context" => self.open_context(args),
+            "projects" => {
+                self.input.clear();
+                self.open_projects(args);
+            }
             "skills" => self.open_skills(args),
             "lsp" => self.open_lsp(args),
             "index" => self.open_index(args),
@@ -314,6 +318,18 @@ impl App {
                         &[&rows.join("\n")],
                     )));
                 }
+            }
+            "chat" | "copy" | "prompts" | "keys" => {
+                self.input.clear();
+                self.open_reader(cmd, args);
+            }
+            "ui" => {
+                let target = if args.is_empty() {
+                    "ui".to_owned()
+                } else {
+                    format!("ui.{args}")
+                };
+                self.open_settings(&target);
             }
             "usage" => {
                 self.input.clear();

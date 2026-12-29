@@ -19,6 +19,7 @@ tokio-util = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 unicode-width = { workspace = true }
+regex = { workspace = true }
 pulldown-cmark = { workspace = true }
 similar = { workspace = true }
 anyhow = { workspace = true }

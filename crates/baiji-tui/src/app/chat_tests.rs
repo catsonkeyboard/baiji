@@ -835,3 +835,354 @@ async fn foreign_preview_never_dispatches_input_or_changes_the_bound_session() {
     assert_eq!(&app.lines[..], &[ChatLine::user("from A")]);
     assert!(!app.agent_running);
 }
+
+#[test]
+fn reader_extracts_markdown_fences_and_never_copies_unclosed_code() {
+    let blocks = crate::markdown::blocks(
+        "`inline`\n\n```rust\n\tlet 甲 = 1;\n```\n\n~~~py\nprint('字')\n~~~\n\n```\nunfinished",
+    );
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0].text, "\tlet 甲 = 1;\n");
+    assert_eq!(blocks[1].text, "print('字')\n");
+    assert!(blocks[0].complete && blocks[1].complete && !blocks[2].complete);
+}
+
+#[test]
+fn reader_groups_follow_parallel_tool_results_and_cache_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.ui.fold_tools = true;
+    app.lines.push(ChatLine::user("question"));
+    app.push_tool_started(
+        "a",
+        "edit",
+        &json!({"path":"file","old_string":"before","new_string":"after"}),
+    );
+    app.push_tool_started("b", "read", &json!({"path":"file"}));
+    app.lines.push(ChatLine::assistant("final\nline\nlast"));
+    app.sync_chat(55);
+    let last = app.lines.group(app.lines.len() - 1);
+    let b = app.lines.group(app.lines.len() - 2);
+    let a = app.lines.group(1);
+    app.push_tool_finished("b", "read", "READ-FILE", false);
+    app.push_tool_finished("a", "edit", "failed!", true);
+    let folded = app.sync_chat(55);
+    assert_eq!(app.lines.output(a).unwrap().0, "failed!");
+    assert_eq!(app.lines.output(b).unwrap().0, "READ-FILE");
+    assert!(app.lines.folded(a) && app.lines.folded(b));
+    for id in [a, b, last] {
+        assert_eq!(app.lines.group_at(app.lines.row_of(id).unwrap()), Some(id));
+    }
+    app.lines.toggle(a);
+    let expanded = app.sync_chat(55);
+    assert!(expanded > folded);
+    app.lines.toggle(last);
+    assert!(app.sync_chat(55) < expanded);
+    app.ui.layout = "compact".into();
+    assert!(app.sync_chat(55) < expanded - 1);
+    let mut terminal = Terminal::new(TestBackend::new(64, 18)).unwrap();
+    assert!(draw(&mut app, &mut terminal).join("\n").contains("▸"));
+    app.lines.clear();
+    assert!(app.lines.output(a).is_none());
+}
+
+#[test]
+fn reader_filters_positions_long_outputs_and_masks_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.settings.api_key = "secret-value".into();
+    let mut text = "x\n".repeat(70_000);
+    text.push_str("LOOK-HERE secret-value");
+    app.push_tool_started("a", "read", &json!({"path":"large"}));
+    app.push_tool_finished("a", "read", &text, false);
+    app.open_reader("chat", "look-here");
+    let panel = app.reader.as_mut().unwrap();
+    panel.layout(60, 10);
+    assert!(panel.scroll > u16::MAX as usize);
+    assert!(
+        panel
+            .rows
+            .iter()
+            .any(|r| r.matched && r.text.contains("[REDACTED]"))
+    );
+    let mut terminal = Terminal::new(TestBackend::new(91, 21)).unwrap();
+    let body = draw(&mut app, &mut terminal).join("\n");
+    assert!(body.contains("LOOK-HERE") && !body.contains("secret-value"));
+    app.reader_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.reader.is_none());
+    app.lines
+        .push(ChatLine::assistant("```\nsecret-value\n```"));
+    app.open_reader("copy", "");
+    app.reader_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(!app.reader.as_ref().unwrap().confirm);
+}
+
+#[test]
+fn reader_mouse_hit_tests_cjk_drafts_and_preserves_overlay_focus() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.input.set("汉字abc");
+    app.lines.push(ChatLine::assistant("many\nlines\nhere"));
+    let mut terminal = Terminal::new(TestBackend::new(112, 29)).unwrap();
+    draw(&mut app, &mut terminal);
+    let hit = |r: ratatui::layout::Rect, delta| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: r.x + delta,
+        row: r.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    let chat = hit(app.hits.chat, 0);
+    app.mouse(chat);
+    assert!(!app.lines.folded(app.lines.group(0)));
+    app.ui.mouse = true;
+    app.mouse(hit(app.hits.composer, 4));
+    assert_eq!(app.input.cursor(), "汉".len());
+    app.mouse(chat);
+    assert!(app.lines.folded(app.lines.group(0)));
+    app.open_reader("chat", "");
+    draw(&mut app, &mut terminal);
+    app.mouse(chat);
+    assert!(app.lines.folded(app.lines.group(0)));
+    app.reader_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.ui.layout = "focus".into();
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.hits.chat.width, 96);
+    assert_eq!(app.hits.chat.x, 8);
+}
+
+#[tokio::test]
+async fn reader_bindings_prompt_restore_and_cancel_leave_history_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.settings.api_key = "SYNTHETIC-SECRET".into();
+    app.history.record("previous ask");
+    app.history.record("中文历史");
+    app.input.set("draft");
+    app.ui.shortcuts.insert("prompts".into(), "F11".into());
+    let (tx, mut rx) = mpsc::channel(4);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        &tx,
+    )
+    .await;
+    assert!(app.reader.is_none());
+    app.handle_key(key(KeyCode::F(11)), &tx).await;
+    app.handle_paste("中文".into());
+    assert_eq!(app.reader.as_ref().unwrap().matches.len(), 1);
+    app.handle_key(key(KeyCode::Enter), &tx).await;
+    app.handle_key(key(KeyCode::Enter), &tx).await;
+    assert_eq!(app.input.text(), "中文历史");
+    app.input_down(false);
+    assert_eq!(app.input.text(), "draft");
+    app.input.set("/chat @missing.txt");
+    assert!(!app.submit_input(&tx).await);
+    assert!(app.reader.is_some());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.history.entries().len(), 2);
+    assert!(!app.agent_running);
+}
+
+/// Time the actual key handler and Ratatui layout, including the first search
+/// on each freshly opened snapshot. No machine-dependent timing assertions.
+#[test]
+fn long_reader_interactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    let mut terminal = Terminal::new(TestBackend::new(112, 36)).unwrap();
+    let debug = cfg!(debug_assertions);
+    let count = if debug { 40 } else { 3000 };
+    let samples = if debug { 3 } else { 21 };
+    let line = "fn read_record() -> Result<()> { /* 读取项目会话 */ Ok(()) }\n".repeat(40);
+    for i in 0..count {
+        let marker = if i % 20 == 0 { "Needle" } else { "Index" };
+        app.lines
+            .push(ChatLine::assistant(format!("{marker}-{i}\n{line}")));
+    }
+    app.jump_to_bottom();
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let mut timings: [Vec<Duration>; 5] = Default::default();
+    let press = |app: &mut App, code| app.reader_key(KeyEvent::new(code, KeyModifiers::NONE));
+    for iteration in 0..=samples {
+        let mut measure = |slot: usize, app: &mut App, key: Option<KeyCode>| {
+            let start = Instant::now();
+            if let Some(code) = key {
+                press(app, code);
+            } else {
+                app.open_reader("search", "");
+            }
+            terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+            if iteration > 0 {
+                timings[slot].push(start.elapsed());
+            }
+        };
+        measure(0, &mut app, None);
+        measure(1, &mut app, Some(KeyCode::Char('n')));
+        measure(2, &mut app, Some(KeyCode::Char('e')));
+        measure(3, &mut app, Some(KeyCode::Char('e')));
+        assert_eq!(app.reader.as_ref().unwrap().matches.len(), count / 20);
+        measure(4, &mut app, Some(KeyCode::Left));
+        app.reader = None;
+    }
+    for (name, mut times) in ["open", "n", "ne", "nee", "cursor"]
+        .into_iter()
+        .zip(timings)
+    {
+        times.sort();
+        println!(
+            "reader/{name} median {:?}, p95 {:?}",
+            times[samples / 2],
+            times[samples * 95 / 100]
+        );
+    }
+}
+
+#[test]
+fn reader_keeps_selection_and_matching_text_when_stream_grows_or_width_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    let press = |app: &mut App, code| app.reader_key(KeyEvent::new(code, KeyModifiers::NONE));
+    app.lines.push(ChatLine::assistant(
+        "索引 [A.1]\nfirst\nsecond\nthird\n这是一个很长的中文前缀 [a.1]\nmore\nlast",
+    ));
+    app.lines.push(ChatLine::user("newer [a.1]"));
+    app.lines
+        .push(ChatLine::assistant("literal aX1 should not match"));
+    app.open_reader("search", "[a.1]");
+    assert_eq!(app.reader.as_ref().unwrap().matches.len(), 2);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    let p = app.reader.as_mut().unwrap();
+    let id = p.current().unwrap().id;
+    assert_eq!(p.selected, 1);
+    p.layout(80, 3);
+    assert_eq!(p.match_position(), Some((1, 2)));
+    press(&mut app, KeyCode::Char('n'));
+    press(&mut app, KeyCode::Enter);
+    let p = app.reader.as_mut().unwrap();
+    p.layout(10, 2);
+    assert!(p.rows[p.scroll].text.contains("[a.1]"));
+    assert_eq!(p.match_position(), Some((2, 2)));
+    app.lines.push(ChatLine::assistant("arrived later [a.1]"));
+    press(&mut app, KeyCode::F(5));
+    let p = app.reader.as_mut().unwrap();
+    p.layout(40, 2);
+    assert!(p.full && p.rows[p.scroll].text.contains("[a.1]"));
+    assert_eq!(p.current().unwrap().id, id);
+    assert_eq!(p.selected, 2);
+    assert_eq!(p.match_position(), Some((2, 2)));
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.reader.as_ref().unwrap().match_position(), Some((1, 2)));
+    press(&mut app, KeyCode::Char('N'));
+    assert_eq!(app.reader.as_ref().unwrap().match_position(), Some((2, 2)));
+}
+
+#[test]
+fn reader_incremental_search_widens_after_backspace_and_matches_literal_unicode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.lines.push(ChatLine::assistant("文档 Δ1 foo"));
+    app.lines.push(ChatLine::user("文档 Δ2 bar"));
+    app.open_reader("search", "文档 δ");
+    let press = |app: &mut App, code| app.reader_key(KeyEvent::new(code, KeyModifiers::NONE));
+    assert_eq!(app.reader.as_ref().unwrap().matches.len(), 2);
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(app.reader.as_ref().unwrap().matches.len(), 1);
+    press(&mut app, KeyCode::Char('9'));
+    assert!(app.reader.as_ref().unwrap().matches.is_empty());
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.reader.as_ref().unwrap().matches.len(), 2);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.reader.as_ref().unwrap().query.text().is_empty());
+    app.open_reader("chat", &"[".repeat(2048));
+    assert!(app.reader.as_ref().unwrap().matches.is_empty());
+}
+
+#[test]
+fn retry_and_recovery_stay_local_and_use_the_active_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    let (tx, _rx) = mpsc::channel(UI_EVENT_CAPACITY);
+    app.agent_running = true;
+    app.settings.api_key = "secret-marker".into();
+    let oversized = "a".repeat(4093) + "secret-marker";
+    let bounded = app.recovery_preview(&oversized);
+    assert!(bounded.ends_with('…') && !bounded.contains("sec"));
+    app.handle_agent_event(
+        AgentEvent::RetryScheduled {
+            attempt: 2,
+            delay_ms: 5000,
+            kind: "rate_limit",
+        },
+        &tx,
+    );
+    assert!(app.lines.is_empty());
+    assert!(app.status_left().contains("Retry 2 in"));
+    app.strings = crate::i18n::Strings::zh();
+    for width in [22, 46, 96] {
+        let mut term = Terminal::new(TestBackend::new(width, 14)).unwrap();
+        let screen = draw(&mut app, &mut term);
+        assert!(
+            screen.last().unwrap().replace(' ', "").contains("重试"),
+            "{screen:?}"
+        );
+    }
+    let retry = app.lifecycle.retry.as_mut().unwrap();
+    retry.started -= Duration::from_secs(6);
+    assert!(app.status_left().contains("重试中"));
+    app.handle_agent_event(
+        AgentEvent::TextDelta {
+            text: "provisional secret-marker".into(),
+        },
+        &tx,
+    );
+    assert!(app.lifecycle.retry.is_none());
+    app.handle_agent_event(AgentEvent::StreamRestarted, &tx);
+    app.handle_agent_event(
+        AgentEvent::TextDelta {
+            text: "local only secret-marker".into(),
+        },
+        &tx,
+    );
+    app.thinking = "hidden chain".into();
+    app.handle_agent_event(
+        AgentEvent::RunFailed {
+            error: "error secret-marker".into(),
+        },
+        &tx,
+    );
+    let transcript = format!("{:?}", app.lines.iter().collect::<Vec<_>>());
+    assert!(transcript.contains("回答未完成") && transcript.contains("local only"));
+    for private in ["hidden chain", "secret-marker", "provisional"] {
+        assert!(!transcript.contains(private));
+    }
+    assert!(
+        app.lines
+            .iter()
+            .all(|line| matches!(line, ChatLine::System(_)))
+    );
+    assert_eq!(app.streaming.capacity(), 0);
+    assert_eq!(app.thinking.capacity(), 0);
+    assert_eq!(app.status_left(), "就绪");
+}
+
+#[test]
+fn stale_session_does_not_resubmit_the_steering_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path());
+    app.agent_running = true;
+    app.input.set("draft");
+    app.control.steering.push("keep my changes");
+    app.session_blocked(false);
+    assert_eq!(app.input(), "draft\nkeep my changes");
+    assert!(!app.agent_running && app.control.steering.is_empty());
+    let hint = format!("/resume {}", app.session_id);
+    assert!(
+        app.lines
+            .iter()
+            .any(|line| matches!(line,ChatLine::System(text) if text.contains(&hint)))
+    );
+}

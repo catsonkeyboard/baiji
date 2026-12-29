@@ -38,6 +38,28 @@ fn group(name: &str) -> Group {
 
 fn arguments(cmd: &str) -> &'static [&'static str] {
     match cmd {
+        "projects" => &[
+            "list",
+            "open",
+            "new",
+            "add-dir",
+            "remove-dir",
+            "pin",
+            "unpin",
+            "forget",
+        ],
+        "ui" => &[
+            "theme",
+            "language",
+            "layout",
+            "input_rows",
+            "show_todos",
+            "fold_tools",
+            "mouse",
+            "clipboard",
+            "colors",
+            "shortcuts",
+        ],
         "usage" => &[
             "summary", "session", "project", "model", "vendor", "date", "source", "budget",
             "today", "week", "month", "all",

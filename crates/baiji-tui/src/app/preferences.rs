@@ -1,7 +1,7 @@
 //! Local settings never enter the composer, prompt history or model messages.
 use super::*;
+use crate::i18n::Lang;
 pub(crate) use crate::i18n::preferences::Word;
-use crate::i18n::{Lang, Strings};
 use baiji_app::preferences::{
     Center, Edit, Error, FIELDS, Field, GROUPS, Kind, Live, Preview, Row, Scope,
 };
@@ -166,21 +166,12 @@ impl Panel {
 
 impl App {
     fn live_settings(&self, center: &Center) -> Live {
-        center.live(
+        center.live_ui(
             &self.session,
             &self.settings,
             self.auto,
             self.verification.automatic,
-            if self.theme == Theme::light() {
-                "light"
-            } else {
-                "dark"
-            },
-            if self.strings.lang == Lang::Zh {
-                "zh"
-            } else {
-                "en"
-            },
+            &self.ui,
         )
     }
 
@@ -263,10 +254,24 @@ impl App {
             .save_preference(&mut p.center, f.key, p.scope, edit, &mut self.settings)?;
         if preview.immediate && !preview.overridden {
             match f.key {
-                "ui.theme" => self.theme = Theme::parse(&p.center.ui().theme),
-                "ui.language" => {
-                    self.strings =
-                        Strings::for_lang(Lang::parse(&p.center.ui().language).unwrap_or_default())
+                key if key.starts_with("ui.") => {
+                    // A hot edit must not apply other unreviewed changes from disk.
+                    let saved = p.center.ui();
+                    let mut ui = self.ui.clone();
+                    match key {
+                        "ui.theme" => ui.theme = saved.theme,
+                        "ui.language" => ui.language = saved.language,
+                        "ui.colors" => ui.colors = saved.colors,
+                        "ui.shortcuts" => ui.shortcuts = saved.shortcuts,
+                        "ui.mouse" => ui.mouse = saved.mouse,
+                        "ui.clipboard" => ui.clipboard = saved.clipboard,
+                        "ui.layout" => ui.layout = saved.layout,
+                        "ui.input_rows" => ui.input_rows = saved.input_rows,
+                        "ui.show_todos" => ui.show_todos = saved.show_todos,
+                        "ui.fold_tools" => ui.fold_tools = saved.fold_tools,
+                        _ => {}
+                    }
+                    self.apply_ui(ui);
                 }
                 "policy.auto_continue" => self.auto.enabled = p.center.auto().enabled,
                 "policy.auto_continue_max_turns" => self.auto.max_turns = p.center.auto().max_turns,

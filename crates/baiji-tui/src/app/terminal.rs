@@ -7,8 +7,8 @@
 //! 不支持的终端（如 Terminal.app）仍可用 Alt+Enter / Ctrl+J / 行尾 `\` 换行。
 
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
 static PASTE_ENABLED: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
+static MOUSE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn sync_mouse(on: bool) {
+    if on == MOUSE.load(Ordering::Acquire) {
+        return;
+    }
+    if on {
+        if crossterm::execute!(std::io::stdout(), EnableMouseCapture).is_ok() {
+            MOUSE.store(true, Ordering::Release);
+        }
+    } else if MOUSE.swap(false, Ordering::AcqRel) {
+        let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    }
+}
 
 /// 进入 TUI 后调用（raw 模式已开、事件读取线程尚未启动——支持度查询要独占 stdin）
 pub(crate) fn enable_input_modes() {
@@ -43,6 +57,7 @@ pub(crate) fn enable_input_modes() {
 
 /// 退出 TUI 前调用（幂等：panic 钩子与正常退出路径可能都会走到）
 pub(crate) fn restore_input_modes() {
+    sync_mouse(false);
     let mut out = std::io::stdout();
     if KEYBOARD_PUSHED.swap(false, Ordering::AcqRel) {
         let _ = crossterm::execute!(out, PopKeyboardEnhancementFlags);

@@ -18,6 +18,8 @@ mod lsp;
 mod memory;
 mod preferences;
 mod profiles;
+mod projects;
+mod reader;
 mod references;
 mod skills;
 mod subagents;
@@ -51,19 +53,25 @@ const LOGO: &[&str] = &[
 /// 渲染一帧。消耗 &mut App：滚动哨兵值在每帧渲染后钳制，帧计数驱动指示器动画。
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.bump_frame();
+    app.hits = Default::default();
+    let mut canvas = frame.area();
+    if app.ui.layout == "focus" && canvas.width > 100 {
+        canvas.x += (canvas.width - 100) / 2;
+        canvas.width = 100;
+    }
     // [聊天区, 输入框, 状态栏]；无顶栏（Codex 风格：品牌/目录/分支并入输入框 footer 行），
     // 斜杠补全在输入框内以灰色 ghost 呈现。输入框随内容增高（1..=8 行可见 + footer + 边框）
     let input_height = if app.preview_project().is_some() {
         4
     } else {
-        input_box_height(app.input(), frame.area().width)
+        input_box_height(app.input(), canvas.width, app.ui.input_rows as usize)
     };
     let chunks = Layout::vertical([
         Constraint::Min(3),
         Constraint::Length(input_height),
         Constraint::Length(1),
     ])
-    .split(frame.area());
+    .split(canvas);
 
     let chat = chunks[0];
     app.set_chat_viewport(chat.height); // PageUp/PageDown 翻页步长
@@ -80,7 +88,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         frame.render_widget(banner, chunks[1]);
         return;
     }
-    draw_todo_panel(frame, app, chat);
+    if app.ui.show_todos && app.ui.layout != "focus" {
+        draw_todo_panel(frame, app, chat);
+    }
     draw_input(frame, app, chunks[1]);
     draw_status(frame, app, chunks[2]);
     references::draw(frame, app, chat);
@@ -116,8 +126,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     // Keep keyboard focus in a live search or side panel. Announce a pending
     // approval there so typed search text cannot accidentally grant it.
+    if app.reader.is_some() {
+        reader::draw(frame, app);
+        return;
+    }
     if app.usage.is_some() {
         usage::draw(frame, app);
+        return;
+    }
+    if app.projects.is_some() {
+        projects::draw(frame, app);
         return;
     }
     if app.skills.is_some() {
@@ -581,8 +599,13 @@ fn pad_to_width(s: &str, target: usize) -> String {
 /// 用户 `❯ ` 加粗 + 整行底色条 / 助手正文 Markdown（基色灰）/ 工具 `● Name(摘要)`
 /// 点亮名粗、edit/write 内联 diff、`⎿` 结果缩进暗色 / 系统行暗斜体
 fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::new().padding(Padding::horizontal(2));
+    let block = Block::new().padding(Padding::horizontal(if app.ui.layout == "compact" {
+        1
+    } else {
+        2
+    }));
     let inner = block.inner(area);
+    app.hits.chat = inner;
     let width = inner.width.max(1) as usize;
     let visible = inner.height as usize;
     let max_scroll = app.sync_chat(width).saturating_sub(visible);
@@ -616,7 +639,26 @@ fn draw_welcome(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::styled(strings.welcome_tagline, dim));
     lines.push(Line::from(""));
     lines.push(Line::styled(strings.welcome_hint1, dim));
-    lines.push(Line::styled(strings.welcome_hint2, dim));
+    let hint = strings
+        .welcome_hint2
+        .replace("Ctrl+O", &app.ui.binding("sessions").to_uppercase())
+        .replace(
+            "F1 ",
+            &format!("{} ", app.ui.binding("help").to_uppercase()),
+        );
+    lines.push(Line::styled(hint, dim));
+    if area.height >= 14 {
+        lines.push(Line::from(""));
+        lines.push(Line::styled(
+            format!(
+                "{} /chat  ·  {} /prompts  ·  {} /ui  ·  /keys",
+                app.ui.binding("chat").to_uppercase(),
+                app.ui.binding("prompts").to_uppercase(),
+                app.ui.binding("settings").to_uppercase()
+            ),
+            accent,
+        ));
+    }
 
     let block = Block::new().padding(Padding::horizontal(2));
     let inner = block.inner(area);
@@ -640,7 +682,7 @@ fn draw_welcome(frame: &mut Frame, app: &App, area: Rect) {
 /// 右侧 完成数/总数 计数；条目 radio 标记、长条目折行悬挂缩进）。
 /// 只覆盖聊天区的旧行（跟随底部时是历史内容），不遮挡输入与状态栏；
 /// 窄终端（<50 列）不悬浮，避免大面积遮挡正文
-fn draw_todo_panel(frame: &mut Frame, app: &App, chat: Rect) {
+fn draw_todo_panel(frame: &mut Frame, app: &mut App, chat: Rect) {
     let items = app.todo_items();
     if items.is_empty() || chat.width < 50 || chat.height < 8 {
         return;
@@ -666,6 +708,7 @@ fn draw_todo_panel(frame: &mut Frame, app: &App, chat: Rect) {
         height: height.min(chat.height),
     };
 
+    app.hits.todo = area;
     let done = items
         .iter()
         .filter(|i| matches!(i.status, TodoStatus::Done))
@@ -693,10 +736,10 @@ fn input_text_width(total_width: u16) -> usize {
     total_width.saturating_sub(4).max(1) as usize
 }
 
-/// 输入框总高度：可视行数（1..=MAX_INPUT_ROWS）+ footer 行 + 上下边框
-fn input_box_height(input: &str, total_width: u16) -> u16 {
+/// 输入框总高度：可视行数 + footer 行 + 上下边框
+fn input_box_height(input: &str, total_width: u16, limit: usize) -> u16 {
     let rows = crate::app::input_layout(input, input_text_width(total_width)).len();
-    rows.clamp(1, crate::app::MAX_INPUT_ROWS) as u16 + 3
+    rows.clamp(1, limit.clamp(1, 16)) as u16 + 3
 }
 
 /// 输入框顶边框右侧的上下文预算标签（`✦ 48K`）；0 = 未知 → 不显示
@@ -909,6 +952,10 @@ fn draw_input(frame: &mut Frame, app: &mut App, area: Rect) {
         top = cursor_row + 1 - visible;
     }
     app.set_input_view(top, width);
+    app.hits.composer = Rect {
+        height: inner.height.saturating_sub(1),
+        ..inner
+    };
 
     let placeholders = app.input_buffer().placeholder_ranges();
     let token_style = Style::default().fg(theme.tool).add_modifier(Modifier::BOLD);
@@ -1124,35 +1171,43 @@ fn draw_changes(frame: &mut Frame, app: &mut App) {
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let theme = app.theme();
     let dim = Style::default().fg(theme.system);
-    let left = if !app.images.batch.is_empty() {
-        Line::styled(
+    let active = Style::default().fg(theme.accent);
+    let (left, style) = if app.agent_running() {
+        (
+            format!("{} {}", spinner(app.frame()), app.status_left()),
+            active,
+        )
+    } else if !app.images.batch.is_empty() {
+        (
             format!(
                 "{}  ·  F4",
                 app.strings()
                     .lang
                     .image_count(app.images.batch.items().len())
             ),
-            Style::default().fg(theme.accent),
-        )
-    } else if app.agent_running() {
-        Line::styled(
-            format!("{} {}", spinner(app.frame()), app.status_left()),
-            Style::default().fg(theme.accent),
+            active,
         )
     } else {
-        Line::styled(app.strings().status_ready, dim)
+        (app.strings().status_ready.to_string(), dim)
     };
     let right = match app.slash_ghost() {
-        Some((_, usage)) => Line::styled(usage.to_string(), dim),
-        None => Line::styled(
-            app.argument_hint().unwrap_or_else(|| app.status_right()),
-            dim,
-        ),
+        Some((_, usage)) => usage.to_string(),
+        None => app.argument_hint().unwrap_or_else(|| app.status_right()),
     };
-    let cols =
-        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
-    frame.render_widget(Paragraph::new(left), cols[0]);
-    frame.render_widget(Paragraph::new(right).right_aligned(), cols[1]);
+    // Keep the activity legible first. Give unused cells to session details
+    // and hints instead of losing half a narrow terminal to the ready label.
+    let width = usize::from(area.width);
+    let used = display_width(&left).min(width);
+    let available = width.saturating_sub(used + 2);
+    let left = crate::tool_display::truncate_end_display(&left, used);
+    let right = crate::tool_display::truncate_middle_display(&right, available);
+    let gap = width.saturating_sub(display_width(&left) + display_width(&right));
+    let line = Line::from(vec![
+        Span::styled(left, style),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(right, dim),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn draw_permissions(frame: &mut Frame, app: &mut App) {
@@ -1850,12 +1905,13 @@ mod tests {
     #[test]
     fn test_input_box_height_includes_footer() {
         // 1 文本行 + 1 footer 行 + 2 边框
-        assert_eq!(input_box_height("", 80), 4);
+        let limit = baiji_app::config::UiConfig::default().input_rows;
+        assert_eq!(input_box_height("", 80, limit as usize), 4);
         // 多行输入封顶：MAX_INPUT_ROWS + footer + 边框
         let long = "x\n".repeat(20);
         assert_eq!(
-            input_box_height(long.trim_end(), 80),
-            crate::app::MAX_INPUT_ROWS as u16 + 3
+            input_box_height(long.trim_end(), 80, limit as usize),
+            limit + 3
         );
     }
 

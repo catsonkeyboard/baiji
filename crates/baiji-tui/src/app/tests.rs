@@ -436,10 +436,16 @@ async fn test_render_all_layouts_no_panic() {
     terminal.clear().unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     let rows = screen(&terminal);
-    assert!(rows.iter().any(|r| r.contains("Turn 2 · 3 tools")));
+    assert!(rows.iter().any(|r| plain(r).contains("第2轮·工具3次")));
+    assert!(rows.iter().any(|r| plain(r).contains("会话")));
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.contains("Turn 2") || r.contains("steering"))
+    );
     assert!(rows.iter().any(|r| {
         r.replace(' ', "")
-            .contains(&"Esc 取消 · 输入即 steering".replace(' ', ""))
+            .contains(&"Esc 取消 · 输入可补充要求".replace(' ', ""))
     }));
     app.agent_running = false;
     app.current_turn = 0;

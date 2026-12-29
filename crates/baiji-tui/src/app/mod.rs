@@ -54,6 +54,7 @@ mod helpers;
 mod history;
 pub(crate) mod images;
 mod input;
+pub(crate) mod interaction;
 pub(crate) mod knowledge;
 mod lifecycle;
 pub(crate) mod lsp;
@@ -62,6 +63,8 @@ pub(crate) mod permissions;
 mod pickers;
 pub(crate) mod preferences;
 pub(crate) mod profiles;
+pub(crate) mod projects;
+pub(crate) mod reader;
 pub(crate) mod references;
 mod setup;
 pub(crate) mod skills;
@@ -97,8 +100,6 @@ pub use wizard::{ConfigWizard, WizardStep};
 
 /// 粘贴守卫窗口：粘贴后这么短时间内到达的 Enter 属于粘贴内容（换行），不是提交
 const PASTE_ENTER_GUARD: Duration = Duration::from_millis(150);
-/// 输入框最多可见行数（超出后滚动、保持光标可见）
-pub(crate) const MAX_INPUT_ROWS: usize = 8;
 /// 首帧渲染前的输入框文本宽度假设（↑↓ 行间移动用；渲染后以真实宽度覆盖）
 const DEFAULT_INPUT_WIDTH: usize = 76;
 
@@ -107,8 +108,14 @@ const UI_EVENT_CAPACITY: usize = 64;
 /// UI 事件：键盘输入 / 粘贴 / Agent 事件
 pub(crate) enum UiEvent {
     Key(KeyEvent),
+    Mouse(crossterm::event::MouseEvent),
     Paste(String),
+    Resize,
+    InputClosed,
     Agent(AgentEvent),
+    SessionBlocked {
+        busy: bool,
+    },
     Verifying(String),
     Verified {
         manual: bool,
@@ -142,10 +149,14 @@ pub struct App {
     templates: Vec<(String, String)>,
     status_hint: String,
     theme: Theme,
+    pub(crate) ui: baiji_app::config::UiConfig,
+    pub(crate) hits: interaction::HitMap,
+    pub(crate) reader: Option<reader::Panel>,
+    jump_message: Option<(u64, usize)>,
     lines: crate::ui::ChatHistory,
     /// 多行输入框（文本 + 光标 + 粘贴占位符）
     input: InputBuffer,
-    /// 提示词历史（↑↓ 召回；`~/.baiji/prompt-history.jsonl`，测试为纯内存）
+    /// 提示词历史（↑↓ 召回；`~/.baiji/prompt-history/`，测试为纯内存）
     history: PromptHistory,
     /// 最近一次粘贴的时刻（粘贴守卫：紧随其后的 Enter 视为换行）
     last_paste: Option<Instant>,
@@ -208,6 +219,8 @@ pub struct App {
     workdir: std::path::PathBuf,
     /// 启动时的 git 分支（向上查找 .git/HEAD）
     git_branch: Option<String>,
+    pub(crate) projects: Option<projects::Panel>,
+    project_service: Option<Arc<baiji_app::AgentService>>,
     pub(crate) usage: Option<usage::Panel>,
     budget_warnings: usage::Warnings,
     pub(crate) skills: Option<skills::Panel>,
@@ -291,6 +304,24 @@ impl App {
             templates,
             status_hint,
             theme,
+            ui: baiji_app::config::UiConfig {
+                theme: if theme == Theme::light() {
+                    "light"
+                } else {
+                    "dark"
+                }
+                .into(),
+                language: if lang == crate::i18n::Lang::Zh {
+                    "zh"
+                } else {
+                    "en"
+                }
+                .into(),
+                ..Default::default()
+            },
+            hits: Default::default(),
+            reader: None,
+            jump_message: None,
             settings,
             external_commands,
             config_path,
@@ -332,6 +363,8 @@ impl App {
             workdir,
             git_branch: None,
             lsp: None,
+            projects: None,
+            project_service: None,
             usage: None,
             budget_warnings: Default::default(),
             skills: None,
@@ -357,7 +390,7 @@ impl App {
         self.history = history;
     }
 
-    pub async fn run(&mut self) -> Result<()> {
+    async fn load_workspace(&mut self) {
         {
             let history = self.session.history().await;
             if !history.is_empty() {
@@ -366,6 +399,9 @@ impl App {
         }
         self.load_checkpoints();
         self.show_task_progress();
+    }
+    pub async fn run(&mut self) -> Result<()> {
+        self.load_workspace().await;
         let mut terminal = ratatui::try_init()?;
         // bracketed paste（粘贴以事件送达）+ kitty 键盘协议（Shift+Enter 可区分）；
         // 退出与 panic 路径都会恢复（见 terminal.rs）
@@ -377,6 +413,7 @@ impl App {
     }
 
     async fn event_loop(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
+        terminal.draw(|frame| crate::ui::draw(frame, self))?;
         let (ui_tx, mut ui_rx) = mpsc::channel(UI_EVENT_CAPACITY);
 
         // 键盘监听线程：crossterm read 是阻塞 IO，放到独立线程
@@ -388,20 +425,33 @@ impl App {
                     CrosstermEvent::Key(key) if key.kind != KeyEventKind::Release => {
                         Some(UiEvent::Key(key))
                     }
+                    CrosstermEvent::Mouse(mouse)
+                        if matches!(
+                            mouse.kind,
+                            crossterm::event::MouseEventKind::Down(_)
+                                | crossterm::event::MouseEventKind::ScrollDown
+                                | crossterm::event::MouseEventKind::ScrollUp
+                        ) =>
+                    {
+                        Some(UiEvent::Mouse(mouse))
+                    }
                     CrosstermEvent::Paste(text) => Some(UiEvent::Paste(text)),
+                    CrosstermEvent::Resize(..) => Some(UiEvent::Resize),
                     _ => None,
                 };
                 if let Some(event) = forwarded
                     && key_tx.blocking_send(event).is_err()
                 {
-                    break;
+                    return;
                 }
             }
+            let _ = key_tx.blocking_send(UiEvent::InputClosed);
         });
 
         /// select! 各分支产出（统一在 select 之后处理，避免借用冲突）
         enum LoopEvent {
             Tick,
+            Project(projects::Result),
             Budget(Option<Vec<baiji_app::usage::Budget>>),
             Inputs,
             Dialog(ConfirmDialog),
@@ -426,6 +476,7 @@ impl App {
         const FRAME_BATCH: usize = 32;
         let mut inputs = Vec::with_capacity(FRAME_BATCH);
         loop {
+            terminal::sync_mouse(self.ui.mouse);
             // An idle editor only wakes for actual input, resize or async results.
             if !self.agent_running {
                 self.budget_warnings.schedule(&self.session);
@@ -441,6 +492,8 @@ impl App {
 
             let event = tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(250)), if animate => LoopEvent::Tick,
+                result = projects::Panel::receive(&mut self.projects)=>LoopEvent::Project(result),
+                _ = reader::Panel::receive(&mut self.reader)=>LoopEvent::Models,
                 _ = usage::Panel::receive(&mut self.usage) => LoopEvent::Models,
                 alerts = self.budget_warnings.receive()=>LoopEvent::Budget(alerts),
                 _ = skills::Panel::receive(&mut self.skills) => LoopEvent::Models,
@@ -476,6 +529,19 @@ impl App {
                         return Ok(());
                     }
                 }
+                LoopEvent::Project(result) => {
+                    if self.apply_project(result).await {
+                        // Old approvals and pending Git refreshes belong to the old root.
+                        confirm_rx = self.confirm_rx.take();
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        dirty_rx = rx;
+                        self.dirty_tx = Some(tx);
+                        self.spawn_dirty_refresh();
+                        // The next normal draw diffs the full screen. Terminal::clear
+                        // also queries the cursor, racing our input reader.
+                    }
+                    terminal.draw(|frame| crate::ui::draw(frame, self))?;
+                }
                 LoopEvent::Budget(alerts) => {
                     self.show_budget_warnings(alerts);
                     terminal.draw(|frame| crate::ui::draw(frame, self))?;
@@ -484,9 +550,24 @@ impl App {
                     let mut batch = inputs.drain(..);
                     while let Some(input) = batch.next() {
                         match input {
+                            UiEvent::Resize => {}
+                            UiEvent::InputClosed => {
+                                self.control.cancel.cancel();
+                                self.dismiss_pending(ConfirmationDecision::Deny(
+                                    "input closed".into(),
+                                ));
+                                return Ok(());
+                            }
                             UiEvent::Key(key) => {
                                 if self.handle_key(key, &ui_tx).await {
                                     return Ok(());
+                                }
+                            }
+                            UiEvent::Mouse(mouse) => {
+                                if let Some(key) = self.wheel_key(mouse) {
+                                    self.handle_key(key, &ui_tx).await;
+                                } else {
+                                    self.mouse(mouse);
                                 }
                             }
                             UiEvent::Paste(text) => self.handle_paste(text),
@@ -496,6 +577,9 @@ impl App {
                             }
                             UiEvent::Verified { manual, report } => {
                                 self.finish_verification(manual, report, &ui_tx)
+                            }
+                            UiEvent::SessionBlocked { busy } => {
+                                self.session_blocked(busy);
                             }
                             UiEvent::Agent(event) => {
                                 let delta = matches!(
@@ -565,8 +649,16 @@ impl App {
             return true;
         }
 
+        if self.reader.is_some() {
+            self.reader_key(key);
+            return false;
+        }
         if self.usage.is_some() {
             self.usage_key(key);
+            return false;
+        }
+        if self.projects.is_some() {
+            self.project_key(key);
             return false;
         }
         if self.skills.is_some() {
@@ -681,8 +773,7 @@ impl App {
             return false;
         }
 
-        if key.code == KeyCode::F(1) {
-            self.open_help("");
+        if self.shortcut(key) {
             return false;
         }
         // 粘贴守卫：部分终端在 bracketed paste 之后补发一个回车——
@@ -698,8 +789,6 @@ impl App {
         match key.code {
             KeyCode::Char('v') if ctrl => self.image_command("paste"),
             KeyCode::Char('g') if ctrl => self.image_command("capture"),
-            KeyCode::F(4) => self.image_command(""),
-            KeyCode::F(6) => self.index_draft(),
             KeyCode::Esc if !self.images.batch.is_empty() => self.images.clear(),
             KeyCode::Esc => {
                 if self.agent_running {
@@ -731,10 +820,6 @@ impl App {
             }
             // Ctrl+J（LF）：不依赖修饰键上报的换行
             KeyCode::Char('j') if ctrl => self.input.insert_newline(),
-            KeyCode::Char('o') if ctrl && !self.images.batch.is_empty() => self.image_blocked(),
-            KeyCode::Char('o') if ctrl => {
-                self.open_picker("");
-            }
             KeyCode::Tab => {
                 // Tab 接受输入框里的灰色补全（ghost）——补全为完整命令 + 尾随空格
                 if let Some((name, _)) = self.slash_ghost() {
@@ -818,13 +903,19 @@ impl App {
                         | "lsp"
                         | "skills"
                         | "subagents"
+                        | "projects"
                         | "usage"
+                        | "chat"
+                        | "copy"
+                        | "prompts"
+                        | "keys"
+                        | "ui"
                 )
             {
                 let quit = self.dispatch_slash(cmd, args, ui_tx, None).await;
                 if self.btw.is_some() || self.menu.is_some() {
                     self.input.clear();
-                } else {
+                } else if self.reader.is_none() {
                     self.jump_to_bottom();
                 }
                 return quit;
@@ -1091,6 +1182,8 @@ impl App {
     }
 
     fn reset_session_state(&mut self) {
+        self.reader = None;
+        self.jump_message = None;
         self.control.permissions = None;
         self.selection = Default::default();
         self.active_attachments = 0;
@@ -1239,9 +1332,8 @@ impl App {
                     }
                 }
                 Role::System => {
-                    self.lines.push(ChatLine::System(
-                        "[conversation summary injected]".to_string(),
-                    ));
+                    self.lines
+                        .push(ChatLine::System(self.strings.lang.summary_marker().into()));
                 }
             }
         }
@@ -1250,6 +1342,12 @@ impl App {
 
     /// 处理 Agent 事件（`ui_tx` 供自动接力发起下一次 run）
     fn handle_agent_event(&mut self, event: AgentEvent, ui_tx: &mpsc::Sender<UiEvent>) {
+        if !matches!(
+            event,
+            AgentEvent::RetryScheduled { .. } | AgentEvent::StreamRestarted
+        ) {
+            self.lifecycle.retry = None;
+        }
         match event {
             AgentEvent::TurnStarted { turn } => {
                 if self.verification.repairs > 0 {
@@ -1260,7 +1358,18 @@ impl App {
             }
             // 持久化层的内部事件（Harness 不转发），UI 无需处理
             AgentEvent::MessageCommitted { .. } => {}
-            AgentEvent::RetryScheduled { .. } => {}
+            AgentEvent::RetryScheduled {
+                attempt,
+                delay_ms,
+                kind,
+            } => {
+                self.lifecycle.retry = Some(lifecycle::RetryWait {
+                    attempt,
+                    kind,
+                    started: Instant::now(),
+                    delay: Duration::from_millis(delay_ms),
+                });
+            }
             AgentEvent::StreamRestarted => {
                 self.streaming.clear();
                 self.thinking.clear();
@@ -1320,8 +1429,8 @@ impl App {
             AgentEvent::TurnFinished { .. } => self.thinking.clear(),
             AgentEvent::RunCompleted { answer } => {
                 if !self.streaming.is_empty() {
-                    self.lines.push(ChatLine::assistant(self.streaming.clone()));
-                    self.streaming.clear();
+                    self.lines
+                        .push(ChatLine::assistant(std::mem::take(&mut self.streaming)));
                 } else if !answer.is_empty() {
                     self.lines.push(ChatLine::assistant(&answer));
                 }
@@ -1338,13 +1447,14 @@ impl App {
                 }
             }
             AgentEvent::RunFailed { error } => {
-                self.streaming.clear();
-                self.thinking.clear();
+                self.keep_partial_reply();
+                let error = self.recovery_preview(&error);
                 self.lines.push(ChatLine::System(crate::i18n::fill(
                     self.strings.run_error_tpl,
                     &[&error],
                 )));
                 self.finish_run();
+                self.suggest_recovery();
             }
             AgentEvent::Interrupted => {
                 self.streaming.clear();
@@ -1353,6 +1463,7 @@ impl App {
                     .push(ChatLine::System(self.strings.run_cancelled.to_string()));
                 self.run_interrupted = true; // 中断后本次接力链终止
                 self.finish_run();
+                self.suggest_recovery();
             }
         }
     }
@@ -1422,7 +1533,57 @@ impl App {
         self.lines.remember_result(call, at, output, is_error);
     }
 
+    fn recovery_preview(&self, text: &str) -> String {
+        let (body, cut, _) = reader::bounded_preview(text, &self.settings.api_key, 4096);
+        let mut shown = crate::markdown::sanitize(&body);
+        if cut {
+            shown.push('…');
+        }
+        shown
+    }
+
+    fn keep_partial_reply(&mut self) {
+        let text = std::mem::take(&mut self.streaming);
+        if text.trim().is_empty() {
+            return;
+        }
+        let preview = self.recovery_preview(&text);
+        self.lines.push(ChatLine::System(format!(
+            "{}\n{preview}",
+            self.strings.lang.partial_label()
+        )));
+    }
+
+    fn session_blocked(&mut self, busy: bool) {
+        // Retrying a stale session can lose queued corrections. Do not run
+        // follow-ups or checks until the user reopens the saved session.
+        self.keep_partial_reply();
+        self.lifecycle.pending = None;
+        self.verification.conversation = false;
+        self.control.permissions = None;
+        self.dismiss_pending(ConfirmationDecision::Deny("session unavailable".into()));
+        self.finish_run();
+        self.restore_steering_draft();
+        self.lines.push(ChatLine::System(
+            self.strings.lang.session_blocked(busy, &self.session_id),
+        ));
+    }
+
+    fn suggest_recovery(&mut self) {
+        if self.verification.conversation
+            && self.control.steering.is_empty()
+            && let Some(progress) = self.session.task_progress()
+            && let Some(hint) = self.strings.lang.recovery_hint(&progress)
+        {
+            self.lines.push(ChatLine::System(hint.into()));
+        }
+    }
+
     fn finish_run(&mut self) {
+        self.lifecycle.retry = None;
+        self.thinking = String::new();
+        self.streaming = String::new();
+        self.budget_warnings.schedule(&self.session);
         self.agent_running = false;
         if self.images.running.take().is_some() || self.session.routing_report().is_some() {
             if let Some(report) = self.session.routing_report()
@@ -1467,10 +1628,18 @@ impl App {
         };
         let used = self.auto_turns.to_string();
         let max = self.auto.max_turns.to_string();
-        self.lines.push(ChatLine::System(crate::i18n::fill(
-            self.strings.auto_continue_tpl,
-            &[&used, &max],
-        )));
+        let mut notice = crate::i18n::fill(self.strings.auto_continue_tpl, &[&used, &max]);
+        if let Some(task) = self.session.task_progress()
+            && let Some(id) = task.next_id
+        {
+            notice.push_str(&self.strings.lang.next_step(
+                id,
+                task.done,
+                task.total,
+                task.stagnant_runs,
+            ));
+        }
+        self.lines.push(ChatLine::System(notice));
         self.scroll_to_bottom();
         self.spawn_run(next.to_owned(), ui_tx);
     }
@@ -1666,6 +1835,7 @@ impl App {
         }
         let session = self.session.clone();
         let internal_error = self.strings.run_internal_error;
+        let lang = self.strings.lang;
         tokio::spawn(async move {
             use futures::FutureExt as _;
             let run = session.run_streaming(action, &control, |event| async {
@@ -1677,7 +1847,20 @@ impl App {
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!(internal_error)));
             if let Err(e) = &result {
-                tracing::error!("agent run failed: {e}");
+                let conflict = e.downcast_ref::<baiji_app::SessionConflict>();
+                if conflict.is_some() || session.requires_resume() {
+                    let busy = matches!(conflict, Some(baiji_app::SessionConflict::Busy));
+                    let _ = ui_tx.send(UiEvent::SessionBlocked { busy }).await;
+                    return;
+                }
+                let kind = baiji_agent::error_kind(e);
+                tracing::error!(kind, "agent run failed");
+                if let Some(hint) = lang.provider_hint(kind) {
+                    let _ = ui_tx
+                        .send(UiEvent::Agent(AgentEvent::RunFailed { error: hint.into() }))
+                        .await;
+                    return;
+                }
             }
             let _ = ui_tx
                 .send(UiEvent::Agent(RunSummary::terminal(result)))
@@ -1691,11 +1874,34 @@ impl App {
     }
 
     pub(crate) fn status_left(&self) -> String {
+        let lang = self.strings.lang;
+        if self.agent_running
+            && (self.lifecycle.pending.is_some() || self.control.cancel.is_cancelled())
+        {
+            return lang.stopping_status().into();
+        }
+        if self.pending.is_some() {
+            return lang.approval_status().into();
+        }
         if self.verification.running {
-            return self.strings.lang.verification().running.into();
+            return lang.verification().running.into();
         }
         if self.agent_running {
-            format!("Turn {} · {} tools", self.current_turn, self.tool_calls)
+            if let Some(retry) = &self.lifecycle.retry {
+                return lang.retry_status(retry.attempt, retry.remaining_seconds(), retry.kind);
+            }
+            let mut status = lang.running_status(self.current_turn, self.tool_calls);
+            if let Some(r) = self.session.subagent_runs()
+                && r.active_count() > 0
+            {
+                status.push_str(&format!(
+                    " · {} {} {}",
+                    self.ui.binding("subagents").to_uppercase(),
+                    self.strings.lang.child(crate::i18n::subagents::Word::Jobs),
+                    r.active_count()
+                ));
+            }
+            status
         } else {
             self.strings.status_ready.to_string()
         }
@@ -1735,6 +1941,8 @@ impl App {
 
     // 访问器供 ui 模块渲染
     pub(crate) fn sync_chat(&mut self, width: usize) -> usize {
+        self.lines
+            .configure(self.ui.layout == "compact", self.ui.fold_tools);
         self.lines.sync(
             width,
             &self.theme,
@@ -1742,6 +1950,12 @@ impl App {
             &self.thinking,
             &self.streaming,
         );
+        if let Some((id, offset)) = self.jump_message.take()
+            && let Some(row) = self.lines.row_of(id)
+        {
+            self.follow_bottom = false;
+            self.scroll = row.saturating_sub(offset);
+        }
         self.lines.total_rows()
     }
 
@@ -1799,7 +2013,9 @@ impl App {
 
     /// 是否有覆盖层（会话选择器 / 子代理面板 / 向导 / 确认弹窗）：此时不显示输入框光标
     pub(crate) fn overlay_active(&self) -> bool {
-        self.usage.is_some()
+        self.reader.is_some()
+            || self.usage.is_some()
+            || self.projects.is_some()
             || self.skills.is_some()
             || self.lsp.is_some()
             || self.knowledge.is_some()
@@ -1997,7 +2213,15 @@ impl App {
         if self.subagents_panel.is_some() {
             return;
         }
+        if let Some(p) = &mut self.reader {
+            p.paste(&text);
+            return;
+        }
         if self.usage.is_some() {
+            return;
+        }
+        if let Some(p) = &mut self.projects {
+            p.paste(&text);
             return;
         }
         if let Some(p) = &mut self.skills {

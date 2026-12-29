@@ -6,10 +6,11 @@
 //! - Ctrl+O 打开会话选择器（切换 / 分叉）
 //! - HITL：确认请求弹出对话框（y/a/n），由 [`InteractiveApprover`] 桥接
 //! - 多行输入框：Shift/Alt+Enter、Ctrl+J、行尾 `\` 换行；光标编辑；粘贴保留换行
-//! - ↑↓ 提示词历史（`~/.baiji/prompt-history.jsonl`）；Shift+↑↓ / PageUp/PageDown 滚动，
+//! - ↑↓ 提示词历史（`~/.baiji/prompt-history/`）；Shift+↑↓ / PageUp/PageDown 滚动，
 //!   仅在视图贴底时随新内容回底
 
 mod app;
+mod clipboard;
 mod confirm;
 mod diff;
 mod i18n;
@@ -64,6 +65,19 @@ pub async fn run(
     .await
 }
 
+/// The CLI opts into workspace switching. Embedded callers of run_session
+/// retain their supplied approval policy and application service boundaries.
+pub async fn run_workspace(
+    service: Arc<baiji_app::AgentService>,
+    opened: baiji_app::projects::Opened,
+    confirm_rx: Option<UnboundedReceiver<ConfirmDialog>>,
+) -> Result<()> {
+    let mut app = app::App::for_workspace(service, opened, confirm_rx);
+    let result = app.run().await;
+    app.shutdown_workspace().await;
+    result
+}
+
 /// 使用应用层准备好的会话进入 TUI。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session(
@@ -77,10 +91,11 @@ pub async fn run_session(
     jobs: Option<Arc<baiji_app::JobRegistry>>,
     lang: Lang,
 ) -> Result<()> {
-    // 提示词历史与全局配置同目录：~/.baiji/prompt-history.jsonl
     let history_path = config_path
         .parent()
-        .map(|dir| dir.join("prompt-history.jsonl"));
+        .zip(session.workdir())
+        .map(|(home, root)| baiji_app::projects::history_path(home, root));
+    let lsp = session.lsp().cloned();
     let mut app = app::App::new(
         session,
         theme,
@@ -95,7 +110,12 @@ pub async fn run_session(
     if let Some(path) = history_path {
         app.set_prompt_history(app::PromptHistory::load(path));
     }
-    app.run().await
+    let result = app.run().await;
+    drop(app);
+    if let Some(manager) = lsp {
+        manager.shutdown().await;
+    }
+    result
 }
 
 #[cfg(test)]

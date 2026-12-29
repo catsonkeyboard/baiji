@@ -13,6 +13,8 @@ pub(crate) mod memory;
 pub(crate) mod permissions;
 pub(crate) mod preferences;
 pub(crate) mod profiles;
+pub(crate) mod projects;
+pub(crate) mod reader;
 mod routing;
 mod run;
 pub(crate) mod skills;
@@ -1020,7 +1022,7 @@ impl Strings {
             refs_empty: "没有匹配的路径，请使用项目内相对路径。",
             refs_error: "无法引用 {}。请检查路径，或用 @@ 保留普通文本。",
             refs_busy: "本轮结束或取消后才能添加引用，已保留草稿。",
-            input_running_title: " Esc 取消 · 输入即 steering ",
+            input_running_title: " Esc 取消 · 输入可补充要求 ",
             input_plan_title: " ⏸ 计划模式（只读） · /plan off 退出 ",
             input_plan_await_title: " ⏸ /plan approve 执行计划 · Esc 取消审批 ",
             input_paste_placeholder_tpl: "[已粘贴 {} 行]",
@@ -1031,10 +1033,10 @@ impl Strings {
             status_plan_readonly: "计划·只读",
             status_plan_await: "计划·待执行",
             status_saved_tpl: "省 {} (~{} tok)",
-            status_auto_tpl: "自动 {}/{}",
-            status_session_tpl: "session {}",
+            status_auto_tpl: "接力 {}/{}",
+            status_session_tpl: "会话 {}",
             welcome_tagline: "terminal AI coding agent · 终端 AI 编程助手",
-            welcome_hint1: "Enter 发送 · Shift+Enter 换行 · 运行中输入为 steering · Esc 取消",
+            welcome_hint1: "Enter 发送 · Shift+Enter 换行 · 运行中可补充要求 · Esc 取消",
             welcome_hint2: "↑↓ 历史 · PgUp/PgDn 滚动 · Ctrl+O 会话 · F1 /help 帮助 · Ctrl+C 退出",
             todo_title: "任务清单",
             todo_overflow_tpl: "… 还有 {} 项",
@@ -1078,16 +1080,16 @@ impl Strings {
             run_internal_error: "运行期间发生内部错误。",
             run_error_tpl: "✗ 出错: {}",
             run_cancel_requested: "已请求取消…",
-            steering_prefix_tpl: "（steering）{}",
-            auto_stopped_tpl: "⏹ 自动接力停止：达到轮次上限 {}（todo 仍有未完成项，可手动继续）",
-            auto_continue_tpl: "⏩ 自动接力（轮次 {}/{}）：todo 未完成，继续任务（Esc 可停）",
+            steering_prefix_tpl: "（补充要求）{}",
+            auto_stopped_tpl: "⏹ 自动接力停止：达到轮次上限 {}（仍有待办未完成，可手动继续）",
+            auto_continue_tpl: "⏩ 自动接力（轮次 {}/{}）：待办未完成，继续任务（Esc 可停）",
             plan_on: "⏸ 计划模式已开启（只读）— 写/编辑/bash 被禁用；/plan off 退出",
             plan_off: "▶ 计划模式已关闭，恢复完整工具",
             plan_awaiting: "⏸ 审阅后用 /plan approve 执行，输入新要求可修改计划，Esc 取消审批。",
             plan_not_ready: "当前没有待批准的计划。请让模型在“## 计划”标题下列出编号步骤。",
             plan_execute_tpl: "⏩ 执行计划：{}",
             plan_confirm_cancelled: "已取消执行确认（仍处于计划模式）",
-            plan_steering_tpl: "（steering·规划）{}",
+            plan_steering_tpl: "（补充要求·规划）{}",
             plan_on_label: "开启（只读）",
             plan_off_label: "关闭",
             cmd_help_tpl: "命令 · {}",
