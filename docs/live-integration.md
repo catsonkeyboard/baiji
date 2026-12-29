@@ -2,7 +2,11 @@
 
 ## 复测入口
 
-在仓库根目录运行，先准备好锁定的 Cargo 依赖。下列各组测试独立执行。
+在仓库根目录运行，先准备好锁定的 Cargo 依赖。可分别执行下列各组，也可使用[整体验收入口](product-acceptance.md#复测入口)。
+
+### 连续使用与性能
+
+[专项验收记录](daily-use.md)涵盖真实 Rust 工作区副本的测试开发、压缩与跨进程恢复、伪终端响应时间以及长会话阅读器。使用 `python3 -B scripts/verify_daily.py` 单独复跑。统一入口添加 `--daily` 后也会运行此场景。
 
 ### 本地 HTTP 和 MCP
 
@@ -23,7 +27,7 @@ cargo build --release --offline --locked -p baiji
 python3 -B -u scripts/verify_projects.py
 ```
 
-需要 Unix、Rust 工具链含 rustfmt 和 Clippy、Node.js 与 npm、Python 3 和 pytest（也可用 uv 从本地缓存构建临时环境）、JDK 17 及以上、Maven 3.9 和可用的离线依赖。测试工程使用 JUnit 5.12.2 与 Surefire 3.5.4。该测试不需要模型凭证。阶段 13 已在 macOS 上实际跑过 Cargo 四项检查、npm 构建和测试、pytest、Maven 多模块编译和 JUnit 测试。Gradle 仅覆盖计划生成。
+需要 Unix、Rust 工具链含 rustfmt 和 Clippy、Node.js 与 npm、Python 3 和 pytest（也可用 uv 从本地缓存构建临时环境）、JDK 17 及以上、Maven 3.9 和可用的离线依赖。测试工程使用 JUnit 5.12.2 与 Surefire 3.5.4。该测试不需要模型凭证。阶段 13 已在 macOS 上实际跑过 Cargo 四项检查、npm 构建和测试、pytest、Maven 多模块编译和 JUnit 测试。整体验收还通过 `python3 -B scripts/verify_projects.py --gradle /absolute/path/to/gradle` 使用本机已有的 Gradle 8.13 和发行包中的 JUnit 4、Hamcrest。临时包装脚本以 `--offline --no-daemon` 执行 `:modules:core:test`，核对 JUnit XML、成功标记与未选模块的隔离。
 
 ### CLI 自动化协议
 
@@ -46,6 +50,12 @@ python3 -B scripts/verify_images.py
 python3 -B scripts/verify_routing.py
 python3 -B scripts/verify_memory.py
 python3 -B scripts/verify_index.py
+python3 -B scripts/verify_lsp.py
+python3 -B scripts/verify_skills.py
+python3 -B scripts/verify_subagents.py
+python3 -B scripts/verify_workspaces.py
+python3 -B scripts/verify_usage.py
+python3 -B scripts/verify_tui.py
 ```
 
 配置中心脚本检查分层编辑、重启与密钥绑定。多供应商脚本用两个网关检查不同配置的鉴权、模型列表、能力筛选、收藏、固定测试请求、401、切换和重启。两者都核对终端输出和会话中没有凭证。图片脚本用合成 PNG 验证预览与移除、图文混合、源文件改变、错误回显和中断恢复。真实系统剪贴板及截图权限需在目标桌面环境另外验收。
@@ -56,19 +66,64 @@ python3 -B scripts/verify_index.py
 
 [索引验收脚本](../scripts/verify_index.py)先在无配置状态下核对索引统计、命名流程、同长度修改和代码推荐，再用回环接口检查 F6 预览、快照一致性与后续消息隔离。索引文件中不应出现合成源码正文。
 
+[LSP 协议验收](../scripts/verify_lsp.py) 还会在临时项目启动测试用 stdio 子进程，核对启动确认、跳转、取消、重启、旧版本过滤、超时、编辑后复查与模型修复。终端验收还会在两次差异审批前分别核对磁盘内容，确保修复写入需独立确认。
+
+[技能和扩展验收](../scripts/verify_skills.py) 需要同一构建目录下的 `baiji` 和 `mock-mcp-server`。用 `cargo build --offline --locked --release -p baiji -p baiji-extensions` 构建。在允许使用临时 MCP 测试进程和回环接口时运行。脚本只授权临时项目的合成配置，核对中英文面板、插件状态、MCP 工具参数、失败诊断、技能启停和热重载，检查下一次请求的系统提示和工具定义，并验证管理操作未写入会话。
+
+[子代理验收](../scripts/verify_subagents.py) 用回环模型同时返回三个任务，检查流式预览、独立取消、原序配对、重试和汇总，核对手动重试结果未进入对话。另用中文终端检查并发限制和排队取消。在安装 jsonschema 的环境设置 `BAIJI_VALIDATE_SCHEMA=1` 可校验 CLI 输出格式。[路由脚本](../scripts/verify_routing.py) 同时校验子代理故障切换后的实际模型。
+
+[工作区验收](../scripts/verify_workspaces.py) 创建两个同名临时项目，使用回环模型、合成钩子和中英文终端。核对 `-C`、会话归属、跨项目记忆和模型读取限制、目录授权撤销、切换失败回退、写入审批、固定列表以及同名项目使用相同 MCP 配置时的独立信任记录。
+
+[用量验收](../scripts/verify_usage.py) 使用合成价格与可控的计量数据，验证缓存拆分、价格快照、未计价请求、跨项目查询、续会话统计、预算预警、记录关闭和写入失败。使用 `BAIJI_VALIDATE_SCHEMA=1` 可同步验证计量输出结构。路由与子代理脚本另行检查故障切换归属以及主任务、子任务统计不重计。
+
+[终端个性化验收](../scripts/verify_tui.py) 验证配色、快捷键重映射、布局热更新、工具组折叠、搜索、鼠标滚轮与点击、历史回填及复制确认。在隔离伪终端中比对 OSC 52 解码后的代码，包含中文、制表符和换行。测试无需访问真实系统剪贴板。系统剪贴板和不同终端的协议支持情况需在实际桌面环境单独验证。
+
+### 智能编码质量评测
+
+运行 `python3 -B scripts/verify_quality.py`。该[回归脚本](../scripts/verify_quality.py)覆盖跨模块修改、JSON 业务断言、自动修复、费用口径、样本一致性和子代理分歧。`BAIJI_VALIDATE_SCHEMA=1` 可附加自动化输出校验。两种真实模型对比与结果解读见[评测手册](coding-quality.md)。
+
+### 大型项目与多代理协作
+
+运行 `python3 -B scripts/verify_collaboration.py`。该[专项脚本](../scripts/verify_collaboration.py)检查超过全局文件上限的项目、组合目录增量刷新、子代理分工、共享预算、外部修改冲突、下游回归和终端汇总。设置 `BAIJI_VALIDATE_SCHEMA=1` 可同时验收 JSON 结果。详见[操作手册](large-project-collaboration.md)。
+
+### 工程依赖与任务恢复
+
+运行 `python3 -B scripts/verify_engineering.py`，检查三层反向依赖、Git 变更、模型调序、未修正文件、跨进程继续和终端交互。开启 `BAIJI_VALIDATE_SCHEMA=1` 可附加结构化结果校验。回环与真实接口的覆盖范围见[工程任务手册](engineering-execution.md)。
+
+### 智能编码专项
+
+[跨文件回归](../scripts/verify_coding.py)通过回环接口检查批量计划、精确替换、权限拒绝、取消、审批期间外部修改及重复搜索。合成模型产生预定工具调用，真实 Python 测试验证改动结果。命令与实测边界见[智能编码手册](intelligent-coding.md)。
+
+### 本机语言服务器
+
+仅在已允许启动本机语言服务器的环境运行 `python3 -B scripts/verify_lsp_servers.py`。该脚本分别创建四个临时项目，调用本机已有的 Rust、Java、TypeScript、Python 服务器，检查定义位置、错误报告和来源。另在 TypeScript 项目中验证跨文件定义、类型定位、引用、文档和签名。可加 `--language rust` 等选项单独运行。使用隔离 HOME 和离线 Cargo，其他语言服务器仍遵循本机工具链行为。不会安装工具。Python 若显示 `tree-sitter`，只验证了本地语法补充，未证明服务器具备类型诊断能力。
+
 ### 智谱 Coding 真实调用
 
-[十五项真实接口测试](../tests/live_glm.rs)会消耗智谱 API 配额。它们在 Unix 系统上运行，要求全局配置使用智谱内置 `coding` 端点、指定模型且没有自定义网关或协议覆盖。可用全局配置中的密钥或相应环境变量。不要将密钥写入测试命令。
+[二十八项真实接口测试](../tests/live_glm.rs)会消耗智谱 API 配额。它们在 Unix 系统上运行，要求全局配置使用智谱内置 `coding` 端点、指定模型且没有自定义网关或协议覆盖。可用全局配置中的密钥或相应环境变量。不要将密钥写入测试命令。
 
 ```bash
 BAIJI_LIVE_GLM=1 cargo test --offline --locked --release -p baiji \
   --test live_glm -- --ignored --test-threads=1
 ```
 
-`--offline` 限制 Cargo 获取依赖。十一项用例通过 CLI 子进程调用真实 API，临时问答、代码审查、提交分组和配置检测直接测试应用层接口，均需联网。默认 `cargo test` 忽略这十五项，单独传 `--ignored` 也需要设置上面的开关才能发出请求。
+`--offline` 限制 Cargo 获取依赖。测试通过 CLI 子进程、常驻协议和应用层接口调用真实 API，均需联网。默认 `cargo test` 忽略这二十八项，单独传 `--ignored` 也需要设置上面的开关才能发出请求。
 
-每项用例隔离用户目录和工作目录。临时配置只保留环境变量引用，禁用 Web、项目指令、外部代理、技能和命令钩子，不使用 `--yes`。每次 CLI 命令最多 3 轮、单次输出上限 1,024 token、关闭传输重试，90 秒超时。CLI 用例检查标准输出、标准错误、会话和日志中是否出现本次密钥的原值。
+每项用例隔离用户目录和工作目录。临时配置只保留环境变量引用，禁用 Web、项目指令、外部代理和命令钩子。只有技能用例启用临时目录内的合成技能。所有用例均不使用 `--yes`。每次 CLI 命令最多 3 轮、单次输出上限 1,024 token、关闭传输重试，90 秒超时。CLI 用例检查标准输出、标准错误、会话和日志中是否出现本次密钥的原值。
 
+- 跨文件编码用例直接使用隔离的 AgentRuntime，仅提供 `read`、`edit` 两个工具。最多 6 轮、单轮 1,536 Token、每题 120 秒。测试通过受限语法检查器核对业务输入。额外设置 `BAIJI_COMPARE_GLM=1` 时从智谱模型目录选择另一个文本模型，增加调用量。
+- 分歧用例允许内置 `task`，让两个无工具角色根据不同的合成证据检查同一命题，核对子代理计数和主代理答复。
+- 影响分析用例使用随机测试文件名，核对模型仅调用一次 `imports` 且从间接调用关系找到该测试。
+- 调序用例恢复带进展备注和非连续编号的待办，核对一次 `replan` 正确调整依赖顺序，保留已完成项和备注。
+- 规划用例通过自然语言要求拆解两个跨文件步骤及最终验收项，核对真实模型的一次调用、会话落盘、待执行状态及工作区未写入。
+- 连续工单用例需要本机 `rustc`。在临时目录编译合成的 Rust 测试模块，四次调用 CLI，读取失败报告、选择修复方案、复查更新后的附件并核对原工单。测试只应用预先定义的固定替换，不执行模型返回的内容。
+- 常驻协议用例对比流式文本和终结回答，重读同一会话，核对保存的任务状态与最后一条进度一致。
+- 用量用例使用合成单价及低额提醒阈值，检查真实 Token、供应商归属、跨进程查询和账本隐私。该测试不验证供应商实际账单。
+- 工作目录用例在启动目录与目标项目分别放置同名文件，验证模型通过相对路径读取选中项目的随机编号，跨目录恢复会话会提前失败。
+- 协作用例在隔离项目内允许内置 `task`，要求两个无工具角色在同一轮提交随机编号。核对主代理合并回答、重叠数量、共享用量和路径隐私。
+- 子代理用例创建禁用工具的临时角色，用随机编号验证一次 `task` 分派、结果隔离和独立 Token 记录。仅在该测试配置中允许直接调用内置 `task`。
+- 技能用例在用户和项目目录各放一个同名技能，使用随机代号确认模型只调用一次 `skill` 并读取项目版本。
+- LSP 用例要求 Python 3，在隔离目录中启动合成 stdio 服务器，核对模型只调用一次 `lsp hover` 并读到文档代号，服务器未继承智谱密钥。
 - 任务选码测试在临时 Rust 函数内写入随机编号，使用 `--auto-refs`，要求模型无需调用工具即可读出编号，原始用户消息和会话不包含函数体。
 - 项目记忆测试把随机生成的代号写入临时记忆库，核对智谱在新会话里直接读到该代号、未调用工具，且用户消息中不包含管理操作。
 - 任务路由测试在隔离配置里只选择已配置的智谱 Coding 模型，以一次请求的额度核对最终模型、任务类型、请求次数和配置不变。跨供应商故障使用本地模拟网关验证。

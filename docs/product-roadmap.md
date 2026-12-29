@@ -2,7 +2,7 @@
 
 本路线按功能依赖和日常使用场景分阶段执行。阶段编号不对应版本号。完成一个阶段后可以直接进入下一阶段，无需打包、打标签、提交或发布。提交、推送和发布分别按明确授权执行。
 
-**当前进度**　已完成阶段 01～22 的基础实现。下一阶段为 23「LSP 集成」。
+**当前进度**　已完成阶段 01～29 的基础实现。[整体产品验收记录](product-acceptance.md)汇总了跨入口复测、已修复问题和待验收边界。后续已完成[真实项目连续使用与性能专项](daily-use.md)、[产品精细化验收](product-polish.md)、[智能编码增强](intelligent-coding.md)、[工程依赖分析与自主任务执行](engineering-execution.md)、[大型项目智能编码与多代理协作](large-project-collaboration.md)和[智能编码质量评测与可靠性](coding-quality.md)。完整 Pet.app 窗口与 Linux 运行时仍待验证。
 
 **阅读方式**　已完成表示该阶段的基础范围已实现。后续增强仍按下列顺序推进。命令和交互示例在对应阶段完成前属于设计目标，现有功能以 [使用说明](../README.md) 为准。
 
@@ -39,7 +39,7 @@
 [操作与验收手册](task-lifecycle.md) · [任务状态处理](../crates/baiji-harness/src/task.rs) · [预算与重复检查](../crates/baiji-agent/src/runtime/budget.rs)
 
 - 统一等待、运行、暂停、阻塞、验证、完成、失败、取消和中断状态，补齐 `/pause`、`/continue`、`/stop`、`/progress`。
-- 用 `/todo add|edit|done|remove` 干预待办，支持用户中途调整目标。
+- 用 `/todo add|edit|next|done|remove` 干预待办，支持用户中途调整目标。
 - 限制轮次与 Token 预算，检测重复工具调用和连续无进展，说明失败原因并停止无效接力。
 
 ### 10　命令体系与临时问答（已实现）
@@ -147,35 +147,99 @@
 - 查询导入、调用和类型引用，按静态调用关系生成流程候选。可用 `.baiji/flows.json` 记录业务名称和入口。
 - F6 从草稿推荐相关代码，沿用引用预览和确认。CLI 通过 `--auto-refs` 显式选择，可配合 `--preview-refs` 离线核对。
 
-### 23　LSP 集成
+### 23　LSP 集成（已实现）
 
-管理语言服务器生命周期，支持定义跳转、引用、类型、文档及编译诊断。编辑后复查诊断并用于修复。优先覆盖 Rust、Java、TypeScript 和 Python。
+[操作与权限](lsp.md) · [语言服务器管理](../crates/baiji-tools/src/lsp/mod.rs) · [隔离验收](../scripts/verify_lsp.py) · [真实服务器验收](../scripts/verify_lsp_servers.py)
+
+- `/lsp` 管理 Rust、Java、TypeScript 和 Python 语言服务器。`baiji lsp status` 被动发现，单次查询无需模型凭证。
+- 支持定义、引用、类型定义、悬浮文档、签名和文件诊断。选择位置可查看对应源码。实际可用操作取决于服务器和项目配置。
+- 本地确认或全局信任后，模型可查询对应语言。写入和编辑成功后复查诊断，供后续修复使用。保留审批、取消和验证流程。
 
 ## 24～29　扩展能力与用户体验
 
-### 24　Skills 与扩展管理
+### 24　Skills 与扩展管理（已实现）
 
-`/skills` 展示已安装技能、启停、重载和调用记录，整合插件状态、MCP 工具浏览及扩展故障诊断。
+[操作与隐私手册](skills-and-extensions.md) · [技能状态](../crates/baiji-harness/src/skills/registry.rs) · [扩展清单](../crates/baiji-app/src/skills.rs) · [隔离验收](../scripts/verify_skills.py)
 
-### 25　子代理管理增强
+- `/skills` 展示用户和项目技能来源、启停状态、同名覆盖及调用记录。支持临时启停，重载后同步更新系统提示和工具可用性。
+- 插件页显示实际注册的工具和钩子。MCP 页浏览服务状态和工具参数。诊断页提示技能文件、信任和服务启动异常。
+- `baiji skills list`、`show` 和 `doctor` 支持离线查询与 JSON 输出，浏览过程不会启动外部服务。
 
-展示实时进度、独立输出、耗时及 Token。支持独立模型、单独取消、并行任务管理、失败重试和结果汇总。
+### 25　子代理管理增强（已实现）
 
-### 26　多项目管理
+[操作与限制](subagents.md) · [执行记录](../crates/baiji-agent/src/subagent/runs.rs) · [并发调度](../crates/baiji-agent/src/runtime/scheduler.rs) · [隔离验收](../scripts/verify_subagents.py)
 
-维护最近项目并快速切换工作目录，隔离各项目的配置、会话、权限与记忆，支持多工作目录。
+- F7 或 `/subagents` 打开实时任务、角色和汇总面板。查看独立回答、轮次、耗时、模型、工具和 Token。
+- 支持会话内角色模型覆盖、并发限额、排队或运行中单独取消。失败重试重新检查权限，保留原会话的调用配对。
+- 汇总按批次展示最新结果，用量统计包含此前尝试。结构化 CLI 提供独立的子任务元数据。
 
-### 27　使用量与成本统计
+### 26　多项目管理（已实现）
 
-增强 `/usage`，按会话、项目、模型、供应商及日期汇总 Token、工具调用、压缩节省量和估算费用，增加预算和预警。
+[多项目手册](projects.md) · [项目清单与目录校验](../crates/baiji-app/src/projects.rs) · [终端切换](../crates/baiji-tui/src/app/projects.rs) · [隔离验收](../scripts/verify_workspaces.py)
 
-### 28　TUI 交互与个性化
+- F8 和 `/projects` 提供最近项目、固定、筛选、打开、新建及移除记录。支持切换失败时保留原项目。
+- `-C`、`--cwd` 选择主工作目录。`--add-dir` 和交互式目录授权支持同时访问多个目录，切换项目时清除临时授权。
+- 新工作区重新装配配置、工具、审批、记忆与会话。输入历史、模型会话检索和工具输出缓存按项目隔离。
 
-自定义主题、快捷键和布局，支持消息与工具调用折叠、历史搜索、代码块复制、长输出查看和鼠标操作，保持中英文界面一致。
+### 27　使用量与成本统计（已实现）
 
-### 29　桌面端集成增强
+[计量与预算手册](usage.md) · [本地账本](../crates/baiji-app/src/usage/store.rs) · [分组与预算](../crates/baiji-app/src/usage/report.rs) · [隔离验收](../scripts/verify_usage.py)
 
-与 Pet 客户端协同完善文件审批、任务进度和验证结果同步、暂停恢复、多会话与模型切换、断线恢复和协议兼容测试。
+- F9、`/usage` 和 `baiji usage` 支持按会话、项目、模型、供应商、UTC 日期和来源统计请求、Token、工具调用、压缩节省量及估算费用。
+- 主任务、子代理、摘要与临时分析分别计量。按实际服务目标和配置单价记录金额，区分未计价及估算用量。
+- `/settings usage` 配置全局价格、日月预算及预警阈值。预警不影响现有任务硬上限，CLI 终结结果提供独立统计。
+
+### 28　TUI 交互与个性化（已实现）
+
+[操作手册](tui-personalization.md) · [配置与快捷键校验](../crates/baiji-app/src/config/interface.rs) · [会话阅读器](../crates/baiji-tui/src/app/reader.rs) · [隔离验收](../scripts/verify_tui.py)
+
+- F10 或 `/ui` 调整主题、自定义颜色、紧凑或专注布局、输入高度、待办显示、快捷键及鼠标捕获。
+- F2、F3 和 Ctrl+R 分别浏览会话、搜索消息与工具输出、回填历史输入。支持分组折叠、详情翻页和定位原消息。
+- F5 或 `/copy` 预览并确认复制代码块。支持系统剪贴板工具和终端请求，审批按键与面板操作隔离。
+
+### 29　桌面端集成增强（已实现）
+
+[操作与兼容手册](desktop-integration.md) · [桌面协议](../src/serve/desktop.rs) · [跨项目联调](../scripts/verify_desktop.py) · [验收记录](stability.md#桌面端集成复测)
+
+- Pet 按连接协商协议，旧客户端保留原有事件。文件审批展示改动类型、字节数和替换次数，验证审批只授权本次执行。
+- 会话面板同步轮次、待办和验证结果。可在不同会话间切换，临时指定文本模型，读取当前配置的收藏项。
+- 暂停后保存检查点，断线后重新读取进度。明确区分继续未完成任务、重新验证和主动取消，禁止自动重放原请求。
+
+## 智能编码增强（已实现）
+
+[操作与验收手册](intelligent-coding.md) · [跨文件预检](../crates/baiji-agent/src/runtime/executor/batch.rs) · [隔离复测](../scripts/verify_coding.py)
+
+- 一次登记多个实施步骤和最终验收项，保留原待办编号及进展。
+- 关联文件逐项审批，写入前复核整组快照，执行失败后核对已完成部分。
+- 自动修复识别重复失败，优先提取长日志中的关键诊断，沿用已有修复预算。
+- 索引优先考虑关联测试和调用方，按已选行范围补充上下文，缩减当前请求中重复的大段搜索结果。
+
+## 工程依赖分析与自主任务执行（已实现）
+
+[操作与验收手册](engineering-execution.md) · [变更影响分析](../crates/baiji-tools/src/knowledge/impact.rs) · [任务评估](../crates/baiji-harness/src/recovery.rs) · [隔离回归](../scripts/verify_engineering.py)
+
+- 从当前 Git 改动、文件或声明追溯直接与间接依赖，按文件展示最短路径和候选测试。
+- 遇到新的依赖时，模型可重排全部未完成步骤。用户可用 `/todo next <编号>` 指定优先项。
+- 按文件保留未修正的修改记录。跨进程继续时核对剩余工作，成功的验证需要有实际通过的检查。
+- CLI 和桌面协议分别提供任务评估、推荐操作与未修正文件数，终端提供对应的恢复提示。
+
+## 大型项目智能编码与多代理协作（已实现）
+
+[操作与验收手册](large-project-collaboration.md) · [子任务记录](../crates/baiji-agent/src/subagent/runs.rs) · [共享预算](../crates/baiji-agent/src/runtime/pool.rs) · [隔离验收](../scripts/verify_collaboration.py)
+
+- 选择多个目录独立建库和增量更新，按模块、依赖距离和候选测试推荐调查分组。
+- 同轮只读子任务可以声明关注路径，F7 显示分工重叠，主模型收到批次完成情况和核对提示。
+- 主代理可按读取时的文件版本发起受保护的修改，在跨文件预检时识别外部改动。
+- 自定义验证规则支持按依赖顺序执行下游检查，子代理可配置共享 Token 预算和每项轮次、摘要限制。
+
+## 智能编码质量评测与可靠性（已实现）
+
+[使用与验收手册](coding-quality.md) · [离线评测](../crates/baiji-app/src/evaluation.rs) · [交叉复核](../crates/baiji-agent/src/subagent/review.rs) · [端到端回归](../scripts/verify_quality.py)
+
+- `baiji eval` 比较同一组用例的首次通过、修复后通过、行为检查、耗时、Token 和估算费用。
+- 自定义验证可指定 `expect_json`。即使命令成功退出，实际输出与约定不符仍会触发失败处理。
+- 多个只读角色按相同 `review_id` 独立复核命题，汇总支持、反对和缺失证据。分歧时提示回查源码和测试。
+- 可选的智谱实测在独立合成项目中修改核心实现和调用方，使用固定的边界输入核对结果。
 
 ## 每阶段的执行与验收
 

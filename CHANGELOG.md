@@ -6,6 +6,36 @@ The first candidate is `0.3.0-rc.1`. It targets macOS on Apple Silicon and Linux
 
 ### Since the first candidate
 
+- [Coding quality](docs/coding-quality.md) adds offline model comparisons with `baiji eval`, JSON output assertions for verification and independent subagent reviews. The optional `--require-behavior` gate returns exit code 3 for insufficient evidence, differing plans or unresolved reviews.
+
+- [Large project workflows](docs/large-project-collaboration.md) support scoped incremental indexes, review assignments, shared subagent budgets, optional file revision checks and dependency-ordered verification rules.
+
+- [Impact analysis and task recovery](docs/engineering-execution.md) trace indirect consumers and tests, support dependency-driven changes to the task order, and track unresolved edits through explicit continuation. CLI automation returns exit code 2 for outstanding file failures. Desktop protocol 2 reports these runs as failed.
+
+- [Coding workflows](docs/intelligent-coding.md) add ordered task planning, cross-file edit preflight, retry guidance and compact read results. Verification repairs can distinguish a repeated diagnostic. Project memory releases its file lock explicitly when an export or edit finishes.
+
+- [Terminal and recovery improvements](docs/product-polish.md) reduce the memory used by long transcripts, show retry timing, preserve a local preview of an incomplete reply and direct users back to the saved session after a conflict.
+
+- [Long-session improvements](docs/product-polish.md) bound terminal layout caches, keep idle windows quiet and surface retry and session recovery instructions. Automatic follow-ups track actual edits and prioritize the current task list.
+
+- [Long-session search](docs/daily-use.md) now filters incrementally, tracks matching rows and preserves the current message across a refresh. Project indexing avoids repeated folder comparisons and qualifier conversions.
+
+- [Product acceptance](docs/product-acceptance.md) now covers cross-client task handoff and real Gradle builds. A new task or confirmed workspace restore retires stale checks. Interrupted checks and denied headless verification remain visible in session history.
+
+- [Desktop protocol 2](docs/desktop-integration.md) adds project session queries, progress, separate verification results and approvals, pause and explicit recovery. Pet can select a model for one run. Existing clients keep the original stream unless they opt in.
+
+- Open the [conversation reader](docs/tui-personalization.md) with F2, search with F3, restore prompts with Ctrl+R and preview code blocks with F5. Use F10 for theme colors, layouts, shortcut overrides and optional mouse interaction.
+
+- Inspect [usage and cost estimates](docs/usage.md) in F9, `/usage` or `baiji usage`. Configure local pricing, recording and advisory budgets in `/settings usage`. The new daily ledger contains metadata only. Set `BAIJI_USAGE=off` to stop recording.
+
+- Switch [projects](docs/projects.md) with F8 or `/projects`, pin recent directories and use `-C` and `--add-dir` in the CLI. Input history, model session recall and cached tool outputs are scoped to the project. Existing unscoped history and cache files remain untouched.
+
+- Monitor [subagent tasks](docs/subagents.md) with F7 or `/subagents`. View isolated output, elapsed time, model and tokens, cancel individual calls, retry failures and inspect batch results. Configure session limits and role models. Structured CLI results include per-attempt metadata.
+
+- Browse [skills and extensions](docs/skills-and-extensions.md) with `/skills`. Toggle skills for a session, reload configuration and instructions, inspect recent calls, plugins and MCP tools, or run `baiji skills doctor` offline.
+
+- Inspect definitions, references, types, documentation, signatures and diagnostics with [`/lsp` and `baiji lsp`](docs/lsp.md). Manage local language servers and send post-edit diagnostic summaries to the agent in authorized workspaces.
+
 - Build and refresh a local project index with `baiji index` or `/index`. Inspect module dependencies, Java and other language declarations, related code and candidate call paths. Press F6 to review task-based suggestions or opt in with `--auto-refs`.
 
 - Search, edit, pin and categorize project notes in `/memory`. Renew expired notes, keep sensitive entries local, resolve duplicate imports and review JSON or JSONL transfers before saving.
