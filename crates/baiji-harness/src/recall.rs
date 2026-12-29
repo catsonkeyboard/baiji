@@ -35,6 +35,7 @@ pub struct RecallTool {
     sessions_dir: PathBuf,
     project: Option<String>,
     current: SessionCursor,
+    scoped: bool,
 }
 
 impl RecallTool {
@@ -47,7 +48,21 @@ impl RecallTool {
             sessions_dir: sessions_dir.into(),
             project,
             current,
+            scoped: false,
         }
+    }
+
+    /// Application sessions may inspect their own project only. Legacy
+    /// untagged logs are reachable solely through an explicit current session.
+    pub fn project_scoped(mut self) -> Self {
+        self.scoped = true;
+        self
+    }
+
+    fn visible(&self, meta: &crate::SessionMeta) -> bool {
+        !self.scoped
+            || (meta.project.is_some() && meta.project == self.project)
+            || (meta.project.is_none() && self.current_id().as_ref() == Some(&meta.id))
     }
 
     fn current_id(&self) -> Option<String> {
@@ -331,7 +346,8 @@ impl RecallTool {
             }
             let mut best: Vec<(f64, usize, &str, String)> = Vec::with_capacity(MAX_PER_SESSION + 1);
             let accept = |meta: &crate::SessionMeta, labels: &crate::SessionLabels| {
-                (scope == "current" || !labels.archived)
+                self.visible(meta)
+                    && (scope == "current" || !labels.archived)
                     && (scope != "project"
                         || meta.project.is_none()
                         || meta.project == self.project)
@@ -424,7 +440,7 @@ impl RecallTool {
         let mut last_before = None;
         let Some((meta, count)) = visit_messages(
             &path,
-            |_, _| true,
+            |meta, _| self.visible(meta),
             cancel,
             |index, message| {
                 if index < start {
@@ -486,6 +502,9 @@ impl AgentTool for RecallTool {
     }
 
     fn description(&self) -> &str {
+        if self.scoped {
+            return "Search conversations in this project or read turns from the current session. Use query, or session plus around/start/end.";
+        }
         "Search past conversations, or read back raw turns that context compaction summarized away. \
          Search: {query, scope?: project (default) | current | all, limit?}. \
          Read: {session: <id> | \"current\", around: <#>} or {session, start, end} using message \
@@ -493,7 +512,7 @@ impl AgentTool for RecallTool {
     }
 
     fn parameters(&self) -> Value {
-        serde_json::json!({
+        let mut schema = serde_json::json!({
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Keywords or a phrase to find"},
@@ -505,7 +524,11 @@ impl AgentTool for RecallTool {
                 "start": {"type": "integer", "description": "First message number to read"},
                 "end": {"type": "integer", "description": "Last message number to read (max 40 messages per call)"}
             }
-        })
+        });
+        if self.scoped {
+            schema["properties"]["scope"]["enum"] = serde_json::json!(["project", "current"]);
+        }
+        schema
     }
 
     fn parallel(&self) -> bool {
@@ -538,6 +561,11 @@ impl AgentTool for RecallTool {
                 "[Error] pass either query (to search) or session (to read turns)",
             ));
         };
+        if self.scoped && args["scope"] == "all" {
+            return Ok(ToolOutput::policy_denied(
+                "Recall is scoped to this project.",
+            ));
+        }
         let scope = match args["scope"].as_str() {
             Some(s @ ("project" | "current" | "all")) => s.to_string(),
             _ => "project".to_string(),
@@ -830,6 +858,47 @@ mod tests {
                 out.content
             );
         }
+    }
+
+    #[tokio::test]
+    async fn project_scoped_recall_rejects_foreign_ids_and_untagged_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(dir.path());
+        for (id, owner) in [
+            ("active", Some("proj")),
+            ("foreign", Some("elsewhere")),
+            ("legacy", None),
+        ] {
+            write_session(&store, id, owner, &[(Role::User, "special evidence")]);
+        }
+        let local = tool(dir.path(), Some("active")).project_scoped();
+        for id in ["foreign", "legacy"] {
+            let out = local
+                .execute(serde_json::json!({"session":id}))
+                .await
+                .unwrap();
+            assert!(out.is_error && !out.content.contains("evidence"));
+        }
+        let out = local
+            .execute(serde_json::json!({"query":"evidence"}))
+            .await
+            .unwrap();
+        assert!(
+            out.content.contains("active")
+                && !out.content.contains("legacy")
+                && !out.content.contains("foreign")
+        );
+        let all = local
+            .execute(serde_json::json!({"scope":"all","query":"evidence"}))
+            .await
+            .unwrap();
+        assert!(all.is_error && !all.content.contains("evidence"));
+        let old = tool(dir.path(), Some("legacy")).project_scoped();
+        let current = old
+            .execute(serde_json::json!({"session":"current"}))
+            .await
+            .unwrap();
+        assert!(current.content.contains("evidence"));
     }
 
     #[tokio::test]

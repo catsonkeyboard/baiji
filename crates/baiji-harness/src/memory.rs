@@ -300,6 +300,14 @@ struct MemoryWriter<'a> {
     cancel: Option<&'a CancellationToken>,
 }
 
+impl Drop for MemoryWriter<'_> {
+    fn drop(&mut self) {
+        // A concurrently started child may still own a duplicate descriptor.
+        // Releasing the review must not depend on that child's lifetime.
+        let _ = self._lock.unlock();
+    }
+}
+
 impl MemoryWriter<'_> {
     fn write_all(&self, entries: &[MemoryEntry]) -> Result<[u8; 32]> {
         let mut content = Vec::new();

@@ -23,7 +23,7 @@ use std::time::Duration;
 /// 单条命令钩子配置
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct CommandHookSpec {
-    /// shell 命令（sh -c 执行，工作目录 = baiji 启动目录）
+    /// shell 命令（sh -c 执行，工作目录 = 当前项目根目录）
     pub command: String,
     /// 超时秒数（默认 10；超时击杀且不拦截）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +46,7 @@ struct CommandOutcome {
 
 /// 全部命令钩子（实现 [`Hook`]，注册进 HookRegistry）
 pub struct CommandHooks {
+    workdir: Option<std::path::PathBuf>,
     run_start: Vec<CommandHookSpec>,
     run_end: Vec<CommandHookSpec>,
     turn_start: Vec<CommandHookSpec>,
@@ -91,6 +92,7 @@ impl HooksConfig {
 impl CommandHooks {
     pub fn from_config(config: HooksConfig) -> Self {
         Self {
+            workdir: None,
             run_start: config.run_start,
             run_end: config.run_end,
             turn_start: config.turn_start,
@@ -100,11 +102,19 @@ impl CommandHooks {
     }
 
     /// 执行一条钩子命令：stdin = JSON 上下文，env = BAIJI_HOOK_EVENT
-    async fn run(spec: &CommandHookSpec, event: &str, context: Value) -> CommandOutcome {
+    pub fn with_workdir(mut self, root: &std::path::Path) -> Self {
+        self.workdir = Some(root.to_owned());
+        self
+    }
+
+    async fn run(&self, spec: &CommandHookSpec, event: &str, context: Value) -> CommandOutcome {
         use std::process::Stdio;
         use tokio::io::AsyncWriteExt;
 
         let mut cmd = tokio::process::Command::new("sh");
+        if let Some(root) = &self.workdir {
+            cmd.current_dir(root);
+        }
         cmd.arg("-c")
             .arg(&spec.command)
             .env("BAIJI_HOOK_EVENT", event)
@@ -169,9 +179,9 @@ impl CommandHooks {
     }
 
     /// 执行一组观察型钩子（失败只记日志）
-    async fn run_observers(specs: &[CommandHookSpec], event: &str, context: Value) {
+    async fn run_observers(&self, specs: &[CommandHookSpec], event: &str, context: Value) {
         for spec in specs {
-            let out = Self::run(spec, event, context.clone()).await;
+            let out = self.run(spec, event, context.clone()).await;
             if out.timed_out || out.code.is_some_and(|c| c != 0) {
                 tracing::warn!(
                     "hook '{event}' command '{}' exited with {:?} (non-blocking)",
@@ -202,7 +212,7 @@ impl Hook for CommandHooks {
     }
 
     async fn on_run_start(&self, user_input: &str) -> anyhow::Result<()> {
-        Self::run_observers(
+        self.run_observers(
             &self.run_start,
             "run_start",
             serde_json::json!({
@@ -215,7 +225,7 @@ impl Hook for CommandHooks {
     }
 
     async fn on_turn_start(&self, turn: u32) -> anyhow::Result<()> {
-        Self::run_observers(
+        self.run_observers(
             &self.turn_start,
             "turn_start",
             serde_json::json!({
@@ -229,16 +239,17 @@ impl Hook for CommandHooks {
 
     async fn on_tool_call(&self, name: &str, args: &Value) -> anyhow::Result<HookDecision> {
         for spec in &self.tool_call {
-            let out = Self::run(
-                spec,
-                "tool_call",
-                serde_json::json!({
-                    "event": "tool_call",
-                    "tool": name,
-                    "args": args,
-                }),
-            )
-            .await;
+            let out = self
+                .run(
+                    spec,
+                    "tool_call",
+                    serde_json::json!({
+                        "event": "tool_call",
+                        "tool": name,
+                        "args": args,
+                    }),
+                )
+                .await;
             // 退出码 2 = 拦截；其它非零/超时 fail-open
             if out.code == Some(2) {
                 return Ok(HookDecision::Deny(Self::deny_reason(&out, &spec.command)));
@@ -250,7 +261,7 @@ impl Hook for CommandHooks {
     async fn on_tool_result(&self, name: &str, output: &ToolOutput) -> anyhow::Result<()> {
         // 只读观察：输出截到 4KB（stdin 管道不该被巨量结果撑爆）
         let preview: String = output.content.chars().take(4 * 1024).collect();
-        Self::run_observers(
+        self.run_observers(
             &self.tool_result,
             "tool_result",
             serde_json::json!({
@@ -266,7 +277,7 @@ impl Hook for CommandHooks {
 
     async fn on_run_end(&self, answer: &str) -> anyhow::Result<()> {
         let preview: String = answer.chars().take(4 * 1024).collect();
-        Self::run_observers(
+        self.run_observers(
             &self.run_end,
             "run_end",
             serde_json::json!({

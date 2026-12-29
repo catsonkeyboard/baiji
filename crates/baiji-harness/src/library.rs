@@ -154,6 +154,11 @@ impl SessionLibrary {
 
     /// 自动恢复只接受当前项目，旧版无归属记录必须由用户显式选择。
     pub fn latest(&self) -> Result<String> {
+        self.latest_available()?.context(
+            "当前项目没有可继续的会话。使用 baiji --sessions 查看，或运行 baiji 新建会话。",
+        )
+    }
+    pub fn latest_available(&self) -> Result<Option<String>> {
         let catalog = JsonlStore::catalog_in(&self.store.dir, &CancellationToken::new())?;
         let mut candidates = Vec::new();
         for meta in catalog.sessions {
@@ -178,7 +183,7 @@ impl SessionLibrary {
                     Record::Message { message }
                         if message.role == Role::User && !message.content.trim().is_empty() =>
                     {
-                        return Ok(id);
+                        return Ok(Some(id));
                     }
                     // A crash may happen after /goal or /spec but before
                     // the first prompt is submitted.
@@ -192,12 +197,10 @@ impl SessionLibrary {
                 }
             }
             if saved_task || pending_todos {
-                return Ok(id);
+                return Ok(Some(id));
             }
         }
-        anyhow::bail!(
-            "当前项目没有可继续的会话。使用 baiji --sessions 查看，或运行 baiji 新建会话。"
-        )
+        Ok(None)
     }
 
     pub fn edit(&self, id: &str, edit: SessionEdit) -> Result<SessionLabels> {

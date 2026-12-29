@@ -336,3 +336,16 @@ fn same_import_text_cannot_hide_a_conflicting_identity() {
     );
     assert_eq!(fs::read(store.file("local")).unwrap(), before);
 }
+
+#[cfg(unix)]
+#[test]
+fn completed_review_releases_the_lock_even_if_a_descriptor_was_duplicated() {
+    let (_dir, _, mut book) = fixture();
+    add(&mut book, "example");
+    let review = book.preview_export().unwrap();
+    let writer = book.guard(&review).unwrap();
+    let _inherited = writer._lock.try_clone().unwrap();
+    assert!(matches!(book.guard(&review), Err(Error::Busy)));
+    drop(writer);
+    assert!(book.guard(&review).is_ok());
+}
