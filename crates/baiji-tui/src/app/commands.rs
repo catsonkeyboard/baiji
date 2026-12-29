@@ -38,6 +38,10 @@ fn group(name: &str) -> Group {
 
 fn arguments(cmd: &str) -> &'static [&'static str] {
     match cmd {
+        "usage" => &[
+            "summary", "session", "project", "model", "vendor", "date", "source", "budget",
+            "today", "week", "month", "all",
+        ],
         "subagents" => &[
             "jobs", "roles", "summary", "show", "cancel", "retry", "model", "limit", "reload",
         ],
@@ -283,7 +287,6 @@ impl App {
                 | "new"
                 | "session"
                 | "status"
-                | "usage"
                 | "tasks"
                 | "todos"
                 | "compact"

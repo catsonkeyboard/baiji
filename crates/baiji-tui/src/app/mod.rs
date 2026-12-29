@@ -68,6 +68,7 @@ pub(crate) mod skills;
 mod slash;
 pub(crate) mod subagents;
 mod terminal;
+pub(crate) mod usage;
 mod verification;
 mod wizard;
 
@@ -207,6 +208,8 @@ pub struct App {
     workdir: std::path::PathBuf,
     /// 启动时的 git 分支（向上查找 .git/HEAD）
     git_branch: Option<String>,
+    pub(crate) usage: Option<usage::Panel>,
+    budget_warnings: usage::Warnings,
     pub(crate) skills: Option<skills::Panel>,
     pub(crate) lsp: Option<lsp::Panel>,
     pub(crate) knowledge: Option<knowledge::Panel>,
@@ -329,6 +332,8 @@ impl App {
             workdir,
             git_branch: None,
             lsp: None,
+            usage: None,
+            budget_warnings: Default::default(),
             skills: None,
             knowledge: None,
             memory_panel: None,
@@ -397,6 +402,7 @@ impl App {
         /// select! 各分支产出（统一在 select 之后处理，避免借用冲突）
         enum LoopEvent {
             Tick,
+            Budget(Option<Vec<baiji_app::usage::Budget>>),
             Inputs,
             Dialog(ConfirmDialog),
             Models,
@@ -420,6 +426,10 @@ impl App {
         const FRAME_BATCH: usize = 32;
         let mut inputs = Vec::with_capacity(FRAME_BATCH);
         loop {
+            // An idle editor only wakes for actual input, resize or async results.
+            if !self.agent_running {
+                self.budget_warnings.schedule(&self.session);
+            }
             let animate = self.agent_running;
             let next_dialog = async {
                 match confirm_rx.as_mut() {
@@ -431,6 +441,8 @@ impl App {
 
             let event = tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(250)), if animate => LoopEvent::Tick,
+                _ = usage::Panel::receive(&mut self.usage) => LoopEvent::Models,
+                alerts = self.budget_warnings.receive()=>LoopEvent::Budget(alerts),
                 _ = skills::Panel::receive(&mut self.skills) => LoopEvent::Models,
                 _ = lsp::Panel::receive(&mut self.lsp)=>LoopEvent::Models,
                 _ = knowledge::Panel::receive(&mut self.knowledge) => LoopEvent::Models,
@@ -459,9 +471,14 @@ impl App {
 
             match event {
                 LoopEvent::Tick => {
+                    self.budget_warnings.schedule(&self.session);
                     if terminal.draw(|frame| crate::ui::draw(frame, self)).is_err() {
                         return Ok(());
                     }
+                }
+                LoopEvent::Budget(alerts) => {
+                    self.show_budget_warnings(alerts);
+                    terminal.draw(|frame| crate::ui::draw(frame, self))?;
                 }
                 LoopEvent::Inputs => {
                     let mut batch = inputs.drain(..);
@@ -548,6 +565,10 @@ impl App {
             return true;
         }
 
+        if self.usage.is_some() {
+            self.usage_key(key);
+            return false;
+        }
         if self.skills.is_some() {
             self.skills_key(key);
             return false;
@@ -747,7 +768,7 @@ impl App {
                     || git::local(cmd)
                     || matches!(
                         cmd,
-                        "btw" | "help" | "context" | "permissions" | "subagents"
+                        "btw" | "help" | "context" | "permissions" | "subagents" | "usage"
                     )
             })
         {
@@ -797,6 +818,7 @@ impl App {
                         | "lsp"
                         | "skills"
                         | "subagents"
+                        | "usage"
                 )
             {
                 let quit = self.dispatch_slash(cmd, args, ui_tx, None).await;
@@ -1777,7 +1799,8 @@ impl App {
 
     /// 是否有覆盖层（会话选择器 / 子代理面板 / 向导 / 确认弹窗）：此时不显示输入框光标
     pub(crate) fn overlay_active(&self) -> bool {
-        self.skills.is_some()
+        self.usage.is_some()
+            || self.skills.is_some()
             || self.lsp.is_some()
             || self.knowledge.is_some()
             || self.memory_panel.is_some()
@@ -1972,6 +1995,9 @@ impl App {
     /// 向导输入步骤（API Key / 模型名）保持单行净化语义
     pub(crate) fn handle_paste(&mut self, text: String) {
         if self.subagents_panel.is_some() {
+            return;
+        }
+        if self.usage.is_some() {
             return;
         }
         if let Some(p) = &mut self.skills {

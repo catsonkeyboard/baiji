@@ -254,8 +254,8 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "usage",
-        "Usage stats: context / compression savings / tool calls",
-        "显示用量统计：上下文 / 压缩节省 / 工具调用",
+        "/usage [summary|session|project|model|vendor|date|source|budget] · F9 usage and cost",
+        "/usage [summary|session|project|model|vendor|date|source|budget] · F9 使用量与成本",
     ),
     (
         "verify",

@@ -17,6 +17,7 @@ mod routing;
 mod run;
 pub(crate) mod skills;
 pub(crate) mod subagents;
+pub(crate) mod usage;
 use serde::{Deserialize, Serialize};
 
 /// 界面语言

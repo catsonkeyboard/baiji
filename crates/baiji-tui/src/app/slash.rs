@@ -1,7 +1,6 @@
 //! 斜杠命令分发：App::handle_slash 巨型 match（从 mod.rs 拆出）。
 //! 静态命令与外部 agent 动态命令。
 
-use super::helpers::format_bytes;
 use super::wizard::{ConfigWizard, WizardStep};
 use super::{App, ChatLine, UiEvent};
 use tokio::sync::mpsc;
@@ -317,38 +316,8 @@ impl App {
                 }
             }
             "usage" => {
-                let messages = self
-                    .session
-                    .info()
-                    .map(|info| info.message_count)
-                    .unwrap_or(0);
-                let saved = if self.bytes_saved > 0 {
-                    format!(
-                        "{} (~{} tok)",
-                        format_bytes(self.bytes_saved),
-                        self.tokens_saved
-                    )
-                } else {
-                    "0B".to_string()
-                };
-                let ctx = if self.context_tokens > 0 {
-                    self.context_tokens.to_string()
-                } else {
-                    self.strings.cmd_no_data.to_string()
-                };
-                let model = self.settings.model.clone().unwrap_or_else(|| "auto".into());
-                self.lines.push(ChatLine::System(crate::i18n::fill(
-                    self.strings.cmd_usage_tpl,
-                    &[
-                        &ctx,
-                        &self.tools_total.to_string(),
-                        &saved,
-                        &self.auto_turns.to_string(),
-                        &self.auto.max_turns.to_string(),
-                        &messages.to_string(),
-                        &model,
-                    ],
-                )));
+                self.input.clear();
+                self.open_usage(args);
             }
             "tasks" => match self.jobs.as_ref() {
                 None => self.lines.push(ChatLine::System(

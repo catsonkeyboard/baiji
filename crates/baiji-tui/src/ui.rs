@@ -21,6 +21,7 @@ mod profiles;
 mod references;
 mod skills;
 mod subagents;
+mod usage;
 use crate::app::{App, ChatLine, ConfirmBody};
 use crate::i18n::{Lang, Strings};
 use crate::theme::Theme;
@@ -115,6 +116,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     // Keep keyboard focus in a live search or side panel. Announce a pending
     // approval there so typed search text cannot accidentally grant it.
+    if app.usage.is_some() {
+        usage::draw(frame, app);
+        return;
+    }
     if app.skills.is_some() {
         skills::draw(frame, app);
         return;
