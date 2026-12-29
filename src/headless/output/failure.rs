@@ -20,6 +20,9 @@ pub(super) fn failure(code: &str, stage: &str, reason: Option<&anyhow::Error>) -
         "session_changed" => "The session changed. Resume before retrying.",
         "resume" => "The task is not ready to continue.",
         "prepare" => "Cannot prepare the model or runtime.",
+        "unresolved_edits" => {
+            "Some requested file changes remain unresolved. Review the failed edits before continuing."
+        }
         "denied" => "One or more tools were denied.",
         "verification_failed" => "A verification check failed.",
         "verification_blocked" => "Verification was blocked.",
@@ -88,6 +91,7 @@ impl Output {
         match self.exit {
             0 => Value::Null,
             2 if self.denied > 0 => failure("denied", "runtime", None),
+            2 if self.unresolved_edits > 0 => failure("unresolved_edits", "runtime", None),
             2 => failure("verification_blocked", "verification", None),
             3 => failure("unverified", "verification", None),
             _ if self.exhausted => failure("turn_limit", "runtime", None),

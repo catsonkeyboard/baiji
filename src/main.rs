@@ -17,7 +17,10 @@ mod cli;
 use baiji_app::{AgentService, AppConfig, AssembleOptions};
 mod doctor;
 mod headless;
+mod projects;
 mod serve;
+mod skills;
+mod usage;
 
 use anyhow::{Context, Result};
 use std::io::IsTerminal;
@@ -50,8 +53,53 @@ async fn main() -> Result<ExitCode> {
     output.finish(result)
 }
 
+async fn run_lsp(command: cli::LspCommand, json: bool, root: &std::path::Path) -> Result<ExitCode> {
+    use baiji_app::lsp::{Error, Manager};
+    let manager = Manager::new(root, AppConfig::global_lsp()?)?;
+    match command {
+        cli::LspCommand::Status => {
+            let rows = manager.statuses();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for row in rows {
+                    println!(
+                        "{} · {} · {} · {}",
+                        row.language.name(),
+                        row.server,
+                        if !row.enabled {
+                            "disabled"
+                        } else if row.installed {
+                            "found"
+                        } else {
+                            "missing"
+                        },
+                        if row.automatic { "automatic" } else { "manual" }
+                    );
+                }
+            }
+        }
+        cli::LspCommand::Query(q) => {
+            let reply = tokio::select! {
+                _=tokio::signal::ctrl_c()=>Err(Error::Stopped),
+                report=manager.query(&q,true)=>report,
+            };
+            manager.shutdown().await;
+            match reply {
+                Ok(report) if json => println!("{}", serde_json::to_string_pretty(&report)?),
+                Ok(report) => println!("{}", report.render()),
+                Err(e) if json => {
+                    println!("{}", serde_json::json!({"error":e}));
+                    return Ok(ExitCode::FAILURE);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) -> Result<ExitCode> {
-    output.prepare(options.output.as_deref())?;
     if options.help {
         print!("{}", cli::USAGE);
         return Ok(ExitCode::SUCCESS);
@@ -61,12 +109,40 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
         return Ok(ExitCode::SUCCESS);
     }
 
+    let base = std::env::current_dir().context("无法获取当前目录")?;
+    let workdir = match options.cwd.as_deref() {
+        Some(path) => baiji_app::projects::directory(&base, path.as_ref())?,
+        None => base,
+    };
+    let extra_roots = baiji_app::projects::extra_dirs(&workdir, &options.extra_dirs)?;
+    if options.cwd.is_some()
+        && let Some(path) = &mut options.output
+    {
+        *path = workdir
+            .join(&*path)
+            .to_str()
+            .context("invalid output file name")?
+            .to_owned();
+    }
+    output.prepare(options.output.as_deref())?;
+    if let Some(query) = options.usage.take() {
+        return usage::run(&query, options.json, &workdir);
+    }
+    if let Some(command) = options.projects.take() {
+        return projects::run(command, options.json, &workdir);
+    }
+    if let Some(command) = options.skills.take() {
+        return skills::run(command, options.json, &workdir);
+    }
+    if let Some(command) = options.lsp.take() {
+        return run_lsp(command, options.json, &workdir).await;
+    }
     if let Some(request) = options.index.take() {
         let home = AppConfig::default_path()?
             .parent()
             .context("missing data directory")?
             .to_owned();
-        let root = std::env::current_dir()?;
+        let root = workdir.clone();
         let report = tokio::task::spawn_blocking(move || {
             baiji_app::knowledge::query(
                 &root,
@@ -85,7 +161,7 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
         return Ok(ExitCode::SUCCESS);
     }
     if options.verify_plan {
-        let root = std::env::current_dir()?;
+        let root = workdir.clone();
         let plan =
             baiji_app::verification::Settings::load(&root, &Default::default()).plan(&root, &[])?;
         if plan.commands.is_empty() {
@@ -107,7 +183,7 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
     let images = if options.images.is_empty() {
         baiji_app::vision::Batch::default()
     } else {
-        let root = std::env::current_dir()?;
+        let root = workdir.clone();
         let paths = std::mem::take(&mut options.images);
         tokio::task::spawn_blocking(move || {
             baiji_app::vision::Batch::default().with_files(
@@ -121,7 +197,7 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
     output.stage = "references";
     let references = if options.refs || options.preview_refs || options.auto_refs {
         let input = options.exec.as_deref().context("missing -e prompt")?;
-        let root = std::env::current_dir()?;
+        let root = workdir.clone();
         let refs = if options.auto_refs {
             let home = AppConfig::default_path()?
                 .parent()
@@ -176,10 +252,9 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
         .context("无法获取用户主目录")?
         .join(".baiji");
     if let Some(json) = options.doctor {
-        return Ok(doctor::run(&baiji_dir, &std::env::current_dir()?, json));
+        return Ok(doctor::run(&baiji_dir, &workdir, json));
     }
     if options.untrust_mcp {
-        let workdir = std::env::current_dir()?;
         if baiji_app::project::untrust_mcp(&baiji_dir, &workdir)? {
             println!("已撤销项目 MCP 信任 {}", workdir.display());
         } else {
@@ -188,27 +263,33 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
         return Ok(ExitCode::SUCCESS);
     }
     if options.trust_mcp {
-        let workdir = std::env::current_dir()?;
         baiji_app::project::trust_mcp(&baiji_dir, &workdir)?;
         println!("已信任当前配置 {}", workdir.join("mcporter.json").display());
         return Ok(ExitCode::SUCCESS);
     }
     let service = AgentService::new(baiji_dir.clone());
     if let Some(command) = options.session_command.take() {
-        headless::manage_session(&service.session_library(&std::env::current_dir()?), command)?;
+        let mut command = command;
+        if options.cwd.is_some()
+            && let cli::SessionCommand::Export(_, path) = &mut command
+        {
+            *path = workdir
+                .join(&*path)
+                .to_str()
+                .context("invalid export path")?
+                .to_owned();
+        }
+        headless::manage_session(&service.session_library(&workdir), command)?;
         return Ok(ExitCode::SUCCESS);
     }
     if options.list_sessions {
-        headless::print_sessions(
-            &service.session_library(&std::env::current_dir()?),
-            &options,
-        )?;
+        headless::print_sessions(&service.session_library(&workdir), &options)?;
         return Ok(ExitCode::SUCCESS);
     }
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     output.stage = "session";
     if !options.serve && (options.resume_latest || options.session.is_some()) {
-        let library = service.session_library(&std::env::current_dir()?);
+        let library = service.session_library(&workdir);
         if options.resume_latest {
             options.session = Some(library.latest()?);
         }
@@ -260,7 +341,7 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
 
     // ---- 配置与 Provider ----
     output.stage = "config";
-    let (mut app_config, revision) = match AppConfig::load_for_editing() {
+    let (mut app_config, revision) = match AppConfig::load_in(&workdir) {
         Ok(config) => config,
         Err(e) if output.structured() => return Err(e),
         Err(e) => {
@@ -289,7 +370,6 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
     if output.structured() {
         app_config.resolve()?;
     }
-    let workdir = std::env::current_dir().context("无法获取当前目录")?;
 
     // ---- HITL 确认策略（按模式选择）----
     // - TUI：配置了名单 → InteractiveApprover 弹框
@@ -337,8 +417,8 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
             &app_config,
             approver,
             AssembleOptions {
-                workdir,
-                extra_roots: vec![],
+                workdir: workdir.clone(),
+                extra_roots,
                 session: options.session,
                 plan: options.plan,
                 background_jobs: true,
@@ -347,6 +427,10 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
             &output.cancel,
         )
         .await?;
+    if let Err(e) = baiji_app::projects::Store::new(&baiji_dir).remember(&workdir) {
+        tracing::warn!("project history unavailable: {e}");
+    }
+    assembled.session.expose_project_dirs().await;
     let mut session = assembled
         .session
         .with_model_revision(revision)
@@ -368,7 +452,7 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
             references,
             ..baiji_app::RunRequest::text(input)
         };
-        if (options.verify || output.structured())
+        if (options.verify || options.continue_until_done || output.structured())
             && let Some(history) = session.change_history()
         {
             history.begin_task();
@@ -382,6 +466,9 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
             app_config.policy.auto_continue_max_turns,
         )
         .await;
+        if let Some(manager) = session.lsp() {
+            manager.shutdown().await;
+        }
         output.collect(&session);
         output.exit = result?;
         info!("headless run completed (exit code {})", output.exit);
@@ -389,46 +476,14 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
     }
 
     // ---- TUI ----
-    let theme = baiji_tui::Theme::parse(
-        &app_config
-            .ui
-            .as_ref()
-            .map(|u| u.theme.clone())
-            .unwrap_or_else(|| "dark".to_string()),
-    );
-    let ui_lang = app_config
-        .ui
-        .as_ref()
-        .map(|u| u.language.clone())
-        .and_then(|l| baiji_tui::Lang::parse(&l))
-        .unwrap_or_default();
-    let config_path = AppConfig::default_path()?;
-
-    let session = session.with_active_config(&app_config);
-    let settings_summary = app_config.startup_summary();
-    let auto_continue = baiji_tui::AutoContinueConfig {
-        enabled: app_config.policy.auto_continue,
-        max_turns: app_config.policy.auto_continue_max_turns,
+    let opened = baiji_app::projects::Opened {
+        prepared: baiji_app::PreparedSession {
+            session: session.with_active_config(&app_config),
+            ..assembled
+        },
+        config: app_config,
     };
-    if app_config.policy.auto_continue {
-        info!(
-            "auto-continue enabled (cap {} turns; Esc stops the chain)",
-            app_config.policy.auto_continue_max_turns
-        );
-    }
-    if let Err(e) = baiji_tui::run_session(
-        session,
-        theme,
-        confirm_rx,
-        config_path,
-        assembled.settings,
-        settings_summary,
-        auto_continue,
-        Some(assembled.jobs),
-        ui_lang,
-    )
-    .await
-    {
+    if let Err(e) = baiji_tui::run_workspace(Arc::new(service), opened, confirm_rx).await {
         error!("TUI error: {e}");
         return Err(e);
     }

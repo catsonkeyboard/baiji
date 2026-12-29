@@ -19,6 +19,7 @@ pub struct Outcome {
     pub cancelled: bool,
     /// 被确认策略 / hook 拒绝的工具调用数
     pub denied_tools: usize,
+    pub unresolved_edits: usize,
     /// 本次 run 的 LLM 轮次数（自动接力的预算计量）
     pub turns: u32,
 }
@@ -28,7 +29,7 @@ impl Outcome {
     pub fn exit_code(&self) -> i32 {
         if self.cancelled {
             130
-        } else if self.denied_tools > 0 {
+        } else if self.denied_tools > 0 || self.unresolved_edits > 0 {
             2
         } else {
             0
@@ -161,7 +162,15 @@ async fn run_controlled(
             denied_tools - denied_by_user
         );
     }
+    if output.diagnostics() && summary.unresolved_edits > 0 {
+        eprintln!(
+            "[incomplete] {} unresolved file target(s). Inspect the failed edits before continuing.",
+            summary.unresolved_edits
+        );
+    }
+    output.unresolved_edits = summary.unresolved_edits;
     let outcome = Outcome {
+        unresolved_edits: summary.unresolved_edits,
         answer: summary.answer,
         cancelled: summary.cancelled,
         denied_tools,
@@ -244,42 +253,45 @@ pub async fn verify(
     let limit = session.verification().repairs;
     let mut used = outcome.turns;
     let initial = used;
-    let mut previous = None;
+    let mut previous: Option<baiji_app::verification::Report> = None;
     loop {
         let changed_files = || session.change_history().map_or(0, |h| h.task_file_count());
         if cancel.is_cancelled() || outcome.cancelled {
             if output.diagnostics() {
                 eprintln!("[verification] interrupted");
             }
-            output.verified(&baiji_app::verification::Report::stopped(
-                Status::Interrupted,
-                changed_files(),
-                "",
-            ));
+            let report =
+                baiji_app::verification::Report::stopped(Status::Interrupted, changed_files(), "");
+            session.save_verification_summary(&report)?;
+            output.verified(&report);
             return Ok(130);
         }
-        if outcome.denied_tools > 0 {
+        if outcome.denied_tools > 0 || outcome.unresolved_edits > 0 {
             if output.diagnostics() {
-                eprintln!("[verification] blocked by denied tools");
+                eprintln!("[verification] blocked by denied tools or unresolved edits");
             }
-            output.verified(&baiji_app::verification::Report::stopped(
-                Status::Blocked,
-                changed_files(),
-                "",
-            ));
+            let report =
+                baiji_app::verification::Report::stopped(Status::Blocked, changed_files(), "");
+            session.save_verification_summary(&report)?;
+            output.verified(&report);
             return Ok(2);
         }
         output.stage = "verification";
         let mut index = 0;
         let report = session
-            .verify(false, previous.as_ref(), &cancel, |command| {
-                index += 1;
-                if output.diagnostics() {
-                    eprintln!("[verify] {command}");
-                }
-                output.checking(index);
-                std::future::ready(())
-            })
+            .verify(
+                false,
+                previous.as_ref().map(|p| &p.plan),
+                &cancel,
+                |command| {
+                    index += 1;
+                    if output.diagnostics() {
+                        eprintln!("[verify] {command}");
+                    }
+                    output.checking(index);
+                    std::future::ready(())
+                },
+            )
             .await;
         output.verified(&report);
         if output.diagnostics() {
@@ -318,12 +330,12 @@ pub async fn verify(
             .verification()
             .remaining_repair_turns(used.saturating_sub(initial), cap.saturating_sub(used));
         let Some(request) = report
-            .repair_request(repairs, limit)
+            .repair_after(repairs, limit, previous.as_ref())
             .filter(|_| remaining > 0)
         else {
             return Ok(report.status.exit_code());
         };
-        previous = Some(report.plan);
+        previous = Some(report);
         repairs += 1;
         if output.diagnostics() {
             eprintln!("[verification] repair {repairs}/{limit}");
@@ -364,6 +376,11 @@ pub fn manage_session(library: &SessionLibrary, command: crate::cli::SessionComm
                 );
                 if let Some(task) = &summary.task {
                     println!("任务 {:?} · {}/{}", task.status, task.done, task.total);
+                    let (quality, next) = task.assessment();
+                    println!(
+                        "评估 {quality} · 下一步 {next} · 未修正文件 {}",
+                        task.unresolved_edits
+                    );
                     println!(
                         "模型轮次 {} · {}{} tokens · 无进展接力 {}",
                         task.turns,
@@ -391,7 +408,13 @@ pub fn manage_session(library: &SessionLibrary, command: crate::cli::SessionComm
                     }
                 }
             } else {
-                println!("{}", serde_json::to_string(&summary)?);
+                let mut data = serde_json::to_value(&summary)?;
+                if let Some(task) = &summary.task {
+                    let (quality, action) = task.assessment();
+                    data["task"]["quality"] = quality.into();
+                    data["task"]["next_action"] = action.into();
+                }
+                println!("{data}");
             }
         }
     }

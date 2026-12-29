@@ -1,8 +1,33 @@
 //! CLI 参数解析（无外部依赖的手写解析）
 
+#[derive(Debug)]
+pub enum ProjectsCommand {
+    List,
+    Edit(baiji_app::projects::Edit, String),
+}
+
+#[derive(Debug)]
+pub enum SkillsCommand {
+    List,
+    Show(String),
+    Doctor,
+}
+
+#[derive(Debug)]
+pub enum LspCommand {
+    Status,
+    Query(baiji_app::lsp::Query),
+}
+
 /// 解析后的 CLI 选项
 #[derive(Debug, Default)]
 pub struct CliOptions {
+    pub usage: Option<baiji_app::usage::Query>,
+    pub cwd: Option<String>,
+    pub extra_dirs: Vec<std::path::PathBuf>,
+    pub projects: Option<ProjectsCommand>,
+    pub lsp: Option<LspCommand>,
+    pub skills: Option<SkillsCommand>,
     /// 单独运行全局配置向导，不创建聊天会话。
     pub init: bool,
     /// `-e/--exec <msg>`：headless 一次性执行
@@ -53,6 +78,14 @@ baiji — 终端 AI coding agent
 
 用法:
   baiji                        交互式 TUI
+  baiji -C <目录> [选项]       选择主工作目录，长选项 --cwd，放在子命令前
+  baiji --add-dir <目录>       本次会话额外放行工具目录，可重复指定
+  baiji usage [summary|session|project|model|vendor|date|source|budget] [--json]
+       [--period today|week|month|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+       [--all-projects] [--session ID] [--vendor ID] [--model ID]
+                               离线查看用量、费用估算和预算，默认当前项目本月
+  baiji projects [list] [--json]   离线查看最近项目
+  baiji projects <add|pin|unpin|forget> <目录> [--json]
   baiji init                   配置语言、厂商、端点、API Key 和模型
   baiji -e \"<消息>\" [--yes]    headless 一次性执行（回答打印到 stdout）
   baiji -e \"<消息>\" [--json | --stream-json] [--output <文件>] [--model <模型名>]
@@ -62,8 +95,15 @@ baiji — 终端 AI coding agent
                                附加项目文件、指定行或目录清单，仅本次运行有效
   baiji -e \"分析 @git:diff\" --preview-refs
                                离线预览引用，也支持 @git:staged、@git:last，不创建会话
+  baiji skills [list|doctor] [--json]          离线查看技能清单或诊断技能与 MCP 配置
+  baiji skills show <名称> [--json]           查看指定技能的来源、说明和启用状态
+  baiji lsp [status] [--json]                  查看语言服务器，不启动进程
+  baiji lsp diagnostics <文件> [--json]       在可信项目中启动本地服务器并复查诊断
+  baiji lsp <definition|references|type|hover|signature> <文件:行:列> [--json]
+                                               查询符号，行列从 1 开始
   baiji index [status|build|rebuild|overview] [--json]
                                本地代码索引、增量更新和架构概览
+  baiji index impact [in:目录 ...] [路径或符号] [--json]
   baiji index <search|related|flow|task> <关键词或符号> [--json]
                                查询定义、跨文件关联、调用链或任务候选
   baiji --verify-plan          只读列出本项目验证命令，不加载模型
@@ -126,6 +166,9 @@ const SESSION_ACTIONS: &[&str] = &[
     "export",
 ];
 const FLAGS: &[&str] = &[
+    "--cwd",
+    "--add-dir",
+    "-C",
     "--help",
     "--version",
     "--exec",
@@ -209,10 +252,19 @@ fn session(args: &[String]) -> Result<SessionCommand, String> {
 /// Infer the requested output contract for syntax errors only. Never treat
 /// a literal prompt as a format flag or change the standalone commands.
 pub fn execution_format(args: &[String]) -> (bool, bool) {
-    if args
-        .first()
-        .is_some_and(|s| matches!(s.as_str(), "init" | "serve" | "session" | "index"))
-    {
+    if args.first().is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "init"
+                | "serve"
+                | "session"
+                | "index"
+                | "lsp"
+                | "skills"
+                | "projects"
+                | "usage"
+        )
+    }) {
         return (false, false);
     }
     let (mut exec, mut json, mut stream) = (false, false, false);
@@ -234,13 +286,90 @@ pub fn execution_format(args: &[String]) -> (bool, bool) {
 /// Parse all arguments before touching HOME, project files, MCP or a model.
 /// The token after -e is always literal, including "--help" and subcommand names.
 pub fn parse(args: &[String]) -> Result<CliOptions, String> {
-    let mut opts = CliOptions::default();
-    if let Some((subcommand, tail)) = args
-        .split_first()
-        .filter(|(s, _)| matches!(s.as_str(), "session" | "serve" | "init" | "index"))
+    // Prefix form also works before standalone subcommands such as index.
+    if let [flag, path, tail @ ..] = args
+        && matches!(flag.as_str(), "-C" | "--cwd")
     {
+        if path.trim().is_empty() || path.starts_with('-') {
+            return Err("--cwd 缺少有效目录".into());
+        }
+        let mut opts = parse_inner(tail)?;
+        if opts.cwd.is_some() || opts.serve || opts.init {
+            return Err("此处不能再次指定工作目录或切换常驻服务".into());
+        }
+        opts.cwd = Some(path.clone());
+        return Ok(opts);
+    }
+    parse_inner(args)
+}
+
+fn parse_inner(args: &[String]) -> Result<CliOptions, String> {
+    let mut opts = CliOptions::default();
+    if let Some((subcommand, tail)) = args.split_first().filter(|(s, _)| {
+        matches!(
+            s.as_str(),
+            "session"
+                | "serve"
+                | "init"
+                | "index"
+                | "lsp"
+                | "skills"
+                | "projects"
+                | "usage"
+        )
+    }) {
         if tail == ["--help"] || tail == ["-h"] {
             opts.help = true;
+        } else if subcommand == "usage" {
+            let (q, json) = crate::usage::parse(tail)?;
+            opts.usage = Some(q);
+            opts.json = json;
+        } else if subcommand == "projects" {
+            use baiji_app::projects::Edit;
+            let args = tail.strip_suffix(&["--json".to_owned()]).unwrap_or(tail);
+            opts.json = args.len() != tail.len();
+            let usage = "用法 baiji projects [list|add|pin|unpin|forget] [目录] [--json]";
+            opts.projects = Some(match args {
+                [] => ProjectsCommand::List,
+                [op] if op == "list" => ProjectsCommand::List,
+                [op, path] if !path.starts_with('-') && !path.trim().is_empty() => {
+                    ProjectsCommand::Edit(
+                        match op.as_str() {
+                            "add" => Edit::Visit,
+                            "pin" => Edit::Pin(true),
+                            "unpin" => Edit::Pin(false),
+                            "forget" => Edit::Forget,
+                            _ => return Err(usage.into()),
+                        },
+                        path.clone(),
+                    )
+                }
+                _ => return Err(usage.into()),
+            });
+        } else if subcommand == "skills" {
+            let args = tail.strip_suffix(&["--json".to_owned()]).unwrap_or(tail);
+            opts.json = args.len() != tail.len();
+            opts.skills = Some(match args {
+                [] => SkillsCommand::List,
+                [s] if s == "list" => SkillsCommand::List,
+                [s] if s == "doctor" => SkillsCommand::Doctor,
+                [s, name] if s == "show" && !name.trim().is_empty() && !name.starts_with('-') => {
+                    SkillsCommand::Show(name.clone())
+                }
+                _ => return Err("用法 baiji skills [list|show <名称>|doctor] [--json]".into()),
+            });
+        } else if subcommand == "lsp" {
+            let args = tail.strip_suffix(&["--json".to_owned()]).unwrap_or(tail);
+            opts.json = args.len() != tail.len();
+            let usage = "用法 baiji lsp [status|definition|references|type|hover|signature|diagnostics] [文件[:行:列]] [--json]";
+            opts.lsp = Some(match args {
+                [] => LspCommand::Status,
+                [status] if status == "status" => LspCommand::Status,
+                [action, target] if !target.starts_with('-') => LspCommand::Query(
+                    baiji_app::lsp::Query::parse(action, target).map_err(|_| usage)?,
+                ),
+                _ => return Err(usage.into()),
+            });
         } else if subcommand == "index" {
             let (args, json) = tail
                 .strip_suffix(&["--json".to_owned()])
@@ -256,7 +385,7 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
             } else {
                 args.join(" ")
             };
-            let usage = "用法 baiji index [status|build|refresh|rebuild|overview|search|related|flow|task] [关键词] [--json]";
+            let usage = "用法 baiji index [status|build|refresh|rebuild|overview|search|related|impact|flow|task] [in:目录 ...] [关键词] [--json]";
             opts.index = Some(baiji_app::knowledge::Request::parse(&raw).map_err(|_| usage)?);
             opts.json = json;
         } else if subcommand == "session" {
@@ -277,11 +406,12 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
             "-h" => "--help",
             "-V" => "--version",
             "-e" => "--exec",
+            "-C" => "--cwd",
             "-y" => "--yes",
             "--list-sessions" => "--sessions",
             other => other,
         };
-        if !seen.insert(name) && name != "--image" {
+        if !seen.insert(name) && !matches!(name, "--image" | "--add-dir") {
             return Err(format!("重复指定 {name}"));
         }
         let mut value = || {
@@ -294,6 +424,13 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
             "--help" => opts.help = true,
             "--version" => opts.version = true,
             "--exec" => opts.exec = Some(value()?),
+            "--cwd" => opts.cwd = Some(value()?),
+            "--add-dir" => {
+                if opts.extra_dirs.len() >= baiji_app::projects::MAX_EXTRA {
+                    return Err("最多指定 8 个额外工作目录".into());
+                }
+                opts.extra_dirs.push(value()?.into());
+            }
             "--session" => opts.session = Some(value()?),
             "--search" => opts.search = Some(value()?),
             "--yes" => opts.yes = true,
@@ -336,7 +473,14 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                 opts.model = Some(id);
             }
             _ if name.starts_with('-') => return Err(unknown(name, FLAGS)),
-            _ => return Err(unknown(name, &["session", "init", "serve", "index"])),
+            _ => {
+                return Err(unknown(
+                    name,
+                    &[
+                        "session", "init", "serve", "index", "lsp", "skills", "projects", "usage",
+                    ],
+                ));
+            }
         }
     }
 
@@ -364,7 +508,7 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
         if seen.contains(mode)
             && let Some(other) = seen
                 .iter()
-                .find(|&&arg| arg != mode && !allowed.contains(&arg))
+                .find(|&&arg| arg != mode && arg != "--cwd" && !allowed.contains(&arg))
         {
             return Err(format!("{mode} 不能与 {other} 同时使用"));
         }

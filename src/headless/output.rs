@@ -57,8 +57,11 @@ pub struct Output {
     tools: Vec<Value>,
     tool_count: usize,
     denied: usize,
+    pub(super) unresolved_edits: usize,
     failed: usize,
     usage: TaskUsage,
+    subagents: Option<Value>,
+    accounting: Option<Value>,
     changes: Vec<Value>,
     changes_complete: bool,
     workflow: Value,
@@ -106,8 +109,11 @@ impl Output {
             tools: vec![],
             tool_count: 0,
             denied: 0,
+            unresolved_edits: 0,
             failed: 0,
             usage: TaskUsage::default(),
+            subagents: None,
+            accounting: None,
             changes: vec![],
             changes_complete: true,
             workflow: Value::Null,
@@ -309,10 +315,12 @@ impl Output {
         }
         let state = report.status.label();
         let checks:Vec<_>=report.checks.iter().enumerate().map(|(i,c)|json!({
-            "index":i+1,"command":(!report.plan.is_custom()).then(||self.secret.clean(&c.command)),
+            "index":i+1,"expects_json":report.plan.expects_json(i),"command":(!report.plan.is_custom()).then(||self.secret.clean(&c.command)),
             "status":c.status.as_str(),"duration_ms":c.duration_ms,
         })).collect();
         let item = json!({"attempt":self.repairs+1,"status":state,"project":self.secret.clean(&report.plan.project),
+            "plan_id":report.summary().plan_id.map(|n|format!("{n:016x}")),
+            "behavior_planned":report.plan.behavior_checks(),"behavior_passed":report.behavior_passed(),
             "custom":report.plan.is_custom(),"planned":report.plan.commands.len(),"passed":report.passed(),
             "files":report.files,"lines":report.lines.map(|(a,d)| json!({"added":a,"deleted":d})),
             "failure_kind":report.failure().map(|kind|kind.label()),"checks":checks});
@@ -321,6 +329,34 @@ impl Output {
     }
 
     pub fn collect(&mut self, session: &SessionManager) {
+        if let Some(ledger) = session.usage_ledger()
+            && ledger.enabled()
+        {
+            let budgets = ledger.budget_status();
+            let cfg = ledger.settings();
+            if self.structured() {
+                self.accounting = Some(json!({
+                    "currency":cfg.currency,"totals":ledger.totals(),"budget_scope":cfg.budget_scope,
+                    "budgets":budgets.as_deref().unwrap_or_default(),"budget_unavailable":budgets.is_err(),
+                    "dropped_records":ledger.dropped()
+                }));
+            } else {
+                if ledger.dropped() > 0 {
+                    eprintln!(
+                        "Usage history incomplete. {} records could not be saved.",
+                        ledger.dropped()
+                    );
+                }
+                match budgets {
+                    Ok(rows) => {
+                        for b in rows.into_iter().filter(|b| b.notify()) {
+                            eprintln!("Budget · {}", crate::usage::budget_line(&b, &cfg.currency));
+                        }
+                    }
+                    Err(_) => eprintln!("Budget status unavailable."),
+                }
+            }
+        }
         if !self.structured() {
             return;
         }
@@ -330,8 +366,38 @@ impl Output {
             self.vendor = Some(actual.vendor.clone());
         }
         self.usage = session.task_usage();
+        if let Some(runs) = session.subagent_runs() {
+            let jobs = runs.snapshot();
+            if !jobs.is_empty() {
+                use baiji_app::subagent_runs::Decision;
+                let total = baiji_app::subagent_runs::Summary::of(&jobs);
+                let groups = |d| total.reviews.values().filter(|v| v.decision() == d).count();
+                let (cap, charged, _) = runs.budget();
+                let attempts=jobs.iter().map(|j|json!({
+                    "focus_count":j.focus.len(),"max_turns":j.max_turns,"truncated":j.truncated,
+                    "id":j.id,"batch":j.batch,"retry_of":j.retry_of,"status":j.state.name(),
+                    "role":j.role.as_ref().map(|s|self.secret.clean(s)),
+                    "model":j.model.as_ref().map(|s|self.secret.clean(s)),
+                    "vendor":j.vendor.as_ref().map(|s|self.secret.clean(s)),
+                    "turns":j.turn,"tool_count":j.tools,"retries":j.retries,
+                    "duration_ms":j.elapsed.as_millis() as u64,"queued_ms":j.queued.as_millis() as u64,
+                    "input_tokens":j.usage.input_tokens,"output_tokens":j.usage.output_tokens,
+                    "estimated":j.usage.estimated,"failure":j.failure,
+                })).collect::<Vec<_>>();
+                self.subagents = Some(json!({
+                    "reviews":{"confirmed":groups(Decision::Confirmed),"rejected":groups(Decision::Rejected),
+                        "disputed":groups(Decision::Disputed),"inconclusive":groups(Decision::Inconclusive)},
+                    "shared_files":total.overlaps.len(),"token_limit":cap,"budget_used":charged,
+                    "completed":total.completed,"failed":total.failed,"cancelled":total.cancelled,"skipped":total.skipped,
+                    "input_tokens":total.input,"output_tokens":total.output,"estimated":total.estimated,
+                    "discarded":runs.discarded(),"attempts":attempts,
+                }));
+            }
+        }
         if let Some(progress) = session.task_progress() {
+            let (quality, next_action) = progress.assessment();
             self.workflow = json!({"status":progress.status,"blocker":progress.blocker,
+                "quality":quality,"next_action":next_action,"unresolved_edits":progress.unresolved_edits,
                 "done":progress.done,"total":progress.total,"can_continue":progress.can_continue});
         }
         if let Some(history) = session.change_history() {
@@ -385,6 +451,12 @@ impl Output {
             "changes":self.changes,"changes_complete":self.changes_complete,
             "verification":self.checks.last(),"verification_history":self.checks,
         });
+        if let Some(accounting) = self.accounting.take() {
+            result["accounting"] = accounting;
+        }
+        if let Some(children) = self.subagents.take() {
+            result["subagents"] = children;
+        }
         if let Some(report) = &self.routing {
             result["routing"] = json!(report);
         }

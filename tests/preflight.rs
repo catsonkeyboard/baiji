@@ -608,6 +608,9 @@ fn invalid_index_and_automatic_selection_arguments_are_rejected_before_setup() {
         &["index", "task"],
         &["index", "search", "--json"],
         &["index", "overview", "extra"],
+        &["index", "build", "in:../outside"],
+        &["index", "impact", "in:/absolute", "price"],
+        &["index", "task", "in:src"],
         &["index", "rebuild", "--yes"],
         &["index", "build", "--json", "--json"],
         &["--auto-refs"],
@@ -617,4 +620,186 @@ fn invalid_index_and_automatic_selection_arguments_are_rejected_before_setup() {
         env.run(args, 1);
     }
     assert!(!env.root().exists());
+}
+
+#[test]
+fn lsp_status_is_offline_and_queries_respect_the_global_kill_switch() {
+    let s = Sandbox::new();
+    fs::create_dir(s.work.path().join(".baiji")).unwrap();
+    fs::write(
+        s.work.path().join(".baiji/config.json"),
+        r#"{"lsp":{"enabled":false}}"#,
+    )
+    .unwrap();
+    let value: serde_json::Value =
+        serde_json::from_slice(&s.run(&["lsp", "status", "--json"], 0).stdout).unwrap();
+    assert_eq!(value.as_array().unwrap().len(), 4);
+    for row in value.as_array().unwrap() {
+        assert_eq!(row["enabled"], true);
+        assert_eq!(row["running"], false);
+        assert_eq!(row["automatic"], false);
+    }
+    s.run(&["lsp", "definition", "no.ts:0:1"], 1);
+    s.run(&["lsp", "start", "python"], 1);
+    let result = s
+        .command(&["lsp", "diagnostics", "a.py", "--json"])
+        .env("BAIJI_LSP", "off")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()["error"],
+        "disabled"
+    );
+    assert!(!s.root().exists());
+}
+
+#[test]
+fn skills_inspection_is_offline_and_omits_bodies_credentials_and_server_commands() {
+    let s = Sandbox::new();
+    let local = s.work.path().join(".baiji/skills/review");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(
+        local.join("SKILL.md"),
+        "---\ndescription: local review\n---\nPRIVATE-BODY",
+    )
+    .unwrap();
+    let mcp = s.work.path().join("mcporter.json");
+    fs::write(
+        &mcp,
+        r#"{"mcpServers":{"catalog":{"command":"DO-NOT-RUN","env":{"TOKEN":"PRIVATE-KEY"}}}}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let result = s.run(args, 0);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(!text.contains("PRIVATE") && !text.contains("DO-NOT-RUN"));
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let list = run(&["skills", "--json"]);
+    assert_eq!(list["items"][0]["source"], "project");
+    assert_eq!(list["items"][0]["status"], "active");
+    let report = run(&["skills", "doctor", "--json"]);
+    assert_eq!(report["mcp"]["state"], "untrusted");
+    assert_eq!(report["mcp"]["servers"][0], "catalog");
+    assert!(!s.root().exists());
+    s.run(&["skills", "disable", "review"], 1);
+    s.run(&["skills", "show", "missing", "--json"], 1);
+    assert!(!s.root().exists());
+    fs::create_dir_all(s.root()).unwrap();
+    fs::write(
+        s.root().join("config.json"),
+        r#"{"api_key":"PRIVATE-KEY","skills":{"disabled":["review"]}}"#,
+    )
+    .unwrap();
+    let one = run(&["skills", "show", "review", "--json"]);
+    assert_eq!(one["status"], "config_off");
+    fs::write(
+        s.work.path().join(".baiji/config.json"),
+        r#"{"skills":{"disabled":[]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&["skills", "list", "--json"])["items"][0]["status"],
+        "active"
+    );
+    fs::write(mcp, "{").unwrap();
+    assert_eq!(
+        run(&["skills", "doctor", "--json"])["mcp"]["state"],
+        "invalid"
+    );
+    assert!(!s.root().join("sessions").exists());
+    assert!(!s.root().join("logs").exists());
+}
+
+#[test]
+fn projects_cli_and_explicit_cwd_are_offline_and_scoped() {
+    let s = Sandbox::new();
+    let root = s.work.path();
+    let other = root.join("work trees").join("二");
+    fs::create_dir_all(other.join(".baiji/skills/local")).unwrap();
+    fs::write(other.join(".baiji/skills/local/SKILL.md"), "LOCAL-BODY").unwrap();
+    fs::write(other.join("note.txt"), "OTHER").unwrap();
+    fs::write(root.join("note.txt"), "ORIGINAL").unwrap();
+    let output = |args: &[&str]| String::from_utf8(s.run(args, 0).stdout).unwrap();
+    let inspect = |args: &[&str]| serde_json::from_str::<serde_json::Value>(&output(args)).unwrap();
+    let path = "work trees/二";
+    assert_eq!(inspect(&["projects", "--json"]), serde_json::json!([]));
+    let view = output(&["-C", path, "--preview-refs", "-e", "@note.txt"]);
+    assert!(view.contains("OTHER") && !view.contains("ORIGINAL"));
+    let items = inspect(&["--cwd", path, "skills", "--json"]);
+    assert_eq!(items["items"][0]["name"], "local");
+    assert!(!items.to_string().contains("LOCAL-BODY"));
+    for args in [
+        &["-C", "missing", "-e", "msg"][..],
+        &["-C", path, "--cwd", path],
+        &["--add-dir", "missing", "-e", "test"],
+        &["-C", path, "serve"],
+        &["--add-dir", "."],
+        &["projects", "add", "--json"],
+        &["--add-dir", path, "--sessions"],
+    ] {
+        s.run(args, 1);
+    }
+    assert!(!s.root().exists());
+    let list = inspect(&["projects", "pin", path, "--json"]);
+    assert_eq!(list[0]["pinned"], true);
+    assert_eq!(
+        list[0]["path"],
+        other.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        inspect(&["-C", path, "projects", "list", "--json"])[0]["current"],
+        true
+    );
+    assert_eq!(
+        inspect(&["projects", "forget", path, "--json"]),
+        serde_json::json!([])
+    );
+    assert!(other.join("note.txt").exists());
+    for p in ["config.json", "sessions", "logs", "mcp-trust"] {
+        assert!(!s.root().join(p).exists());
+    }
+}
+
+#[test]
+fn usage_reports_are_offline_validated_and_do_not_require_a_model() {
+    let s = Sandbox::new();
+    let read = |args: &[&str]| {
+        serde_json::from_slice::<serde_json::Value>(&s.run(args, 0).stdout).unwrap()
+    };
+    let empty = read(&["usage", "--json"]);
+    assert_eq!(empty["totals"]["total_tokens"], 0);
+    assert_eq!(empty["totals"]["estimated_cost"], serde_json::Value::Null);
+    s.run(&["usage", "model", "--from", "2027-02-29"], 1);
+    s.run(&["usage", "--model", "test", "--period", "day"], 1);
+    assert!(!s.root().exists());
+    fs::create_dir_all(s.root()).unwrap();
+    fs::write(
+        s.root().join("config.json"),
+        r#"{"api_key":"KEY-CANARY","usage":{"daily_tokens":500}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(s.work.path().join(".baiji")).unwrap();
+    fs::write(
+        s.work.path().join(".baiji/config.json"),
+        r#"{"usage":{"enabled":false}}"#,
+    )
+    .unwrap();
+    let r = read(&["usage", "budget", "--json"]);
+    assert_eq!(r["enabled"], true);
+    assert_eq!(r["budgets"][0]["limit"], 500.0);
+    assert!(!r.to_string().contains("CANARY"));
+    let output = s
+        .command(&["usage", "--json"])
+        .env("BAIJI_USAGE", "off")
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["enabled"],
+        false
+    );
+    for name in ["usage", "sessions", "logs", "projects.json"] {
+        assert!(!s.root().join(name).exists());
+    }
 }

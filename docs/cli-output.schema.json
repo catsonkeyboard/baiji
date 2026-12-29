@@ -167,6 +167,114 @@
         }
       }
     },
+    "accounting": {
+      "type": "object",
+      "required": ["currency", "totals", "budget_scope", "budgets", "budget_unavailable", "dropped_records"],
+      "properties": {
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "budget_scope": { "enum": ["project", "all"] },
+        "budget_unavailable": { "type": "boolean" },
+        "dropped_records": { "$ref": "#/$defs/count" },
+        "totals": {
+          "type": "object",
+          "required": ["requests", "estimated_requests", "input_tokens", "output_tokens", "total_tokens",
+            "cache_read_tokens", "cache_write_tokens", "tool_calls", "failed_tools", "bytes_saved",
+            "tool_tokens_saved", "context_tokens_saved", "unpriced_requests", "estimated_cost"],
+          "properties": {
+            "requests": { "$ref": "#/$defs/count" },
+            "estimated_requests": { "$ref": "#/$defs/count" },
+            "input_tokens": { "$ref": "#/$defs/count" },
+            "output_tokens": { "$ref": "#/$defs/count" },
+            "total_tokens": { "$ref": "#/$defs/count" },
+            "cache_read_tokens": { "$ref": "#/$defs/count" },
+            "cache_write_tokens": { "$ref": "#/$defs/count" },
+            "tool_calls": { "$ref": "#/$defs/count" },
+            "failed_tools": { "$ref": "#/$defs/count" },
+            "bytes_saved": { "$ref": "#/$defs/count" },
+            "tool_tokens_saved": { "$ref": "#/$defs/count" },
+            "context_tokens_saved": { "$ref": "#/$defs/count" },
+            "unpriced_requests": { "$ref": "#/$defs/count" },
+            "estimated_cost": { "type": ["number","null"], "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "budgets": {
+          "type": "array", "maxItems": 4,
+          "items": {
+            "type": "object",
+            "required": ["period","metric","since","used","limit","percent","level","incomplete"],
+            "properties": {
+              "period": { "enum": ["day","month"] },
+              "metric": { "enum": ["cost","tokens"] },
+              "since": { "type": "string", "format": "date" },
+              "used": { "type": "number", "minimum": 0 },
+              "limit": { "type": "number", "exclusiveMinimum": 0 },
+              "percent": { "type": "number", "minimum": 0 },
+              "level": { "enum": ["normal","incomplete","warning","exceeded"] },
+              "incomplete": { "type": "boolean" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "subagent": {
+      "type": "object",
+      "required": ["id", "batch", "status", "model", "role", "turns", "tool_count", "duration_ms", "queued_ms", "input_tokens", "output_tokens", "estimated"],
+      "properties": {
+        "id": { "$ref": "#/$defs/count" },
+        "batch": { "$ref": "#/$defs/count" },
+        "retry_of": { "type": ["integer", "null"] },
+        "focus_count": { "$ref": "#/$defs/count" },
+        "max_turns": { "$ref": "#/$defs/count" },
+        "truncated": { "type": "boolean" },
+        "status": { "enum": ["queued", "running", "stopping", "completed", "failed", "cancelled", "skipped", "denied"] },
+        "role": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"] },
+        "vendor": { "type": ["string", "null"] },
+        "failure": { "type": ["string", "null"] },
+        "turns": { "$ref": "#/$defs/count" },
+        "tool_count": { "$ref": "#/$defs/count" },
+        "retries": { "$ref": "#/$defs/count" },
+        "duration_ms": { "$ref": "#/$defs/count" },
+        "queued_ms": { "$ref": "#/$defs/count" },
+        "input_tokens": { "$ref": "#/$defs/count" },
+        "output_tokens": { "$ref": "#/$defs/count" },
+        "estimated": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "subagents": {
+      "type": "object",
+      "required": ["completed", "failed", "cancelled", "skipped", "discarded", "attempts", "input_tokens", "output_tokens", "estimated"],
+      "properties": {
+        "completed": { "$ref": "#/$defs/count" },
+        "failed": { "$ref": "#/$defs/count" },
+        "cancelled": { "$ref": "#/$defs/count" },
+        "skipped": { "$ref": "#/$defs/count" },
+        "discarded": { "$ref": "#/$defs/count" },
+        "reviews": {
+          "type": "object",
+          "required": ["confirmed", "rejected", "disputed", "inconclusive"],
+          "properties": {
+            "confirmed": { "$ref": "#/$defs/count" },
+            "rejected": { "$ref": "#/$defs/count" },
+            "disputed": { "$ref": "#/$defs/count" },
+            "inconclusive": { "$ref": "#/$defs/count" }
+          },
+          "additionalProperties": false
+        },
+        "shared_files": { "$ref": "#/$defs/count" },
+        "token_limit": { "$ref": "#/$defs/count" },
+        "budget_used": { "$ref": "#/$defs/count" },
+        "input_tokens": { "$ref": "#/$defs/count" },
+        "output_tokens": { "$ref": "#/$defs/count" },
+        "estimated": { "type": "boolean" },
+        "attempts": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/subagent" } }
+      },
+      "additionalProperties": false
+    },
     "change": {
       "type": "object",
       "required": [ "path", "kind", "operations", "added", "deleted", "conflict" ],
@@ -203,6 +311,9 @@
         },
         "done": { "$ref": "#/$defs/count" },
         "total": { "$ref": "#/$defs/count" },
+        "quality": { "enum": [ "idle", "in_progress", "awaiting_approval", "incomplete", "blocked", "cancelled", "unverified", "verified" ] },
+        "next_action": { "enum": [ "none", "wait", "review", "review_spec", "review_permissions", "inspect_edits", "verify", "replan", "review_budget", "inspect_checkpoint", "continue" ] },
+        "unresolved_edits": { "$ref": "#/$defs/count" },
         "can_continue": { "type": "boolean" }
       }
     },
@@ -211,6 +322,7 @@
       "required": [ "index", "command", "status", "duration_ms" ],
       "properties": {
         "index": { "$ref": "#/$defs/number" },
+        "expects_json": { "type": "boolean" },
         "command": {
           "type": [ "string", "null" ]
         },
@@ -228,6 +340,9 @@
         },
         "project": { "type": "string" },
         "custom": { "type": "boolean" },
+        "plan_id": { "type": ["string","null"], "pattern": "^[0-9a-f]{16}$" },
+        "behavior_planned": { "$ref": "#/$defs/count" },
+        "behavior_passed": { "$ref": "#/$defs/count" },
         "planned": { "$ref": "#/$defs/count" },
         "passed": { "$ref": "#/$defs/count" },
         "files": { "$ref": "#/$defs/count" },
@@ -348,6 +463,8 @@
         "runs": { "$ref": "#/$defs/count" },
         "turns": { "$ref": "#/$defs/count" },
         "routing": { "$ref": "#/$defs/routing" },
+        "subagents": { "$ref": "#/$defs/subagents" },
+        "accounting": { "$ref": "#/$defs/accounting" },
         "retries": { "$ref": "#/$defs/count" },
         "stream_resets": { "$ref": "#/$defs/count" },
         "repairs": { "$ref": "#/$defs/count" },
