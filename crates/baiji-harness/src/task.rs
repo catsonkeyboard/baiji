@@ -354,6 +354,8 @@ mod tests {
             plan_id: None,
             passed: 0,
             planned: 2,
+            behavior_planned: 0,
+            behavior_passed: 0,
             files: 1,
             lines: None,
         })

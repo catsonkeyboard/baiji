@@ -13,6 +13,7 @@ pub(crate) mod permissions;
 pub(crate) mod preferences;
 pub(crate) mod profiles;
 mod routing;
+mod run;
 use serde::{Deserialize, Serialize};
 
 /// 界面语言
@@ -63,6 +64,17 @@ impl Lang {
             "Last verification"
         };
         let mut line = format!("{prefix} · {label} · {}/{}", check.passed, check.planned);
+        if check.behavior_planned > 0 {
+            let behavior = if self == Self::Zh {
+                "行为断言"
+            } else {
+                "Behavior checks"
+            };
+            line.push_str(&format!(
+                " · {behavior} {}/{}",
+                check.behavior_passed, check.behavior_planned
+            ));
+        }
         if let Some((added, removed)) = check.lines {
             line.push_str(&format!(" · +{added} -{removed}"));
         }
@@ -177,7 +189,9 @@ impl Lang {
         } else {
             parts.push(self.verification().unverified.into());
         }
-        if task.can_continue {
+        if let Some(hint) = self.recovery_hint(task) {
+            parts.push(hint.into());
+        } else if task.can_continue {
             parts.push(
                 text(
                     "Review existing work, then use /continue to proceed.",

@@ -92,8 +92,9 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
             println!("未找到适用的验证命令。可配置 .baiji/verify.json。");
         } else {
             println!("{} · {} 项检查", plan.project, plan.commands.len());
-            for command in plan.commands {
-                println!("  {command}");
+            for (i, command) in plan.commands.iter().enumerate() {
+                let prefix = if plan.expects_json(i) { "[JSON] " } else { "" };
+                println!("  {prefix}{command}");
             }
         }
         return Ok(ExitCode::SUCCESS);

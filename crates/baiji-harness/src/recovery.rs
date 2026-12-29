@@ -60,6 +60,7 @@ pub enum FailureKind {
     Policy,
     Interrupted,
     Configuration,
+    Behavior,
     Command,
 }
 
@@ -74,6 +75,7 @@ impl FailureKind {
             Self::Policy => "policy",
             Self::Interrupted => "interrupted",
             Self::Configuration => "configuration",
+            Self::Behavior => "behavior",
             Self::Command => "command",
         }
     }
@@ -84,6 +86,10 @@ pub struct VerificationSummary {
     pub status: VerificationStatus,
     pub passed: usize,
     pub planned: usize,
+    #[serde(default)]
+    pub behavior_planned: usize,
+    #[serde(default)]
+    pub behavior_passed: usize,
     pub files: usize,
     pub lines: Option<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +159,8 @@ impl TaskProgress {
                         v.status == V::Passed
                             && v.planned > 0
                             && v.passed == v.planned
+                            && v.behavior_passed == v.behavior_planned
+                            && v.behavior_planned <= v.planned
                     }) =>
             {
                 ("verified", "none")
@@ -674,6 +682,8 @@ mod tests {
             status,
             passed: usize::from(status == VerificationStatus::Passed),
             planned: 1,
+            behavior_planned: 0,
+            behavior_passed: 0,
             files: 1,
             lines: None,
             failure: None,

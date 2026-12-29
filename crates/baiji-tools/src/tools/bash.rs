@@ -27,6 +27,7 @@ pub const BACKGROUND_DISABLED_MESSAGE: &str = "[Error] background commands are d
 pub(crate) struct Captured {
     data: Vec<u8>,
     total: usize,
+    eof: bool,
 }
 
 type SharedCapture = Arc<std::sync::Mutex<Captured>>;
@@ -43,7 +44,11 @@ where
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    sink.lock().unwrap().eof = true;
+                    break;
+                }
+                Err(_) => break,
                 Ok(n) => {
                     let mut captured = sink.lock().unwrap();
                     captured.total += n;
@@ -255,6 +260,16 @@ impl AgentTool for BashTool {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
+        self.run(args, None).await
+    }
+
+    async fn execute_json_check(&self, args: Value, expected: &Value) -> Result<ToolOutput> {
+        self.run(args, Some(expected)).await
+    }
+}
+
+impl BashTool {
+    async fn run(&self, args: Value, expected: Option<&Value>) -> Result<ToolOutput> {
         let Some(command) = args["command"].as_str() else {
             return Ok(ToolOutput::err(
                 "[Error] missing required argument 'command'",
@@ -262,7 +277,7 @@ impl AgentTool for BashTool {
         };
         let run_in_background = args["run_in_background"].as_bool().unwrap_or(false);
         // 后台运行被关掉：直接拒绝，什么都不启动
-        if run_in_background && !self.env.background_jobs {
+        if run_in_background && (!self.env.background_jobs || expected.is_some()) {
             return Ok(ToolOutput::policy_denied(BACKGROUND_DISABLED_MESSAGE));
         }
         // 后台模式：登记任务、重定向输出到文件、spawn 后立即返回
@@ -320,6 +335,9 @@ impl AgentTool for BashTool {
                 child.wait().await.ok(); // 回收，避免僵尸进程
                 let (stdout, _) = finish_capture(out_buf, out_task, PIPE_DRAIN_GRACE).await;
                 let (stderr, _) = finish_capture(err_buf, err_task, PIPE_DRAIN_GRACE).await;
+                if expected.is_some() {
+                    return Ok(ToolOutput::timed_out("JSON check timed out"));
+                }
                 let mut message = format!(
                     "[Timeout] command killed after {}ms: {}",
                     timeout_ms, command
@@ -341,6 +359,38 @@ impl AgentTool for BashTool {
             guard.disarm();
         }
 
+        if let Some(expected) = expected {
+            // Never compare ANSI-stripped, compressed, truncated or lossy UTF-8.
+            // Do not return either side of the assertion in a diagnostic.
+            let (mut out_task, mut err_task) = (out_task, err_task);
+            if tokio::time::timeout(PIPE_DRAIN_GRACE, &mut out_task)
+                .await
+                .is_err()
+            {
+                out_task.abort();
+            }
+            if tokio::time::timeout(PIPE_DRAIN_GRACE, &mut err_task)
+                .await
+                .is_err()
+            {
+                err_task.abort();
+            }
+            let captured = out_buf.lock().unwrap();
+            return Ok(if !status.success() {
+                ToolOutput::err(format!(
+                    "JSON check failed, exit: {}",
+                    status.code().unwrap_or(-1)
+                ))
+            } else if !captured.eof || captured.total != captured.data.len() {
+                ToolOutput::err("JSON check failed: incomplete stdout")
+            } else {
+                match baiji_agent::parse_unique_json(&captured.data) {
+                    Ok(actual) if &actual == expected => ToolOutput::ok("JSON expectation passed"),
+                    Ok(_) => ToolOutput::err("JSON check failed: unexpected value"),
+                    Err(_) => ToolOutput::err("JSON check failed: expected one valid JSON value"),
+                }
+            });
+        }
         let (stdout, stdout_total) = finish_capture(out_buf, out_task, PIPE_DRAIN_GRACE).await;
         let (stderr, stderr_total) = finish_capture(err_buf, err_task, PIPE_DRAIN_GRACE).await;
         let raw_bytes = stdout_total + stderr_total;
@@ -394,6 +444,53 @@ impl AgentTool for BashTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn json_assertions_require_complete_unmodified_stdout_and_successful_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = BashTool::new(Arc::new(
+            ExecutionEnv::new(dir.path()).with_max_output_bytes(16),
+        ));
+        let expected = serde_json::json!({"value":"CANARY","items":[1,2]});
+        for (command, ok) in [
+            (
+                r#"printf '%s' '{"items":[1,2],"value":"CANARY"}'; echo OTHER >&2"#,
+                true,
+            ),
+            (
+                r#"printf '%s' '{"items":[1,2],"value":"CANARY"}'; exit 1"#,
+                false,
+            ),
+            (r#"printf '%s' '{"items":[2,1],"value":"CANARY"}'"#, false),
+            (
+                r#"printf '%s' '{"items":[1,2],"value":"OTHER","value":"CANARY"}'"#,
+                false,
+            ),
+            (
+                r#"printf '%s' '{"items":[1,2],"value":"CANARY"}'; printf ' %1100000s' x"#,
+                false,
+            ),
+            (
+                r#"printf '%s' '{"items":[1,2],"value":"CANARY"}'; echo '45% 12/26'"#,
+                false,
+            ),
+            (
+                r#"printf '%s' '{"items":[1,2],"value":"CANARY"}' >&2"#,
+                false,
+            ),
+            (
+                r#"printf '%s' '{"items":[1,2],"value":"CANARY"}'; sleep 1 &"#,
+                false,
+            ),
+        ] {
+            let out = tool
+                .execute_json_check(serde_json::json!({"command":command}), &expected)
+                .await
+                .unwrap();
+            assert_eq!(!out.is_error, ok, "{command}");
+            assert!(!out.content.contains("CANARY") && !out.content.contains("OTHER"));
+        }
+    }
 
     #[tokio::test]
     async fn test_bash_success() {

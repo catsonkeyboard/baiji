@@ -115,6 +115,7 @@ fn commands(root: &Path, project: &Path, kind: &str) -> Result<Plan> {
         project: projects.join(" + "),
         commands,
         custom: false,
+        expected: Default::default(),
     })
 }
 
@@ -296,6 +297,7 @@ pub(super) fn detect(root: &Path, changed: &[PathBuf]) -> Result<Plan> {
         project: projects.join(" + "),
         commands: checks,
         custom: false,
+        expected: Default::default(),
     })
 }
 

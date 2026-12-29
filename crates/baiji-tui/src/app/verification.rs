@@ -59,6 +59,12 @@ impl App {
         self.verification_note(rows.join("\n"));
     }
 
+    pub(super) fn workspace_changed(&mut self) {
+        if let Err(error) = self.session.invalidate_verification() {
+            self.task_error(error);
+        }
+    }
+
     fn verification_note(&mut self, text: impl Into<String>) {
         self.lines.push(ChatLine::System(text.into()));
         self.scroll_to_bottom();
@@ -101,6 +107,13 @@ impl App {
                 "{}/{}",
                 report.passed(),
                 report.plan.commands.len()
+            ));
+        }
+        if report.plan.behavior_checks() > 0 {
+            parts.push(format!(
+                "JSON {}/{}",
+                report.behavior_passed(),
+                report.plan.behavior_checks()
             ));
         }
         if let Some((adds, dels)) = report.lines {
@@ -154,10 +167,13 @@ impl App {
                 if let Some(report) = self.verification.last.take() {
                     self.print_report(&report);
                     self.verification.last = Some(report);
-                } else if let Some(saved) =
-                    self.session.task_progress().and_then(|p| p.verification)
+                } else if let Some(saved) = self
+                    .session
+                    .workflow_snapshot()
+                    .verification_history()
+                    .last()
                 {
-                    self.verification_note(self.strings.lang.saved_check(&saved));
+                    self.verification_note(self.strings.lang.saved_check(saved));
                 } else {
                     self.verification_note(s.empty);
                 }
@@ -173,7 +189,16 @@ impl App {
                     Ok(plan) => self.verification_note(format!(
                         "{}\n{}",
                         plan.project,
-                        plan.commands.join("\n")
+                        plan.commands
+                            .iter()
+                            .enumerate()
+                            .map(|(i, cmd)| if plan.expects_json(i) {
+                                format!("[JSON] {cmd}")
+                            } else {
+                                cmd.clone()
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     )),
                     Err(e) => self.verification_note(format!("{} · {e}", s.blocked)),
                 }
@@ -193,6 +218,14 @@ impl App {
             .session
             .change_history()
             .map_or(0, |h| h.task_file_count());
+        if let Some(progress) = self.session.task_progress()
+            && progress.unresolved_edits > 0
+        {
+            if let Some(hint) = self.strings.lang.recovery_hint(&progress) {
+                self.verification_note(hint);
+            }
+            return;
+        }
         if count == 0 && !self.verification.attempted && self.verification.repairs == 0 {
             return;
         }
@@ -272,7 +305,12 @@ impl App {
         }
         self.print_report(&report);
         let limit = self.session.verification().repairs;
-        let request = report.repair_request(self.verification.repairs, limit);
+        let previous = if self.verification.repairs > 0 {
+            self.verification.last.as_ref()
+        } else {
+            None
+        };
+        let request = report.repair_after(self.verification.repairs, limit, previous);
         self.verification.last = Some(report);
         if !manual
             && !self.plan_mode
