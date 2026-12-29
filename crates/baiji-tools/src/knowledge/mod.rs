@@ -1,6 +1,8 @@
 //! Local project knowledge. Disk records contain structure, never source
 //! bodies, declaration text, user queries or absolute workspace paths.
 mod graph;
+mod impact;
+pub use impact::{Affected, Impact, ReviewGroup};
 mod query;
 mod store;
 #[cfg(test)]
@@ -105,11 +107,23 @@ impl Knowledge {
         exclude: &[std::path::PathBuf],
         cancel: &CancellationToken,
     ) -> Result<Report> {
+        Self::query_with_changes(env, request, exclude, cancel, &[])
+    }
+
+    /// Only the application layer supplies repository paths. Queries by the
+    /// model never invoke Git or interpret a query as a filesystem operation.
+    pub fn query_with_changes(
+        env: &ExecutionEnv,
+        request: &Request,
+        exclude: &[std::path::PathBuf],
+        cancel: &CancellationToken,
+        changes: &[std::path::PathBuf],
+    ) -> Result<Report> {
         let root = env.workdir.canonicalize()?;
         if request.action == Action::Status {
-            return store::status(&root, env);
+            return store::status(&root, env, &request.scopes);
         }
-        let mut book = store::scan(&root, env, request.action, cancel)?;
+        let mut book = store::scan(&root, env, request.action, &request.scopes, cancel)?;
         ensure!(!cancel.is_cancelled(), "index cancelled");
         if !exclude.is_empty() {
             book.units
@@ -121,7 +135,24 @@ impl Knowledge {
             book.stats.symbols = book.units.iter().map(|f| f.symbols.len()).sum();
             book.stats.edges = book.graph.len();
         }
-        book.report(request)
+        let mut report = if request.action == Action::Impact {
+            let selected;
+            let targets = if request.scopes.is_empty() {
+                changes
+            } else {
+                selected = changes
+                    .iter()
+                    .filter(|path| request.scopes.iter().any(|s| path.starts_with(s)))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                &selected
+            };
+            book.impact(&request.query, targets, cancel)?
+        } else {
+            book.report(request, cancel)?
+        };
+        report.scopes.clone_from(&request.scopes);
+        Ok(report)
     }
 
     pub(crate) fn into_code_index(self, root: &Path) -> CodeIndex<Arc<FileEntry>> {
@@ -148,5 +179,12 @@ pub(crate) fn cached(root: &Path, env: &ExecutionEnv) -> Option<Knowledge> {
     if canonical != env.workdir.canonicalize().ok()? || !store::exists(&canonical, env) {
         return None;
     }
-    store::scan(&canonical, env, Action::Overview, &CancellationToken::new()).ok()
+    store::scan(
+        &canonical,
+        env,
+        Action::Overview,
+        &[],
+        &CancellationToken::new(),
+    )
+    .ok()
 }

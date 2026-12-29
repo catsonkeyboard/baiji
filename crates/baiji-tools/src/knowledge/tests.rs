@@ -126,9 +126,10 @@ fn corrupt_snapshot_cancel_and_writer_lock_preserve_atomicity() {
     file.lock().unwrap();
     assert!(run(&CancellationToken::new()).is_err());
     let transient = f.run("search changed");
+    assert_eq!(transient.stats.changed, 1);
     assert!(!transient.stats.persisted && !transient.hits.is_empty());
     assert_eq!(fs::read(f.file()).unwrap(), bytes);
-    drop(file);
+    file.unlock().unwrap();
     assert_eq!(f.run("build").stats.changed, 1);
 }
 
@@ -403,4 +404,204 @@ fn hidden_files_invalidated_anchors_and_file_caps_stay_local() {
     assert!(f.run("search missing.rs#L100").hits.is_empty());
     f.write("many.rs", "fn one(){}");
     assert!(!f.run("refresh").stats.truncated);
+}
+
+#[test]
+fn task_ranking_reserves_space_for_a_calling_test_and_a_real_caller() {
+    let f = Fixture::new();
+    f.write("lib.py", "def calculate_total(n):\n    return n * 2\n");
+    for i in 0..10 {
+        f.write(&format!("a{i}.py"), &format!("from lib import calculate_total\ndef handler{i}():\n    return calculate_total({i})\n"));
+    }
+    f.write(
+        "tests/checkout.py",
+        "from lib import calculate_total\ndef test_amount():\n    assert calculate_total(2) == 4\n",
+    );
+    let report = f.run("task calculate_total");
+    assert_eq!(report.hits[0].anchor.path, "lib.py");
+    assert!(
+        report
+            .hits
+            .iter()
+            .any(|hit| hit.anchor.path == "tests/checkout.py")
+    );
+    assert!(
+        report
+            .hits
+            .iter()
+            .any(|hit| hit.anchor.symbol.starts_with("handler"))
+    );
+    assert_eq!(report.hits.len(), 8);
+}
+
+#[tokio::test]
+async fn impact_discovers_reverse_chains_without_following_an_unrelated_symbol() {
+    let f = Fixture::new();
+    f.write(
+        "base.py",
+        "def compute(value):\n    return value\n\ndef other():\n    return 0\n",
+    );
+    f.write(
+        "api.py",
+        "from base import compute\ndef quote():\n    return compute(1)\n",
+    );
+    f.write(
+        "unrelated.py",
+        "from base import other\ndef separate():\n    return other()\n",
+    );
+    f.write(
+        "tests/test_api.py",
+        "from api import quote\ndef test_quote():\n    assert quote() == 1\n",
+    );
+    assert!(
+        f.run("task compute")
+            .hits
+            .iter()
+            .any(|h| h.anchor.path == "tests/test_api.py")
+    );
+    let result = f.run("impact compute");
+    let impact = result.impact.as_ref().unwrap();
+    assert_eq!((impact.direct, impact.indirect), (1, 1));
+    assert_eq!(impact.tests, ["tests/test_api.py"]);
+    let path = &impact.affected[1].via;
+    assert_eq!(path.len(), 2);
+    assert_eq!(path[0].to.symbol, "quote");
+    assert_eq!(path[1].to.symbol, "compute");
+    assert_eq!(path[0].line, 3);
+    let file = f.run("impact base.py");
+    assert_eq!(file.impact.unwrap().direct, 2);
+    f.write("second.py", "def compute(value):\n    return value + 1\n");
+    let ambiguous = f.run("impact compute").impact.unwrap();
+    assert!(ambiguous.ambiguous && ambiguous.affected.is_empty());
+    assert_eq!(f.run("impact base.py#L1").impact.unwrap().indirect, 1);
+    let no_test = Knowledge::query(
+        &f.env,
+        &Request::parse("impact base.py#compute").unwrap(),
+        &[PathBuf::from("tests")],
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(no_test.impact.unwrap().tests.is_empty());
+    let tool = ImportsTool::new(Arc::new(f.env));
+    let out = tool
+        .execute(json!({"direction":"impact","target":"base.py#compute"}))
+        .await
+        .unwrap();
+    assert!(!out.is_error && out.content.contains("tests/test_api.py"));
+}
+
+#[test]
+fn impact_bounds_cycles_and_deduplicates_multiple_changed_roots() {
+    let f = Fixture::new();
+    for i in 0..7 {
+        let previous = (i + 6) % 7;
+        f.write(
+            &format!("file{i}.py"),
+            &format!("from file{previous} import f{previous}\ndef f{i}():\n    f{previous}()\n"),
+        );
+    }
+    let one = f.run("impact file0.py");
+    assert!(one.more);
+    let chain = one.impact.unwrap();
+    assert_eq!(chain.affected.len(), 4);
+    assert_eq!(chain.affected.last().unwrap().depth, 4);
+    let many = Knowledge::query_with_changes(
+        &f.env,
+        &Request::parse("impact").unwrap(),
+        &[],
+        &CancellationToken::new(),
+        &[
+            "file0.py".into(),
+            "file0.py".into(),
+            "file4.py".into(),
+            "deleted.py".into(),
+        ],
+    )
+    .unwrap();
+    let impact = many.impact.unwrap();
+    assert_eq!(
+        (impact.targets, impact.unmatched, impact.affected.len()),
+        (2, 1, 5)
+    );
+    assert_eq!(impact.direct, 2);
+    assert!(!many.more);
+}
+
+#[test]
+fn impact_follows_conventional_workspace_crate_names_and_scopes_local_modules() {
+    let f = Fixture::new();
+    f.write(
+        "crates/tax-core/src/lib.rs",
+        "pub fn tax(n: i32) -> i32 {n}\n",
+    );
+    f.write(
+        "crates/web/src/lib.rs",
+        "use tax_core::tax;\npub fn quote() -> i32 { tax(2) }\n",
+    );
+    f.write(
+        "crates/server/src/lib.rs",
+        "use web::quote;\npub fn run() -> i32 { quote() }\n",
+    );
+    let impact = f.run("impact tax").impact.unwrap();
+    assert_eq!((impact.direct, impact.indirect), (1, 1));
+    assert!(impact.modules.contains("crates/server"));
+    f.write(
+        "crates/foreign/src/private.rs",
+        "pub fn private_data() {}\n",
+    );
+    f.write(
+        "crates/web/src/other.rs",
+        "use crate::private::private_data;\npub fn nothing() {private_data()}\n",
+    );
+    assert!(
+        f.run("impact private_data")
+            .impact
+            .unwrap()
+            .affected
+            .is_empty()
+    );
+}
+
+#[test]
+fn scoped_indexes_are_order_independent_incremental_and_respect_workspace_ignores() {
+    let f = Fixture::new();
+    f.write("lib/billing.py", "def price():\n    return 1\n");
+    f.write("lib/nested/item.py", "x = 1\n");
+    f.write("other/billing.py", "def price():\n    return 2\n");
+    f.write(
+        "api/consumer.py",
+        "from lib.billing import price\ndef quote():\n    return price()\n",
+    );
+    f.write(".ignore", "private\n");
+    f.write("private/secret.py", "def leak(): pass\n");
+    f.write("target/no.py", "def leak(): pass\n");
+    assert_eq!(f.run("build").stats.files, 4);
+    let scoped = f.run("build in:lib/nested in:api in:lib/ in:lib");
+    assert_eq!(scoped.stats.parsed, 3);
+    assert_eq!(
+        scoped.scopes,
+        vec![PathBuf::from("api"), PathBuf::from("lib")]
+    );
+    let q = f.run("impact in:lib in:api price");
+    assert_eq!(q.stats.reused, 3);
+    assert_eq!(q.impact.unwrap().direct, 1);
+    f.write("lib/billing.py", "def price():\n    return 9\n");
+    let warm = f.run("task in:api in:lib lib/billing.py#price");
+    assert_eq!((warm.stats.changed, warm.stats.reused), (1, 2));
+    assert_eq!(warm.hits[0].anchor.symbol, "price");
+    assert!(f.run("task in:lib other/billing.py#price").hits.is_empty());
+    assert_eq!(f.run("status").stats.files, 4);
+    assert_eq!(f.run("status in:lib in:api").stats.files, 3);
+    assert_eq!(f.run("overview in:private in:target").stats.files, 0);
+    for invalid in [
+        "build in:",
+        "search in:../foo x",
+        "task in:/tmp x",
+        "build in:.git",
+        "build in:lib/**",
+        "build in:lib\\name",
+        "build in:a in:b in:c in:d in:e in:f in:g in:h in:i",
+    ] {
+        assert!(Request::parse(invalid).is_err(), "{invalid}");
+    }
 }

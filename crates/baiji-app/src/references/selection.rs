@@ -1,7 +1,7 @@
 //! Per-session reference preferences. Keep selectors only, never file bytes.
 use super::*;
 use crate::git::{PatchKind, Repository};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Default)]
 pub struct Selection {
@@ -195,13 +195,22 @@ impl Selection {
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         let mut remaining = MAX_TOTAL;
+        // Explicit selections and pins keep their exact labels. Index
+        // suggestions only fill gaps in lines already captured in this snapshot.
+        let mut covered = HashMap::<PathBuf, Vec<LineRange>>::new();
         let explicit = tokens(text).chain(self.pins.iter().flat_map(|s| tokens(s)));
-        for (token, optional) in explicit.map(|t| (t, false)).chain(
-            suggestions
-                .iter()
-                .flat_map(|s| tokens(s))
-                .map(|t| (t, true)),
-        ) {
+        let suggested = suggestions
+            .iter()
+            .flat_map(|s| tokens(s))
+            .collect::<Vec<_>>();
+        let mut left = suggested.len();
+        for (token, optional) in explicit
+            .map(|t| (t, false))
+            .chain(suggested.into_iter().map(|t| (t, true)))
+        {
+            if optional {
+                left -= 1;
+            }
             if optional && (remaining == 0 || items.len() >= MAX_ITEMS) {
                 break;
             }
@@ -254,20 +263,140 @@ impl Selection {
                 remaining > 0,
                 "references exceed 32 KiB, select fewer files"
             );
-            let item = read(
-                &env,
-                &path,
-                raw.to_owned(),
-                lines,
-                remaining.min(MAX_FILE),
-                self,
-            )
-            .with_context(|| format!("@{raw}"))?;
-            remaining -= item.content.len();
-            items.push(item);
+            let previous = covered.entry(path.clone()).or_default();
+            let ranges = if let (true, Some(range)) = (optional, lines) {
+                uncovered(range, previous).into_iter().map(Some).collect()
+            } else {
+                vec![lines]
+            };
+            let pieces = ranges.len();
+            for (i, lines) in ranges.into_iter().enumerate() {
+                if optional && (items.len() == MAX_ITEMS || remaining == 0) {
+                    break;
+                }
+                // Leave space for lower-ranked callers and tests even when
+                // earlier symbols contain minified or generated long lines.
+                let slots = if optional {
+                    (left + pieces - i).min(MAX_ITEMS - items.len())
+                } else {
+                    1
+                };
+                let limit = MAX_FILE.min(remaining.div_ceil(slots));
+                let item = read(&env, &path, raw.to_owned(), lines, limit, self)
+                    .with_context(|| format!("@{raw}"))?;
+                if !item.directory {
+                    let start = lines.map_or(1, |r| r.start);
+                    let count = if item.truncated {
+                        item.content.bytes().filter(|&b| b == b'\n').count()
+                    } else {
+                        item.content.lines().count()
+                    };
+                    if count > 0 {
+                        previous.push(LineRange {
+                            start,
+                            end: start.saturating_add(count - 1),
+                        });
+                    }
+                }
+                remaining -= item.content.len();
+                items.push(item);
+            }
         }
         ensure!(!items.is_empty(), "no @path found");
         let context = encode(&items)?;
         Ok(References { items, context })
+    }
+}
+
+/// Subtract covered inclusive line intervals without ever extending a selector.
+fn uncovered(range: LineRange, previous: &[LineRange]) -> Vec<LineRange> {
+    let mut ranges = vec![range];
+    for old in previous {
+        let mut pieces = Vec::new();
+        for r in ranges {
+            if r.end < old.start || old.end < r.start {
+                pieces.push(r);
+                continue;
+            }
+            if r.start < old.start {
+                pieces.push(LineRange {
+                    start: r.start,
+                    end: old.start - 1,
+                });
+            }
+            if old.end < r.end {
+                pieces.push(LineRange {
+                    start: old.end + 1,
+                    end: r.end,
+                });
+            }
+        }
+        ranges = pieces;
+    }
+    ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_suggestions_fill_only_gaps_around_user_selections() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("a.rs"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        let picked = Selection::default()
+            .prepare_with_suggestions(
+                root,
+                "@a.rs#L2-3",
+                &["@a.rs#L1-5".into(), "@a.rs#L2".into()],
+            )
+            .unwrap();
+        let labels = picked
+            .items()
+            .iter()
+            .map(|i| i.lines.unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["#L2-3", "#L1", "#L4-5"]);
+        for line in ["one", "two", "three", "four", "five"] {
+            assert_eq!(picked.context().matches(line).count(), 1);
+        }
+        let full = Selection::default()
+            .prepare_with_suggestions(root, "@a.rs", &["@a.rs#L2-3".into()])
+            .unwrap();
+        assert_eq!(full.items().len(), 1);
+    }
+
+    #[test]
+    fn suggestions_share_the_budget_and_preserve_exact_pins() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut selection = Selection::default();
+        let mut suggestions = Vec::new();
+        for i in 1..=5 {
+            let name = format!("{i}.rs");
+            fs::write(
+                root.join(&name),
+                format!("fn entry{i}(){{}}\n{}", "字".repeat(MAX_FILE)),
+            )
+            .unwrap();
+            suggestions.push(format!("@{name}#L1-2"));
+        }
+        selection.update(root, "pin", "1.rs#L1").unwrap();
+        let picked = selection
+            .prepare_with_suggestions(root, "", &suggestions)
+            .unwrap();
+        assert!(selection.pinned(&picked.items()[0]));
+        for i in 1..=5 {
+            assert_eq!(picked.context().matches(&format!("entry{i}")).count(), 1);
+        }
+        assert!(
+            picked
+                .items()
+                .iter()
+                .map(|a| a.content.len())
+                .sum::<usize>()
+                <= MAX_TOTAL
+        );
     }
 }

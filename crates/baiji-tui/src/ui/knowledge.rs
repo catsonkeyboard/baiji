@@ -18,6 +18,55 @@ fn details(p: &Panel, r: &Report, lang: Lang, t: Theme, width: usize) -> Vec<Lin
     if r.action == Action::Status && !r.stats.persisted {
         add(word(NotBuilt), text);
     }
+    if !r.scopes.is_empty() {
+        add(word(Scoped), muted);
+    }
+    for scope in &r.scopes {
+        add(&format!("in:{}", scope.display()), accent);
+    }
+    if let Some(impact) = &r.impact {
+        if impact.ambiguous {
+            add(word(Ambiguous), accent);
+        } else if impact.targets == 0 && impact.unmatched == 0 {
+            add(word(NoChanges), text);
+        } else {
+            add(
+                &format!(
+                    "{} {} · {} {} · {} {}",
+                    word(Direct),
+                    impact.direct,
+                    word(Indirect),
+                    impact.indirect,
+                    word(Tests),
+                    impact.tests.len()
+                ),
+                accent,
+            );
+            if impact.unmatched > 0 {
+                add(&format!("{} {}", word(Unindexed), impact.unmatched), muted);
+            }
+            for path in &impact.tests {
+                add(path, text);
+            }
+            if impact.review_groups.len() > 1 {
+                add(
+                    &format!("{}  {}", word(Groups), impact.review_groups.len()),
+                    accent,
+                );
+                for group in &impact.review_groups {
+                    add(
+                        &format!(
+                            "{} · {} · {}",
+                            group.depth,
+                            group.module,
+                            group.focus.join(", ")
+                        ),
+                        text,
+                    );
+                }
+            }
+        }
+    }
     if let Some(item) = p.current() {
         add(&item.label(), accent);
         add(
@@ -30,7 +79,7 @@ fn details(p: &Panel, r: &Report, lang: Lang, t: Theme, width: usize) -> Vec<Lin
             ),
             muted,
         );
-    } else if r.action.query() {
+    } else if r.action.query() && r.impact.is_none() {
         add(word(Empty), text);
     }
     let mut flows = &r.flows;
@@ -67,6 +116,27 @@ fn details(p: &Panel, r: &Report, lang: Lang, t: Theme, width: usize) -> Vec<Lin
             add(&line, text);
         }
         flows = &summary.flows;
+    }
+    if let Some(impact) = &r.impact {
+        for file in &impact.affected {
+            add(&format!("{} · {}", file.depth, file.path), accent);
+            for edge in &file.via {
+                add(
+                    &format!(
+                        "{}{} {} → {}",
+                        edge.from.label(),
+                        if edge.line == 0 {
+                            String::new()
+                        } else {
+                            format!(" L{}", edge.line)
+                        },
+                        edge.kind,
+                        edge.to.label()
+                    ),
+                    text,
+                );
+            }
+        }
     }
     if !r.links.is_empty() {
         add(word(Links), accent);

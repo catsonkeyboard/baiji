@@ -12,6 +12,7 @@ pub enum Action {
     Overview,
     Search,
     Related,
+    Impact,
     Flow,
     Task,
 }
@@ -24,30 +25,54 @@ impl Action {
             "overview" => Self::Overview,
             "search" => Self::Search,
             "related" => Self::Related,
+            "impact" => Self::Impact,
             "flow" => Self::Flow,
             "task" => Self::Task,
             _ => return None,
         })
     }
     pub fn query(self) -> bool {
-        matches!(self, Self::Search | Self::Related | Self::Flow | Self::Task)
+        matches!(
+            self,
+            Self::Search | Self::Related | Self::Impact | Self::Flow | Self::Task
+        )
     }
 }
 #[derive(Clone, Debug)]
 pub struct Request {
     pub action: Action,
     pub query: String,
+    pub scopes: Vec<std::path::PathBuf>,
 }
 impl Request {
     pub fn new(action: Action, query: &str) -> Result<Self> {
-        let text = query.trim();
+        let mut text = query.trim();
+        ensure!(text.len() <= 8192, "index query too long");
+        let mut scopes = Vec::new();
+        while let Some(rest) = text.strip_prefix("in:") {
+            let (dir, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let dir = dir.strip_suffix('/').unwrap_or(dir);
+            ensure!(
+                scopes.len() < 8
+                    && dir.len() <= 1024
+                    && !dir.contains(['\\', ':', '*', '?', '[', ']'])
+                    && !dir.chars().any(char::is_control)
+                    && dir.split('/').all(|c| !c.is_empty() && !c.starts_with('.')),
+                "expected up to eight relative scope paths"
+            );
+            scopes.push(std::path::PathBuf::from(dir));
+            text = tail.trim_start();
+        }
+        scopes.sort();
+        scopes.dedup_by(|later, earlier| later.starts_with(&*earlier));
         ensure!(
-            text.len() <= 8192 && action.query() != text.is_empty(),
+            action == Action::Impact || action.query() != text.is_empty(),
             "unexpected or missing index query"
         );
         Ok(Self {
             action,
             query: text.into(),
+            scopes,
         })
     }
     pub fn parse(args: &str) -> Result<Self> {
@@ -68,10 +93,14 @@ pub struct Hit {
 }
 #[derive(Debug, Serialize)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<std::path::PathBuf>,
     pub action: Action,
     pub stats: Stats,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overview: Option<Overview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact: Option<Impact>,
     pub hits: Vec<Hit>,
     pub links: Vec<Link>,
     pub flows: Vec<Vec<Anchor>>,
@@ -94,7 +123,9 @@ impl Report {
         Self {
             action,
             stats: Stats::default(),
+            scopes: Vec::new(),
             overview: None,
+            impact: None,
             hits: vec![],
             links: vec![],
             flows: vec![],
@@ -120,6 +151,18 @@ impl Report {
             s.removed,
             s.skipped
         );
+        if !self.scopes.is_empty() {
+            let paths = self
+                .scopes
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            let _ = write!(
+                out,
+                "\nScope only · {} · dependencies outside this selection are omitted",
+                paths.join(", ")
+            );
+        }
         if s.flow_warnings > 0 {
             let _ = write!(
                 out,
@@ -161,6 +204,9 @@ impl Report {
             }
             flows = &overview.flows;
         }
+        if let Some(impact) = &self.impact {
+            out.push_str(&impact.render());
+        }
         for (i, hit) in self.hits.iter().enumerate() {
             let _ = write!(out, "\n{}  {}  [{}]", i + 1, hit.anchor.label(), hit.reason);
         }
@@ -188,7 +234,7 @@ impl Report {
                     .join(" → ")
             );
         }
-        if self.action.query() && self.hits.is_empty() {
+        if self.impact.is_none() && self.action.query() && self.hits.is_empty() {
             out.push_str("\nNo matching code");
         }
         if self.more {
@@ -232,6 +278,14 @@ impl Knowledge {
             }
             exact.sort_by_key(|(_, s)| std::cmp::Reverse(*s as usize));
             return exact;
+        }
+        if let Some((path, symbol)) = q.rsplit_once('#') {
+            let roots = self.exact_targets(q);
+            if !roots.is_empty()
+                || (path.contains('.') && !q.contains(char::is_whitespace) && !symbol.is_empty())
+            {
+                return roots.into_iter().map(|node| (node, 1000.0)).collect();
+            }
         }
         let mut docs = Vec::new();
         let mut boost = Vec::new();
@@ -293,7 +347,7 @@ impl Knowledge {
             }
         })
     }
-    pub(super) fn report(self, request: &Request) -> Result<Report> {
+    pub(super) fn report(self, request: &Request, cancel: &CancellationToken) -> Result<Report> {
         let mut result = Report::empty(request.action);
         result.stats = self.stats.clone();
         if !request.action.query() {
@@ -349,7 +403,9 @@ impl Knowledge {
                     }
                 };
                 add(first, top, "match");
-                for (n, score) in ranked.iter().skip(1).take(5) {
+                // Reserve space for structural evidence instead of spending
+                // nearly every slot on lexical matches.
+                for (n, score) in ranked.iter().skip(1).take(2) {
                     if *score >= top * 0.5 {
                         add(*n, *score, "match");
                     }
@@ -359,8 +415,30 @@ impl Knowledge {
                         add(node, 0.0, "flow");
                     }
                 }
+                // A strong unambiguous match may be tested indirectly through
+                // callers. Reserve one normal preview slot, never execute it.
+                if first.1.is_some()
+                    && (named
+                        || (top >= 25.0 && ranked.get(1).is_none_or(|(_, score)| *score < top)))
+                {
+                    let anchor = first.anchor(&self.units);
+                    let target = format!("{}#L{}", anchor.path, anchor.start);
+                    let reverse = self.impact(&target, &[], cancel)?;
+                    if let Some(test) = reverse.hits.into_iter().find(|h| h.reason == "test")
+                        && let Some(file) =
+                            self.units.iter().position(|u| u.path == test.anchor.path)
+                        && let Some(symbol) = self.units[file].symbols.iter().position(|s| {
+                            s.line_start == test.anchor.start && s.name == test.anchor.symbol
+                        })
+                    {
+                        add(Node(file, Some(symbol)), 0.0, "test");
+                    }
+                }
                 let mut adjacent = self.neighbors(first).collect::<Vec<_>>();
-                adjacent.sort_by_key(|(e, _)| (e.kind == "import", e.to == first));
+                adjacent.sort_by_key(|(e, n)| {
+                    let test = impact::test_path(&self.units[n.0].path);
+                    (e.kind == "import", !test, e.to != first)
+                });
                 for (e, n) in adjacent {
                     add(n, 0.0, e.kind);
                 }

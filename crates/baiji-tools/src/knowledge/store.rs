@@ -34,16 +34,22 @@ struct Snapshot<'a> {
     overview: &'a Overview,
 }
 
-fn key(root: &Path) -> String {
-    format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()))
+fn key(root: &Path, scopes: &[PathBuf]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(root.as_os_str().as_encoded_bytes());
+    for path in scopes {
+        digest.update([0]);
+        digest.update(path.as_os_str().as_encoded_bytes());
+    }
+    format!("{:x}", digest.finalize())
 }
-fn location(root: &Path, env: &ExecutionEnv) -> Option<PathBuf> {
+fn location(root: &Path, env: &ExecutionEnv, scopes: &[PathBuf]) -> Option<PathBuf> {
     env.index_dir
         .as_ref()
-        .map(|dir| dir.join(format!("{}.json", key(root))))
+        .map(|dir| dir.join(format!("{}.json", key(root, scopes))))
 }
 pub(super) fn exists(root: &Path, env: &ExecutionEnv) -> bool {
-    location(root, env).is_some_and(|p| p.is_file())
+    location(root, env, &[]).is_some_and(|p| p.is_file())
 }
 
 fn regular(path: &Path) -> Result<File> {
@@ -82,7 +88,15 @@ fn load(file: &Path, project: &str) -> Result<Option<Saved>> {
     );
     Ok(Some(saved))
 }
-fn lock(file: &Path) -> Result<File> {
+// An unrelated fork may inherit a descriptor until exec. Release the advisory
+// lock explicitly so a subsequent independent query can refresh immediately.
+struct IndexLock(File);
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+fn lock(file: &Path) -> Result<IndexLock> {
     let dir = file.parent().context("no index directory")?;
     fs::create_dir_all(dir)?;
     ensure!(dir.symlink_metadata()?.is_dir(), "unsafe index directory");
@@ -102,7 +116,7 @@ fn lock(file: &Path) -> Result<File> {
     }
     let guard = options.open(file.with_extension("lock"))?;
     guard.try_lock().context("index busy")?;
-    Ok(guard)
+    Ok(IndexLock(guard))
 }
 fn publish(path: &Path, project: &str, book: &Knowledge, cancel: &CancellationToken) -> Result<()> {
     let dir = path.parent().context("no index directory")?;
@@ -137,13 +151,14 @@ fn publish(path: &Path, project: &str, book: &Knowledge, cancel: &CancellationTo
     Ok(())
 }
 
-pub(super) fn status(root: &Path, env: &ExecutionEnv) -> Result<Report> {
+pub(super) fn status(root: &Path, env: &ExecutionEnv, scopes: &[PathBuf]) -> Result<Report> {
     let mut report = Report::empty(Action::Status);
-    if let Some(path) = location(root, env) {
+    report.scopes = scopes.to_vec();
+    if let Some(path) = location(root, env, scopes) {
         if path.parent().is_some_and(|p| p.is_symlink()) {
             bail!("unsafe index directory")
         }
-        if let Some(saved) = load(&path, &key(root))
+        if let Some(saved) = load(&path, &key(root, scopes))
             .map_err(|_| anyhow::anyhow!("invalid index, run index rebuild"))?
         {
             report.stats = saved.stats;
@@ -241,6 +256,7 @@ pub(super) fn scan(
     root: &Path,
     env: &ExecutionEnv,
     action: Action,
+    scopes: &[PathBuf],
     cancel: &CancellationToken,
 ) -> Result<Knowledge> {
     ensure!(
@@ -248,9 +264,9 @@ pub(super) fn scan(
         "invalid workspace"
     );
     ensure!(!cancel.is_cancelled(), "index cancelled");
-    let project = key(root);
+    let project = key(root, scopes);
     let explicit = matches!(action, Action::Build | Action::Rebuild);
-    let dest = location(root, env).filter(|p| explicit || p.exists());
+    let dest = location(root, env, scopes).filter(|p| explicit || p.exists());
     ensure!(!explicit || dest.is_some(), "index storage unavailable");
     let _guard = match dest.as_deref() {
         Some(path) => match lock(path) {
@@ -265,7 +281,9 @@ pub(super) fn scan(
     let mut old_stats = None;
     let mut old_entries = BTreeMap::new();
     if let Some(path) = dest.as_deref()
-        && _guard.is_some()
+        // Publication uses atomic rename. Concurrent readers may reuse the
+        // last complete snapshot after rechecking each digest, but never publish.
+        && path.parent().is_some_and(|p| p.symlink_metadata().is_ok_and(|m|m.is_dir()))
         && action != Action::Rebuild
     {
         match load(path, &project) {
@@ -285,7 +303,7 @@ pub(super) fn scan(
     let mut units = Vec::new();
     let mut remaining = MAX_SOURCE;
     let mut items = 0;
-    for entry in crate::walk::walk(root, env, None).map_err(anyhow::Error::msg)? {
+    for entry in crate::walk::walk_scoped(root, env, None, scopes).map_err(anyhow::Error::msg)? {
         ensure!(!cancel.is_cancelled(), "index cancelled");
         let path = entry.path();
         let Some(lang) = Lang::detect(path) else {

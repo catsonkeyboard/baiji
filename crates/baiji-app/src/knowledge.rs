@@ -14,7 +14,25 @@ pub fn query(
 ) -> Result<Report> {
     let env =
         baiji_tools::ExecutionEnv::new(root.canonicalize()?).with_index_dir(home.join("index"));
-    Knowledge::query(&env, req, selection.exclusions(), cancel)
+    if req.action == Action::Impact && req.query.is_empty() {
+        ensure!(!cancel.is_cancelled(), "index cancelled");
+        let changes = crate::git::Repository::open(&env.workdir)?
+            .status()?
+            .changes;
+        let paths = changes
+            .into_iter()
+            .flat_map(|c| std::iter::once(c.path).chain(c.original))
+            .filter(|p| {
+                !selection
+                    .exclusions()
+                    .iter()
+                    .any(|skip| p.starts_with(skip))
+            })
+            .collect::<Vec<_>>();
+        Knowledge::query_with_changes(&env, req, selection.exclusions(), cancel, &paths)
+    } else {
+        Knowledge::query(&env, req, selection.exclusions(), cancel)
+    }
 }
 
 /// Convert only validated, relative paths to regular file references. The

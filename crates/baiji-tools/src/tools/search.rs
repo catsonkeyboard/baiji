@@ -265,7 +265,7 @@ impl AgentTool for SearchTool {
         "Keyword search over the project's symbol index (BM25-ranked, no exact regex needed). \
          Returns symbol anchors like 'src/foo.rs:L12-40' with the declaration line — \
          read the spans with offset/limit. Use grep for exact pattern matching; \
-         use this to find relevant code by keywords. At the project root mode=related shows incoming and outgoing edges, mode=flow traces possible calls, mode=task recommends spans, and mode=overview shows architecture. These are static hints."
+         use this to find relevant code by keywords. At the project root mode=related shows incoming and outgoing edges, mode=flow traces possible calls, mode=task recommends spans, and mode=overview shows architecture. Prefix related/flow/task queries with in:relative/dir (up to eight) for large workspaces. These are static hints."
     }
 
     fn parameters(&self) -> Value {

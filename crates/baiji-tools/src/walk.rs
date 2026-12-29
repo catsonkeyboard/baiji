@@ -29,6 +29,18 @@ pub fn walk(
     env: &ExecutionEnv,
     glob: Option<&str>,
 ) -> Result<impl Iterator<Item = DirEntry>, String> {
+    walk_scoped(root, env, glob, &[])
+}
+
+/// Prune unrelated subtrees while keeping ignore rules and depth relative to
+/// the original workspace. Never start a separate walk inside an ignored dir.
+pub(crate) fn walk_scoped(
+    root: &Path,
+    env: &ExecutionEnv,
+    glob: Option<&str>,
+    scopes: &[std::path::PathBuf],
+) -> Result<impl Iterator<Item = DirEntry>, String> {
+    let scopes = scopes.iter().map(|p| root.join(p)).collect::<Vec<_>>();
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(true)
@@ -40,8 +52,15 @@ pub fn walk(
         .follow_links(false)
         .max_depth(Some(env.max_search_depth))
         .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            if !scopes.is_empty()
+                && !scopes
+                    .iter()
+                    .any(|p| entry.path().starts_with(p) || (is_dir && p.starts_with(entry.path())))
+            {
+                return false;
+            }
             !(is_dir
                 && entry
                     .file_name()

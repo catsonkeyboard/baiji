@@ -39,7 +39,10 @@ impl Panel {
     pub fn loading(&self) -> bool {
         self.worker.is_some()
     }
-    fn run(&mut self, req: Request) {
+    fn run(&mut self, mut req: Request) {
+        if req.scopes.is_empty() {
+            req.scopes.clone_from(&self.request.scopes);
+        }
         let (root, home, selection) =
             (self.root.clone(), self.home.clone(), self.selection.clone());
         let cancel = self.cancel.clone();
@@ -126,11 +129,11 @@ impl Panel {
             KeyCode::F(5) => self.run(self.request.clone()),
             KeyCode::Char('/') => self.edit(Action::Search),
             KeyCode::Char('t') => self.edit(Action::Task),
-            KeyCode::Char('r' | 'f') => {
-                let action = if key.code == KeyCode::Char('r') {
-                    Action::Related
-                } else {
-                    Action::Flow
+            KeyCode::Char('r' | 'f' | 'i') => {
+                let action = match key.code {
+                    KeyCode::Char('r') => Action::Related,
+                    KeyCode::Char('i') => Action::Impact,
+                    _ => Action::Flow,
                 };
                 if let Some(anchor) = self.current() {
                     let target = if anchor.symbol.is_empty() {

@@ -64,7 +64,7 @@ fn segments(path: &str) -> Vec<&str> {
         .collect()
 }
 
-fn module(path: &str) -> String {
+pub(super) fn module(path: &str) -> String {
     let mut parts = path.split('/').collect::<Vec<_>>();
     parts.pop();
     match parts.as_slice() {
@@ -82,6 +82,29 @@ fn import_file(source: &Unit, raw: &str, paths: &HashMap<String, Vec<usize>>) ->
     let mut parts = segments(raw);
     if parts.is_empty() {
         return None;
+    }
+    // In a Cargo workspace, crate:: refers only to the current package.
+    // Never resolve it to an unrelated package whose suffix happens to match.
+    if source.language == "Rust" && raw.starts_with("crate::") {
+        let base = if source.path.starts_with("src/") {
+            "/src".to_owned()
+        } else if let Some((package, _)) = source.path.rsplit_once("/src/") {
+            format!("/{package}/src")
+        } else {
+            return None;
+        };
+        let top_level = parts.len() == 1;
+        while !parts.is_empty() {
+            if let Some(file) = unique(&format!("{base}/{}", parts.join("/"))) {
+                return Some(file);
+            }
+            parts.pop();
+        }
+        return if top_level {
+            unique(&format!("{base}/lib"))
+        } else {
+            None
+        };
     }
     if raw.starts_with('.') || raw.starts_with("super::") || raw.starts_with("self::") {
         let mut dir = source.path.split('/').collect::<Vec<_>>();
@@ -115,13 +138,13 @@ fn import_file(source: &Unit, raw: &str, paths: &HashMap<String, Vec<usize>>) ->
     // Resolve the longest unique module path, dropping imported member names.
     while !parts.is_empty() {
         let key = parts.join("/");
-        if let Some(i) = unique(&key) {
+        if source.language == "Rust"
+            && raw.contains("::")
+            && let Some(i) = unique(&format!("@rust/{key}"))
+        {
             return Some(i);
         }
-        if raw.starts_with("crate::")
-            && let Some((prefix, _)) = source.path.rsplit_once("/src/")
-            && let Some(i) = unique(&format!("/{prefix}/src/{key}"))
-        {
+        if let Some(i) = unique(&key) {
             return Some(i);
         }
         parts.pop();
@@ -142,6 +165,20 @@ impl Graph {
                 .entry(format!("/{}", parts.join("/")))
                 .or_default()
                 .push(file);
+            // Conventional workspace layout only. Aliases or multiple matches
+            // must not create a guessed relation.
+            if u.language == "Rust"
+                && let [root, package, "src", rest @ ..] = parts.as_slice()
+                && matches!(*root, "crates" | "packages")
+                && *rest != ["main"]
+            {
+                let mut key = format!("@rust/{}", package.replace('-', "_"));
+                if *rest != ["lib"] {
+                    key.push('/');
+                    key.push_str(&rest.join("/"));
+                }
+                paths.entry(key).or_default().push(file);
+            }
             for start in 0..parts.len() {
                 paths
                     .entry(parts[start..].join("/"))
@@ -201,6 +238,8 @@ impl Graph {
                 if found.len() > 128 {
                     continue;
                 }
+                let receiver = reference.qualifier.as_deref();
+                let qualifier = receiver.filter(|s| !s.is_empty()).map(str::to_lowercase);
                 let mut best = None;
                 let mut rank = 0;
                 for &candidate in found {
@@ -217,12 +256,9 @@ impl Graph {
                         continue;
                     }
                     let imported = imports.contains(&candidate.0);
-                    let same_folder =
-                        Path::new(&target.path).parent() == Path::new(&u.path).parent();
-                    let receiver = reference.qualifier.as_deref();
-                    let qualified = receiver.is_some_and(|part| {
-                        !part.is_empty() && names[candidate.0].contains(&part.to_lowercase())
-                    });
+                    let qualified = qualifier
+                        .as_ref()
+                        .is_some_and(|part| names[candidate.0].contains(part));
                     let score = if candidate.0 == file {
                         if receiver.is_some()
                             && !qualified
@@ -244,7 +280,9 @@ impl Graph {
                         3
                     } else if qualified {
                         2
-                    } else if same_folder && matches!(u.language.as_str(), "Go" | "Java") {
+                    } else if matches!(u.language.as_str(), "Go" | "Java")
+                        && Path::new(&target.path).parent() == Path::new(&u.path).parent()
+                    {
                         1
                     } else {
                         continue;

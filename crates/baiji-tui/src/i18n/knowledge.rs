@@ -4,6 +4,14 @@ use baiji_app::knowledge::{Action, Stats};
 #[derive(Clone, Copy)]
 pub(crate) enum Word {
     Title,
+    Ambiguous,
+    Scoped,
+    Groups,
+    Direct,
+    Indirect,
+    Tests,
+    Unindexed,
+    NoChanges,
     Busy,
     Failure,
     Usage,
@@ -32,6 +40,20 @@ impl Lang {
     pub(crate) fn index_word(self, word: Word) -> &'static str {
         use Word::*;
         let (en, zh) = match word {
+            Ambiguous => (
+                "Multiple targets. Select one and press i.",
+                "存在同名目标，请选择后按 i。",
+            ),
+            Scoped => (
+                "Scope only · other modules omitted",
+                "仅当前范围 · 未包含其他模块",
+            ),
+            Groups => ("Review groups", "调查分组"),
+            Direct => ("Direct files", "直接影响文件"),
+            Indirect => ("Indirect files", "间接影响文件"),
+            Tests => ("Candidate tests", "候选测试"),
+            NoChanges => ("No changed paths in scope.", "当前范围内没有 Git 变更。"),
+            Unindexed => ("Unindexed targets", "未索引目标"),
             Title => ("Code index", "项目代码索引"),
             Busy => (
                 "Finish the task or clear attached images before indexing.",
@@ -42,8 +64,8 @@ impl Lang {
                 "无法读取或更新索引，请检查权限或稍后按 F5 重试。",
             ),
             Usage => (
-                "Use /index [status|build|refresh|rebuild|overview] or /index <search|related|flow|task> <query>",
-                "用法 /index [status|build|refresh|rebuild|overview] 或 /index <search|related|flow|task> <关键词>",
+                "Use /index [status|build|refresh|rebuild|overview] or /index impact [target] or /index <search|related|flow|task> <query>",
+                "用法 /index [status|build|refresh|rebuild|overview] 或 /index impact [目标] 或 /index <search|related|flow|task> <关键词>",
             ),
             Empty => (
                 "No selected results. Try a symbol or path.",
@@ -55,8 +77,8 @@ impl Lang {
                 "正在刷新项目索引…  Esc 取消",
             ),
             Keys => (
-                "b save/update  R rebuild  o overview  / search  r related  f flow  t task  F5 refresh  Esc close",
-                "b 保存更新  R 重建  o 概览  / 搜索  r 关联  f 调用链  t 任务  F5 刷新  Esc 关闭",
+                "b save/update  R rebuild  o overview  / search  r related  i impact  f flow  t task  F5 refresh  Esc close",
+                "b 保存更新  R 重建  o 概览  / 搜索  r 关联  i 影响面  f 调用链  t 任务  F5 刷新  Esc 关闭",
             ),
             Input => (
                 "Enter search  Ctrl+U clear  Esc back",
@@ -110,6 +132,7 @@ impl Lang {
             Action::Rebuild => ("Rebuild", "重建"),
             Action::Status => ("Last snapshot", "上次快照"),
             Action::Overview => ("Overview", "架构概览"),
+            Action::Impact => ("Impact", "变更影响"),
             Action::Related => ("Related", "关联搜索"),
             Action::Search => ("Search", "符号搜索"),
             Action::Flow => ("Flow", "调用流程"),

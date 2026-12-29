@@ -38,7 +38,8 @@ impl AgentTool for ImportsTool {
         "Query import dependency edges of the codebase (impact analysis). \
          direction='outgoing': what a file imports; \
          direction='incoming': which files import the target (who is impacted by changing it). \
-         Matching is by module/file name segments."
+         direction='impact': exact project file, symbol or path#L<number>. Prefix the target with in:relative/dir for scoped analysis. Trace direct and indirect callers, \
+         modules and candidate tests before editing. Uses the project root. Other directions match name segments."
     }
 
     fn parameters(&self) -> Value {
@@ -46,7 +47,7 @@ impl AgentTool for ImportsTool {
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "File path or module name to analyze"},
-                "direction": {"type": "string", "enum": ["outgoing", "incoming"], "description": "Edge direction (default incoming)"},
+                "direction": {"type": "string", "enum": ["outgoing", "incoming", "impact"], "description": "Edge direction (default incoming)"},
                 "path": {"type": "string", "description": "Project root to index (default '.')"}
             },
             "required": ["target"]
@@ -70,6 +71,28 @@ impl AgentTool for ImportsTool {
         let env = self.env.clone();
         let target = target.to_string();
         let direction = direction.to_string();
+        if direction == "impact" {
+            use crate::knowledge::{Action, Knowledge, Request};
+            let Ok(req) = Request::new(Action::Impact, &target) else {
+                return Ok(ToolOutput::err("Invalid impact target"));
+            };
+            if req.query.is_empty()
+                || !matches!((root.canonicalize(), env.workdir.canonicalize()), (Ok(a), Ok(b)) if a == b)
+            {
+                return Ok(ToolOutput::err(
+                    "Impact requires an exact target under the project root",
+                ));
+            }
+            let token = tokio_util::sync::CancellationToken::new();
+            let _guard = token.clone().drop_guard();
+            let report =
+                tokio::task::spawn_blocking(move || Knowledge::query(&env, &req, &[], &token))
+                    .await;
+            return Ok(match report {
+                Ok(Ok(report)) => ToolOutput::ok(self.env.truncate_output(&report.render())),
+                _ => ToolOutput::err("Unable to analyze this project. Check the target and index."),
+            });
+        }
         let lines = tokio::task::spawn_blocking(move || -> Vec<String> {
             let index = CodeIndex::snapshot(&root, &env);
             match direction.as_str() {
