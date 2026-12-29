@@ -60,10 +60,10 @@
 | 分类 | 常用命令 |
 |---|---|
 | 任务 | `/plan`、`/spec`、`/goal`、`/pause`、`/continue`、`/stop`、`/progress`、`/todo`、`/todos` |
-| 会话 | [`/memory`](project-memory.md)、`/new`、`/resume`、`/session`、`/fork`、`/compact`、`/context` |
-| 文件 | [`/index`](code-index.md)、`/changes`、`/diff`、`/undo`、`/redo`、`/checkpoint`、`/restore`、`/verify` |
-| 模型 | [`/route`](model-routing.md)、[`/image`](image-input.md)、[`/settings`](settings-center.md)、[`/models`](model-profiles.md)、`/config`、`/model`、`/thinking`、`/usage` |
-| 工具 | `/experts`、`/subagents`、`/tasks`、`/kill`、`/permissions` |
+| 会话 | [`/chat`、`/prompts`、`/copy`](tui-personalization.md)、[`/projects`](projects.md)、[`/memory`](project-memory.md)、`/new`、`/resume`、`/session`、`/fork`、`/compact`、`/context` |
+| 文件 | [`/index`](code-index.md)、[`/lsp`](lsp.md)、`/changes`、`/diff`、`/undo`、`/redo`、`/checkpoint`、`/restore`、`/verify` |
+| 模型 | [`/ui`、`/keys`](tui-personalization.md)、[`/route`](model-routing.md)、[`/image`](image-input.md)、[`/settings`](settings-center.md)、[`/models`](model-profiles.md)、`/config`、`/model`、`/thinking`、[`/usage`](usage.md) |
+| 工具 | [`/skills`](skills-and-extensions.md)、`/experts`、[`/subagents`](subagents.md)、`/tasks`、`/kill`、`/permissions` |
 | Git | `/git`、`/branch`、`/history`、`/blame`、`/review`、`/commit` |
 | 通用 | `/btw`、`/help`、`/status`、`/quit` |
 | 模板、外部代理 | 根据当前项目的模板和已注册的外部代理显示。内置命令优先于同名模板 |
@@ -79,7 +79,9 @@
 | `/ver` + Tab | 命令名补全为 `/verify ` |
 | `/verify pl` + Tab | `/verify plan ` |
 | `/plan `、`/spec `、`/thinking `、`/experts `、`/goal ` | 对应开关、批准、查看、思考等级等参数 |
-| `/todo ` | `add`、`edit`、`done`、`remove` |
+| `/todo ` | `add`、`edit`、`next`、`done`、`remove` |
+| `/todo next ` | 当前任务范围内尚未完成的待办编号 |
+| `/index imp` + Tab | `/index impact ` |
 | `/todo done ` | 当前尚未完成的待办编号，附状态和内容 |
 | `/todo edit `、`/todo remove ` | 当前待办编号 |
 | `/checkpoint `、`/restore ` | 列表操作或已有检查点名称 |
@@ -89,11 +91,17 @@
 | `/git `、`/branch `、`/history ` | 补全子命令。可补全已加载的本地分支、变更路径和近期提交号。使用 `@git:` 后按 Tab 补全补丁来源 |
 | `/review `、`/commit ` | 补全审查来源、已加载的提交号、按功能拆分和中英文选项 |
 | `/image ` | 补全文件、剪贴板、截图、本次视觉模型、移除和清空操作。F4 管理图片 |
+| `/lsp ` | 补全状态、启停、重启和语义查询。查询结果可按 Enter 跳转源码，F5 刷新 |
 | `/index ` | 补全建库、状态、搜索、跨文件关联、流程和任务选码。普通任务草稿按 F6 推荐代码 |
 | `/memory ` | 补全管理操作。`add`、`list` 可补全分类，`edit`、`pin`、`private`、`delete` 可补全短编号 |
 | `/route ` | 补全 `auto`、`chat`、`coding`、`architecture`。不带参数时查看当前目标、冷却和请求额度 |
 | `/models `、`/models use `、`/models show ` | 补全新增、查看、切换操作以及已有配置名称。选中配置后仍需确认才能切换 |
 | `/settings `、`/settings project ` | 补全范围、分组或字段，例如 `/settings project ui.language`。值在面板内编辑 |
+| `/ui ` | 补全界面配置字段。`/keys` 查看实际绑定，F10 默认打开外观与输入设置 |
+| `/usage ` | 补全会话、项目、模型、供应商、日期和来源等维度及预算和周期。F9 打开统计面板 |
+| `/projects ` | 补全打开、新建、固定、额外目录和最近记录管理。F8 打开项目列表，按 `/` 筛选路径 |
+| `/subagents ` | 补全操作，`show`、`cancel`、`retry` 可选任务编号，`model` 可选角色名。运行中按 F7 查看并发任务 |
+| `/skills ` | 补全启停、重载、历史、插件、MCP 和诊断。`show`、`enable`、`disable`、`history` 可选技能名，`mcp` 可选服务名 |
 | `/permissions ` | 补全查询、撤销、MCP 信任和启停选项。输入 `revoke ` 可选授权编号，`enable ` 或 `disable ` 可选已发现的服务 |
 | `/kill ` | 仍运行中的后台作业 ID，不自动停止作业 |
 | `/btw --no` | `--no-context` |
@@ -102,6 +110,8 @@
 如误输入 `/verfy plan`，会提示相近的 `/verify` 并保留原输入。未知命令不会被当作普通问题发给模型。对 `/verify`、`/todo` 和 `/experts` 的选项会提示可用写法。自由文本目标仍按原文处理。例如提交 `/plan <目标>` 时，程序不会根据相似度推断你本来想批准计划。
 
 ## 4. 命令行参数校验
+
+使用 `-C <目录>` 或 `--cwd <目录>` 选择主目录，子命令前也可指定。`--add-dir <目录>` 仅对 TUI 和一次性任务有效。`baiji projects list --json` 离线查看最近项目。详见[多项目管理](projects.md)。
 
 在加载用户配置、创建会话、启动项目工具或请求模型之前检查输入。未知参数、错误子命令、缺失必需参数、重复选项及冲突模式返回退出码 1。普通模式在 stderr 显示诊断。识别为结构化一次性请求时，stdout 返回 `invalid_arguments` 结果。相近项只用作建议。帮助、版本等合法只读操作仍返回 0。
 
@@ -117,7 +127,7 @@
 | `baiji -e "--help"` | 把 `--help` 作为消息正文，可能请求模型 |
 | `baiji init --help`、`baiji serve --help`、`baiji session --help` | 显示用法，不启动相应流程 |
 
-`--search`、`--favorites`、`--archived` 只能搭配会话列表。`--json` 支持诊断、会话列表、会话摘要和一次性执行。`--stream-json`、`--output`、`--model` 需要 `-e`，两种 JSON 输出模式互斥。`--yes`、`--refs`、`--preview-refs`、`--continue-until-done`、`--verify` 都要求一次性执行消息。`--plan` 不能与自动接力或自动验证组合。单次参数按位置解析，紧跟 `-e` 的一个参数会作为消息读取，即使它看起来像一个命令行选项。
+`--search`、`--favorites`、`--archived` 只能搭配会话列表。`--json` 支持诊断、会话列表、会话摘要、索引、技能清单、语言服务器和一次性执行。`--stream-json`、`--output`、`--model` 需要 `-e`，两种 JSON 输出模式互斥。`--yes`、`--refs`、`--preview-refs`、`--continue-until-done`、`--verify` 都要求一次性执行消息。`--plan` 不能与自动接力或自动验证组合。单次参数按位置解析，紧跟 `-e` 的一个参数会作为消息读取，即使它看起来像一个命令行选项。
 
 ## 5. 回归检查
 
