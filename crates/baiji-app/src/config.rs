@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 /// 应用配置根
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AppConfig {
+    /// Only the global layer sets recording, spend estimates and alerts.
+    #[serde(skip)]
+    pub usage: crate::usage::Settings,
     /// Global-only, never interpolate secrets into command arguments.
     #[serde(skip)]
     pub lsp: crate::lsp::Settings,
@@ -433,6 +436,7 @@ const KNOWN_TOP_FIELDS: &[&str] = &[
     "model_profiles",
     "routing",
     "lsp",
+    "usage",
     "vendor",
     "api_key",
     "model",
@@ -473,6 +477,7 @@ pub(crate) const ENV_SWITCHES: &[(&str, &str)] = &[
     ("policy.compression_enabled", "BAIJI_COMPRESSION"),
     ("policy.verbosity_steer", "BAIJI_VERBOSITY_STEER"),
     ("skills.enabled", "BAIJI_SKILLS"),
+    ("usage.enabled", "BAIJI_USAGE"),
     ("hooks", "BAIJI_HOOKS"),
     ("web.enabled", "BAIJI_WEB"),
 ];
@@ -483,7 +488,7 @@ pub(crate) fn switch_override(name: &str) -> Option<bool> {
     match name {
         "BAIJI_COMPRESSION" | "BAIJI_SKILLS" => Some(!off),
         "BAIJI_VERBOSITY_STEER" => Some(matches!(value.as_str(), "on" | "1" | "true" | "yes")),
-        "BAIJI_HOOKS" | "BAIJI_WEB" if off => Some(false),
+        "BAIJI_HOOKS" | "BAIJI_WEB" | "BAIJI_USAGE" if off => Some(false),
         _ => None,
     }
 }
@@ -634,6 +639,7 @@ impl AppConfig {
         let revision = ModelRevision::of(global.as_object().context("配置根必须是 JSON 对象")?);
         // Parked routes must never be expanded into the active configuration.
         let map = global.as_object_mut().expect("object checked above");
+        let usage = crate::usage::Settings::parse(map.remove("usage"))?;
         let lsp = Self::parse_lsp(map.remove("lsp"))?;
         let profiles = map.remove("model_profiles");
         let routing = crate::routing::Settings::parse(map.remove("routing"), profiles)?;
@@ -658,6 +664,7 @@ impl AppConfig {
             .with_context(|| format!("解析配置失败: {}", global_path.display()))?;
         config.routing = routing;
         config.lsp = lsp;
+        config.usage = usage;
         config.project_config_applied = project_applied;
         if config.compaction.keep_recent_turns == 0 {
             tracing::warn!("compaction.keep_recent_turns must retain the current turn; using 1");
@@ -768,6 +775,7 @@ impl AppConfig {
                     "policy.compression_enabled" => self.policy.compression_enabled = value,
                     "policy.verbosity_steer" => self.policy.verbosity_steer = value,
                     "skills.enabled" => self.skills.enabled = value,
+                    "usage.enabled" => self.usage.enabled = value,
                     "web.enabled" => self.web.enabled = value,
                     "hooks" => self.hooks = baiji_extensions::HooksConfig::default(),
                     _ => unreachable!("known environment switch"),
@@ -816,6 +824,7 @@ impl AppConfig {
             "vision_model": null,
             "routing":crate::routing::Settings::default(),
             "lsp":crate::lsp::Settings::default(),
+            "usage":crate::usage::Settings::default(),
             "endpoint": null,
             "protocol": null,
             "base_url": null,
@@ -1696,6 +1705,7 @@ mod tests {
             retry: RetryConfig::default(),
             ui: None,
             lsp: Default::default(),
+            usage: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };
@@ -1732,6 +1742,7 @@ mod tests {
             retry: RetryConfig::default(),
             ui: None,
             lsp: Default::default(),
+            usage: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };
@@ -1758,6 +1769,7 @@ mod tests {
             retry: RetryConfig::default(),
             ui: None,
             lsp: Default::default(),
+            usage: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };
@@ -1787,6 +1799,7 @@ mod tests {
             retry: RetryConfig::default(),
             ui: None,
             lsp: Default::default(),
+            usage: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };
@@ -1818,6 +1831,7 @@ mod tests {
             retry: RetryConfig::default(),
             ui: None,
             lsp: Default::default(),
+            usage: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };

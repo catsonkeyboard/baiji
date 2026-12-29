@@ -248,7 +248,15 @@ pub(crate) async fn assemble(
         .ctx_store()
         .expect("build_env sets the context store")
         .to_path_buf();
+    let usage = Arc::new(crate::usage::Ledger::new(
+        baiji_dir,
+        memory_project.clone(),
+        session_cursor.clone(),
+        app_config.usage.clone(),
+    ));
     let runtime = AgentRuntime::new(model.provider.clone())
+        .with_read_deduplication(app_config.policy.compression_enabled)
+        .with_usage_sink(usage.clone())
         .with_telemetry(telemetry.clone())
         .with_retry(
             app_config.retry.max_retries,
@@ -466,6 +474,7 @@ pub(crate) async fn assemble(
     Ok(Assembled {
         lsp,
         access: crate::project::ProjectAccess {
+            usage,
             skills,
             plugins: applied,
             hooks: app_config.hooks.count(),

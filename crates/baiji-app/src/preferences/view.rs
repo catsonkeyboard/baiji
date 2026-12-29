@@ -106,6 +106,7 @@ fn variable_set(name: &str) -> bool {
 fn normalized(cfg: &AppConfig) -> Value {
     let mut value = serde_json::to_value(cfg).expect("serializable settings");
     value["routing"] = json!(cfg.routing);
+    value["usage"] = json!(cfg.usage);
     value["ui"] = json!(cfg.ui.clone().unwrap_or_default());
     value["llm_compaction"] = json!(cfg.llm_compaction.unwrap_or(false));
     value["max_tokens"] = json!(cfg.max_tokens.unwrap_or(8192).max(1));

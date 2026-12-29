@@ -20,6 +20,7 @@ pub mod settings;
 pub mod setup;
 pub mod side_question;
 pub mod skills;
+pub mod usage;
 pub mod verification;
 pub mod vision;
 

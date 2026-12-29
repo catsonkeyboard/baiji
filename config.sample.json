@@ -12,6 +12,17 @@
     "max_output_tokens": null,
     "routes": {}
   },
+  "usage": {
+    "enabled": true,
+    "currency": "CNY",
+    "prices": [],
+    "budget_scope": "project",
+    "warn_percent": 80,
+    "daily_tokens": 0,
+    "monthly_tokens": 0,
+    "daily_cost": 0.0,
+    "monthly_cost": 0.0
+  },
   "lsp": {
     "enabled": true,
     "auto_diagnostics": true,

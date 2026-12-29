@@ -487,6 +487,7 @@ impl SessionManager {
         {
             return Err(Failure::TooLarge);
         }
+        let mut usage = self.auxiliary_usage(baiji_agent::usage::Source::Review, &payload);
         let provider = self.auxiliary_provider(crate::routing::Purpose::Review);
         let reply = tokio::time::timeout(Duration::from_secs(120), async {
             let mut stream = provider
@@ -503,8 +504,12 @@ impl SessionManager {
                         text.push_str(&delta);
                     }
                     StreamChunk::Done => break,
+                    StreamChunk::Usage(u) => {
+                        if let Some(m) = &mut usage {
+                            m.usage = Some(u)
+                        }
+                    }
                     StreamChunk::Stop(StopReason::EndTurn)
-                    | StreamChunk::Usage(_)
                     | StreamChunk::Reasoning(_)
                     | StreamChunk::ReasoningSignature(_)
                     | StreamChunk::ReasoningRedacted(_)
@@ -517,6 +522,9 @@ impl SessionManager {
         })
         .await
         .map_err(|_| Failure::Timeout)??;
+        if let Some(m) = usage {
+            m.finish(provider.as_ref(), &reply);
+        }
         snapshot.parse(selected, &reply)
     }
 }

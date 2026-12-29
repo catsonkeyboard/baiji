@@ -104,13 +104,16 @@ impl SessionManager {
             return None;
         }
         let (payload, context_count) = request(question, recent, self.max_response_tokens());
+        let usage = self.auxiliary_usage(baiji_agent::usage::Source::Side, &payload);
         let provider = self.auxiliary_provider(crate::routing::Purpose::Chat);
         let (tx, updates) = mpsc::channel(32);
         let worker = tokio::spawn(async move {
-            let finish =
-                tokio::time::timeout(Duration::from_secs(90), stream(provider, payload, &tx))
-                    .await
-                    .unwrap_or(Finish::Timeout);
+            let finish = tokio::time::timeout(
+                Duration::from_secs(90),
+                stream(provider, payload, &tx, usage),
+            )
+            .await
+            .unwrap_or(Finish::Timeout);
             let _ = tx.send(Update::End(finish)).await;
         });
         Some(SideQuestion {
@@ -125,7 +128,9 @@ async fn stream(
     provider: Arc<dyn Provider>,
     payload: ChatRequest,
     tx: &mpsc::Sender<Update>,
+    mut usage: Option<crate::usage::Auxiliary>,
 ) -> Finish {
+    let mut answer = String::new();
     let Ok(mut stream) = provider.chat_stream(payload).await else {
         return Finish::Failed;
     };
@@ -141,11 +146,19 @@ async fn stream(
                 }
                 remaining -= text.len();
                 has_text |= !text.trim().is_empty();
+                if usage.is_some() {
+                    answer.push_str(&text);
+                }
                 if tx.send(Update::Text(text)).await.is_err() {
                     return Finish::Failed;
                 }
                 if overflow {
                     return Finish::Truncated;
+                }
+            }
+            Ok(StreamChunk::Usage(u)) => {
+                if let Some(m) = &mut usage {
+                    m.usage = Some(u)
                 }
             }
             Ok(StreamChunk::Done) => break,
@@ -154,6 +167,9 @@ async fn stream(
             // Reasoning, tool arguments and provider errors never reach the panel.
             _ => {}
         }
+    }
+    if let Some(m) = usage {
+        m.finish(provider.as_ref(), &answer);
     }
     if !has_text {
         Finish::Failed
