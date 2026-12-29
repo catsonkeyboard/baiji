@@ -1,6 +1,6 @@
 # 阶段 22 · 项目知识库与代码索引
 
-[开发路线](product-roadmap.md) · [上下文管理](context-management.md) · [项目记忆](project-memory.md) · [命令导航](commands-and-btw.md) · [集成验收](live-integration.md)
+[开发路线](product-roadmap.md) · [上下文管理](context-management.md) · [项目记忆](project-memory.md) · [语言服务器](lsp.md) · [命令导航](commands-and-btw.md) · [集成验收](live-integration.md)
 
 ## 1. 从架构概览定位代码
 
@@ -13,6 +13,8 @@ baiji index overview
 baiji index search SessionManager
 baiji index related prepare_cancellable
 baiji index flow prepare_cancellable
+baiji index impact 'crates/baiji-harness/src/todo.rs#TodoStore'
+baiji index impact --json
 baiji index task "检查 memory_book 的跨会话读取" --json
 ```
 
@@ -27,9 +29,16 @@ baiji index task "检查 memory_book 的跨会话读取" --json
 | `baiji index search <关键词>` | `/index search <关键词>` | 按符号或相对路径定位文件和行范围 |
 | `baiji index related <目标>` | `/index related <目标>` | 检查导入方、被依赖模块、类型引用、调用者与被调用者 |
 | `baiji index flow <入口>` | `/index flow <入口>` | 从函数、文件或业务入口沿调用边向下追踪 |
+| `baiji index impact [目标]` | `/index impact [目标]` | 按文件或精确声明反查多层调用方和测试。省略目标时读取当前 Git 变更 |
 | `baiji index task <描述>` | `/index task <描述>` | 搜索和推荐本次任务可能需要的代码，最多 8 个文件 |
 
 所有 `baiji index` 命令都可在末尾添加 `--json`。输出含 `action`、`stats`、`hits`、`links`、`flows` 和 `more`。概览还提供 `overview`，包括各语言文件数、声明类型计数、模块、命名入口和调用路径。普通查询只返回位置和结构信息。要查看实际代码内容，请使用引用预览。
+
+在结果上按 **i** 可查看影响路径。`impact.affected[].via` 按使用方到被改动目标的方向排列。同名声明需要用 `相对路径#符号名` 或 `相对路径#L起始行` 指定。限制、未命中与测试推荐规则见[变更影响与任务执行](engineering-execution.md)。
+
+### 选择大型仓库中的目录
+
+用 `baiji index build in:crates/baiji-agent in:crates/baiji-app` 创建组合快照。随后运行 `baiji index impact in:crates/baiji-agent in:crates/baiji-app crates/baiji-agent/src/subagent.rs --json`。`scopes` 标明分析边界，`impact.review_groups` 按模块和距离列出建议调查文件。限定范围外的调用方不会显示，详见[大型项目协作手册](large-project-collaboration.md)。
 
 ### 如何阅读结果
 
@@ -54,6 +63,8 @@ baiji index task "检查 memory_book 的跨会话读取" --json
 入口必须是当前可见文件里唯一匹配的函数或方法。Baiji 只在已扫描的声明表中查找，不打开映射中指定的其他文件，也不执行其中的内容。无效、越界、重载歧义和被忽略的入口不参与匹配，`stats.flow_warnings` 会提示未能解析的配置。单独修改流程配置会更新映射，不要求重新解析未修改的源码。
 
 ## 3. 让任务使用相关代码
+
+任务建议为关联测试和调用方预留位置。组合显式引用、固定项和自动建议时，建议只补充尚未完整覆盖的行，避免前几个长符号耗尽全部正文预算。手选内容仍优先。详见[上下文选择](intelligent-coding.md#上下文如何取舍)。
 
 ### 交互终端
 
@@ -86,10 +97,10 @@ baiji -e "检查 @src/main.rs#L1-30 与 prepare_cancellable" --refs --auto-refs 
 - **存储位置** 为 `~/.baiji/index/<工作区规范路径的 SHA-256>.json`。同名项目目录按完整路径隔离。使用独立文件锁、同目录临时文件和原子替换，Unix 快照权限为 `0600`。索引是本地明文，路径、符号名、调用关系和业务名称也可能属于敏感信息。
 - **内容** 包括版本、相对路径、指纹、行号、声明、导入、调用和类型引用、模块摘要及流程候选。不持久化函数体、声明原文、任务查询或文件绝对路径。每次查询重新核对文件可见性和内容摘要，复用未修改文件的解析结果，并按当前可见文件重新关联。索引没有后台常驻进程。
 - **统计** 中 `parsed`、`reused`、`added`、`changed`、`removed`、`skipped` 分别表示实际解析、复用、新增、内容改变、移出和跳过的文件数。改名按旧路径移出和新路径加入处理。若没有结构变更则不重写快照，`status` 保留最后一次写入的统计。
-- **恢复** 时不接受版本不符或损坏的记录。普通查询可以重建已有快照，`recovered` 表示本次发生恢复。写锁忙时查询可使用临时内存快照，显式更新会提示失败。可以使用 `rebuild` 主动重建。
+- **恢复** 时不接受版本不符或损坏的记录。普通查询可以重建已有快照，`recovered` 表示本次发生恢复。写锁忙时查询可复用上次完整快照，通过文件内容校验后在内存中计算，显式更新会提示失败。可以使用 `rebuild` 主动重建。
 - **范围** 支持 Rust、Java、Python、JavaScript、TypeScript（含 TSX）和 Go。遵守 `.gitignore`、`.ignore`、隐藏目录及常见构建目录过滤，不跟随符号链接。忽略非 UTF-8、二进制和超限文件。当前会话的 `/context exclude` 规则额外过滤终端候选，不会修改项目共用的索引配置。
 - **容量** 默认深度 10、单文件 1 MiB、最多 2,000 个源文件、累计读取源码预算 128 MiB。单文件最多 500 个符号、100 个导入、4,096 个引用位置。结构条目总数达到 240,000 后停止加入新文件。快照最大 48 MiB。出现 `truncated` 时不能据此断定其他位置没有引用。
-- **模型工具** 沿用 `search` 和 `imports`。已有快照时，工作区根目录的查询会自动更新索引。`search` 默认继续按关键字检索声明，可另外指定 `mode` 为 `related`、`flow`、`task` 或 `overview`。局部目录查询继续使用原有搜索。模型不能通过这两个工具选择持久化目录或强制重建。
+- **模型工具** 沿用 `search` 和 `imports`。`imports` 的 `direction=impact` 接受明确的项目文件或声明作为 `target`。已有快照时，工作区根目录的查询会自动更新索引。`search` 默认继续按关键字检索声明，可另外指定 `mode` 为 `related`、`flow`、`task` 或 `overview`。局部目录查询继续使用原有搜索。模型不能通过这两个工具选择持久化目录或强制重建。
 
 ## 5. 复现验收
 

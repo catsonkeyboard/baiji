@@ -4,6 +4,8 @@
 
 ## 1. 选择脚本入口
 
+已有执行结果可用 `baiji eval capacity=run-a.json capacity=run-b.json --json` 离线比较。该命令有独立的报告格式和退出码。严格行为检查、输入限制与数据可比性见[编码质量评测](coding-quality.md)。
+
 | 需求 | 用法 | 标准输出 |
 |---|---|---|
 | 在终端直接看回答 | `baiji -e "解释项目结构" --plan` | 原有文本流，诊断写入 stderr |
@@ -87,11 +89,12 @@ sys.exit(code)
 | `vendor`、`model` | 实际使用的厂商和模型。准备阶段失败时可能为 null |
 | `status`、`exit_code`、`error` | 本次进程的结论、对应退出码与规范化错误。成功时错误字段为 null |
 | `answer` | 最后一个成功收尾的运行返回的最终文本。模型或运行失败、取消时为 null。拒绝工具或验证失败时仍可能有回答 |
-| `task` | 已保存的任务状态、阻塞类别、待办完成数、总数及能否继续。尚无任务状态时为 null。一次性调用成功后，长程任务仍可能处于 pending |
+| `task` | 已保存的任务状态、阻塞类别、待办完成数、总数及能否继续。`quality`、`next_action` 和 `unresolved_edits` 分别表示任务评估、建议操作和未修正文件数。尚无任务状态时为 null。一次性调用成功后，长程任务仍可能处于 pending |
 | `runs`、`turns` | 本次调用启动的运行数和所有运行的模型轮数。一次运行可包含多轮工具调用 |
 | `retries`、`stream_resets` | 已安排的临时错误重试次数、作废文本流的次数。重试前没有输出时无需重置，文本格式修复也可能触发重置 |
 | `repairs` | 实际启动的自动修复次数，不包含模型传输重试 |
 | `duration_ms` | 自命令开始处理至生成结果的累计毫秒数 |
+| [`accounting`](usage.md) | 启用记录时报告本次调用的综合统计、预算状态、币种和未保存记录数 |
 | `usage` | 主模型输入、输出、总 Token、缓存读写 Token 和估算标记 |
 | `tools`、`tool_count`、`tools_truncated` | 按结束顺序记录工具调用。结果最多保留前 1,024 条明细，计数仍覆盖全部 |
 | `failed_tools`、`denied_tools` | 错误结果总数及其中被拒绝的调用数，两个数不能相加 |
@@ -101,6 +104,11 @@ sys.exit(code)
 ### 用量、工具与文件
 
 - `usage.input_tokens` 与 `usage.output_tokens` 相加得到 `total_tokens`。`cache_read_tokens`、`cache_write_tokens` 为供应商上报的缓存信息，不要重复加入总量。主模型未上报用量时使用运行时估算，只要有一轮使用估算，`estimated` 就为 true。未返回用量的中断请求及其他服务的实际计费可能不同。
+- `accounting.totals` 已包含本次主任务、子代理和摘要等来源。`estimated_requests` 标识估算用量的次数，`unpriced_requests` 为未计价次数，完全没有价格时 `estimated_cost` 为 null。`accounting.budgets` 使用当前日月的本地累计数据，`budget_unavailable` 和 `dropped_records` 提示读取或写入异常。请勿把 `accounting` 与 `usage`、`subagents` 相加。
+- `verification.behavior_planned` 和 `behavior_passed` 表示 JSON 断言总数和通过数，`checks[].expects_json` 标识具体检查。`plan_id` 是包含期望值的检查计划标识，存在检查时为 16 位十六进制字符串。`behavior` 表示行为检查失败类别。
+- `subagents.reviews` 含 `confirmed`、`rejected`、`disputed`、`inconclusive` 四项批次复核组数，不导出复核命题和证据。
+- `subagents.shared_files` 为各批次重叠关注路径数之和。`token_limit` 和 `budget_used` 是共享子任务预算与计入该预算的 Token。预算关闭时两者为 0。`attempts` 增加 `focus_count`、`max_turns` 和 `truncated`，不导出关注路径。详见[协作手册](large-project-collaboration.md)。
+- `subagents` 在执行过子任务时出现。`attempts` 按编号列出最多 64 条记录，`discarded` 记录已移出的条数。每条包含批次、状态、角色、模型、工具次数、轮次、时间和用量，省略描述、提示及回答。`duration_ms` 包含 `queued_ms`。子任务的 Token 单独汇总，主任务 `usage` 不重复计入。详细规则见[子代理管理](subagents.md)。
 - 工具明细包括 `run`、`turn`、`call_id`、`name`、`status`、`is_error`、`tool_duration_ms`、`output_bytes` 和可选原始字节数 `original_bytes`。不同轮次可能复用调用 ID，请组合运行号、轮次和调用 ID 关联事件。工具失败后模型可能成功调整方案，最终结论以结果状态为准。
 - 文件明细包括 `path`、`kind`（created 或 modified）、`operations`、`added`、`deleted`、`conflict`。结构化模式会启用内置 write 和 edit 的快照记录，沿用常规 UTF-8 文件及单文件大小检查。Bash、MCP、IDE、外部代理和 `--output` 自己写出的结果文件不在统计中。外部冲突会单独标记。日志达到容量上限时不可把剩余记录当成完整清单。
 
@@ -134,11 +142,13 @@ sys.exit(code)
 |---|---|---|
 | 0 | `completed` | 请求成功，已要求的验证通过 |
 | 1 | `failed` | 参数、配置、会话、模型、运行限制、检查失败或结果写入失败 |
-| 2 | `blocked` | 有工具被拒绝、验证受阻 |
+| 2 | `blocked` | 有工具被拒绝、文件修改尚未修正或验证受阻 |
 | 3 | `unverified` | 要求验证但没有适用检查 |
 | 130 | `cancelled` | 收到第一次 Ctrl+C 后完成取消与收尾 |
 
-`error` 包含 `code`、`stage`、`message`、`http_status` 和 `retryable`。程序应根据稳定的 `code` 分支，不要解析错误文本。启动类包括 `invalid_arguments`、`output`、`references`、`config`、`session`、`prepare`、`resume`。运行类包括 `session_busy`、`session_changed`、`storage`、`turn_limit`、`token_limit`、`repeated_tools`、`no_progress`、`empty_response`、`hook`。供应商类包括 `authentication`、`permission`、`rate_limit`、`timeout`、`transport`、`server`、`request`、`protocol`、`provider`。权限和验证类包括 `denied`、`verification_failed`、`verification_blocked`、`unverified` 和 `cancelled`。
+`error` 包含 `code`、`stage`、`message`、`http_status` 和 `retryable`。程序应根据稳定的 `code` 分支，不要解析错误文本。启动类包括 `invalid_arguments`、`output`、`references`、`config`、`session`、`prepare`、`resume`。运行类包括 `session_busy`、`session_changed`、`storage`、`turn_limit`、`token_limit`、`repeated_tools`、`no_progress`、`empty_response`、`hook`。供应商类包括 `authentication`、`permission`、`rate_limit`、`timeout`、`transport`、`server`、`request`、`protocol`、`provider`。权限和验证类包括 `denied`、`unresolved_edits`、`verification_failed`、`verification_blocked`、`unverified` 和 `cancelled`。
+
+结果 `answer` 可以包含模型生成的完成说明。自动化应先检查 `exit_code`，再检查 `task.quality`。仅当全部待办完成且本次有至少一项检查、全部通过时，任务才可能显示 `verified`。`unresolved_edits` 对应的恢复步骤见[工程任务手册](engineering-execution.md)。
 
 `retryable` 只描述供应商错误的重试属性。脚本重新运行整项任务前，应先检查是否已经产生文件写入或其他副作用。自动接力在仍有未完成事项时耗尽轮数，返回 `turn_limit` 和退出码 1。
 
