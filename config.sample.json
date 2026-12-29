@@ -12,6 +12,14 @@
     "max_output_tokens": null,
     "routes": {}
   },
+  "lsp": {
+    "enabled": true,
+    "auto_diagnostics": true,
+    "trusted_projects": [],
+    "timeout_secs": 45,
+    "diagnostics_wait_ms": 3000,
+    "servers": {}
+  },
   "endpoint": null,
   "protocol": null,
   "base_url": null,

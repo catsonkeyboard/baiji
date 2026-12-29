@@ -44,6 +44,8 @@ pub struct ProjectAccess {
     pub readonly: bool,
     pub prefixes: usize,
     pub roots: usize,
+    pub extra_roots: Vec<std::path::PathBuf>,
+    pub allowed_roots: Vec<std::path::PathBuf>,
     pub skipped_for_plan: bool,
     pub servers: Vec<ManagedServer>,
 }

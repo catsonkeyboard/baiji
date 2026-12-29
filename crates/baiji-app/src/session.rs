@@ -18,6 +18,7 @@ pub struct SessionManager {
     pub(crate) active_config: Option<Arc<crate::AppConfig>>,
     pub(crate) model_revision: Arc<std::sync::Mutex<Option<ModelRevision>>>,
     workdir: Option<PathBuf>,
+    lsp: Option<crate::lsp::Manager>,
     changes: Option<crate::changes::ChangeHistory>,
     access: Option<Arc<crate::project::ProjectAccess>>,
     pub(crate) budget: Arc<baiji_agent::TaskBudget>,
@@ -38,6 +39,7 @@ impl From<AgentHarness> for SessionManager {
     fn from(harness: AgentHarness) -> Self {
         Self {
             changes: None,
+            lsp: None,
             access: None,
             budget: Default::default(),
             verification: Default::default(),
@@ -65,6 +67,7 @@ impl SessionManager {
             harness,
             workdir,
             changes: None,
+            lsp: None,
             access: None,
             budget: Default::default(),
             verification: Default::default(),
@@ -92,6 +95,17 @@ impl SessionManager {
         self.access = Some(Arc::new(access));
         self
     }
+    /// CLI directories are explicitly provided by the user. Desktop extraRoots
+    /// may be incidental file access grants and stay out of the system prompt.
+    pub async fn expose_project_dirs(&self) {
+        if let Some(access) = self.project_access() {
+            self.harness
+                .lock()
+                .await
+                .set_additional_roots(&access.extra_roots);
+        }
+    }
+
     pub fn project_access(&self) -> Option<&crate::project::ProjectAccess> {
         self.access.as_deref()
     }
@@ -109,6 +123,14 @@ impl SessionManager {
     }
     pub fn task_usage(&self) -> baiji_agent::TaskUsage {
         self.budget.usage()
+    }
+
+    pub(crate) fn with_lsp(mut self, manager: crate::lsp::Manager) -> Self {
+        self.lsp = Some(manager);
+        self
+    }
+    pub fn lsp(&self) -> Option<&crate::lsp::Manager> {
+        self.lsp.as_ref()
     }
 
     pub fn with_change_history(mut self, history: crate::changes::ChangeHistory) -> Self {

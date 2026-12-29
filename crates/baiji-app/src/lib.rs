@@ -9,6 +9,7 @@ pub mod models;
 pub mod preferences;
 pub mod profiles;
 pub mod project;
+pub mod projects;
 pub mod redact;
 pub mod references;
 mod registry;
@@ -29,8 +30,8 @@ pub use baiji_harness::{
     Intervention, SessionCatalog, SessionEdit, SessionLabels, SessionLibrary, SessionSummary,
     TaskBlock, TaskProgress, TaskStatus, VerificationSummary,
 };
-pub use baiji_tools::changes;
 pub use baiji_tools::tools::{JobRegistry, jobs::JobState};
+pub use baiji_tools::{changes, lsp};
 pub use config::AppConfig;
 pub use config_file::{ConfigConflict, ModelRevision};
 pub use models::ModelManager;
@@ -172,6 +173,7 @@ impl AgentService {
         Ok(PreparedSession {
             session: SessionManager::from(built.harness)
                 .with_router(router)
+                .with_lsp(built.lsp)
                 .with_change_history(built.changes)
                 .with_project_access(built.access)
                 .with_task_limits(baiji_agent::TaskLimits {

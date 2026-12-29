@@ -54,6 +54,7 @@ pub struct AssembleOptions {
 
 /// 一次装配的产出
 pub(crate) struct Assembled {
+    pub lsp: crate::lsp::Manager,
     pub access: crate::project::ProjectAccess,
     pub harness: AgentHarness,
     pub changes: baiji_tools::changes::ChangeHistory,
@@ -71,7 +72,7 @@ fn build_env(
 ) -> baiji_tools::ExecutionEnv {
     let mut env = baiji_tools::ExecutionEnv::new(workdir)
         .with_index_dir(baiji_dir.join("index"))
-        .with_ctx_store(baiji_dir.join("ctx-store"))
+        .with_ctx_store(crate::projects::context_dir(baiji_dir, workdir))
         .with_max_output_bytes(app_config.policy.max_tool_output_bytes)
         .with_command_timeout(std::time::Duration::from_secs(
             app_config.policy.bash_timeout_secs,
@@ -116,7 +117,8 @@ pub(crate) async fn assemble(
 
     // ---- 执行环境与工具 ----
     let workdir: &Path = &opts.workdir;
-    let env = build_env(
+    let lsp = crate::lsp::Manager::new(workdir, app_config.lsp.clone())?;
+    let mut env = build_env(
         app_config,
         workdir,
         baiji_dir,
@@ -124,9 +126,16 @@ pub(crate) async fn assemble(
         opts.background_jobs,
     );
     // 外部 coding agent 工具共用同一执行环境（env 随后移入 builtin_tools）
+    env.lsp = Some(lsp.clone());
     let agent_env = Arc::new(env.clone());
 
     let mut tools = ToolRegistry::new();
+    if lsp.enabled() {
+        tools.register(Arc::new(crate::lsp::LspTool(
+            lsp.clone(),
+            agent_env.clone(),
+        )));
+    }
     // 注册表同 bash(生产)/jobs(消费) 共享，TUI 的 /tasks、/kill 也用它
     let (builtin, job_registry) =
         baiji_tools::builtin_tools_with_search_cache(env, shared.search.clone());
@@ -169,11 +178,14 @@ pub(crate) async fn assemble(
     tools.register(Arc::new(baiji_harness::TodoTool::new(todo_store.clone())));
     // 历史会话检索 / 取回被压缩掉的原始轮次（与 harness 共享当前会话 id）
     let session_cursor: baiji_harness::SessionCursor = Default::default();
-    tools.register(Arc::new(baiji_harness::RecallTool::new(
-        baiji_dir.join("sessions"),
-        Some(memory_project.clone()),
-        session_cursor.clone(),
-    )));
+    tools.register(Arc::new(
+        baiji_harness::RecallTool::new(
+            baiji_dir.join("sessions"),
+            Some(memory_project.clone()),
+            session_cursor.clone(),
+        )
+        .project_scoped(),
+    ));
 
     // Keep one tool registered, even for an empty initial inventory. Its
     // dynamic availability and the harness prompt share the same registry.
@@ -232,7 +244,10 @@ pub(crate) async fn assemble(
     };
 
     // 在装配 task 之前确定父子运行时共用的执行配置。
-    let ctx_store_dir = baiji_dir.join("ctx-store");
+    let ctx_store_dir = agent_env
+        .ctx_store()
+        .expect("build_env sets the context store")
+        .to_path_buf();
     let runtime = AgentRuntime::new(model.provider.clone())
         .with_telemetry(telemetry.clone())
         .with_retry(
@@ -284,7 +299,8 @@ pub(crate) async fn assemble(
     // ---- 用户命令钩子（config `hooks` 段；BAIJI_HOOKS=off 总闸已在配置层处理） ----
     if !app_config.hooks.is_empty() {
         hooks.register(std::sync::Arc::new(
-            baiji_extensions::CommandHooks::from_config(app_config.hooks.clone()),
+            baiji_extensions::CommandHooks::from_config(app_config.hooks.clone())
+                .with_workdir(workdir),
         ));
         info!(
             "registered {} user command hook(s) (exit 2 on tool_call blocks; BAIJI_HOOKS=off disables)",
@@ -448,6 +464,7 @@ pub(crate) async fn assemble(
     harness.set_telemetry(telemetry);
 
     Ok(Assembled {
+        lsp,
         access: crate::project::ProjectAccess {
             skills,
             plugins: applied,
@@ -457,6 +474,8 @@ pub(crate) async fn assemble(
             readonly: app_config.policy.auto_approve_readonly,
             prefixes: app_config.policy.trusted_commands.len(),
             roots: agent_env.allowed_roots.len(),
+            extra_roots: opts.extra_roots,
+            allowed_roots: agent_env.allowed_roots.clone(),
             skipped_for_plan: opts.plan,
             servers,
         },
@@ -614,6 +633,16 @@ mod tests {
         assert!(session.extensions().unwrap().skills.calls.is_empty());
     }
 
+    #[test]
+    fn context_handles_are_project_scoped_and_stable_when_reopening() {
+        let home = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let env = |path: &Path| build_env(&template_config(), path, home.path(), &[], false);
+        let key = env(a.path()).spill("project A result").unwrap();
+        assert_eq!(env(a.path()).retrieve(&key).unwrap(), "project A result");
+        assert!(env(b.path()).retrieve(&key).is_err());
+    }
 
     #[test]
     fn test_build_env_applies_policy_extra_roots_and_background_flag() {

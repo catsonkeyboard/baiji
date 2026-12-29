@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 /// 应用配置根
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AppConfig {
+    /// Global-only, never interpolate secrets into command arguments.
+    #[serde(skip)]
+    pub lsp: crate::lsp::Settings,
     /// Global routing is parsed from the raw layer before project merging.
     #[serde(skip)]
     pub routing: crate::routing::Settings,
@@ -429,6 +432,7 @@ fn filter_project_scope(
 const KNOWN_TOP_FIELDS: &[&str] = &[
     "model_profiles",
     "routing",
+    "lsp",
     "vendor",
     "api_key",
     "model",
@@ -550,6 +554,19 @@ impl AppConfig {
         Self::load_or_create(&path, &Self::project_path())
     }
 
+    /// CLI startup may create the global template. Switching uses the
+    /// read-only variant so a missing configuration leaves the old app intact.
+    pub fn load_in(root: &Path) -> Result<(Self, ModelRevision)> {
+        Self::load_or_create(&Self::default_path()?, &root.join(".baiji/config.json"))
+    }
+    pub(crate) fn read_project(home: &Path, root: &Path) -> Result<(Self, ModelRevision)> {
+        Self::read_layers(
+            &home.join("config.json"),
+            &root.join(".baiji/config.json"),
+            &mut |_| {},
+        )
+    }
+
     fn load_or_create(path: &Path, project: &Path) -> Result<(Self, ModelRevision)> {
         if config_file::create_if_absent(path, Self::template)? {
             eprintln!(
@@ -617,6 +634,7 @@ impl AppConfig {
         let revision = ModelRevision::of(global.as_object().context("配置根必须是 JSON 对象")?);
         // Parked routes must never be expanded into the active configuration.
         let map = global.as_object_mut().expect("object checked above");
+        let lsp = Self::parse_lsp(map.remove("lsp"))?;
         let profiles = map.remove("model_profiles");
         let routing = crate::routing::Settings::parse(map.remove("routing"), profiles)?;
         config_file::expand_values(&mut global);
@@ -639,6 +657,7 @@ impl AppConfig {
         let mut config: AppConfig = serde_json::from_value(merged)
             .with_context(|| format!("解析配置失败: {}", global_path.display()))?;
         config.routing = routing;
+        config.lsp = lsp;
         config.project_config_applied = project_applied;
         if config.compaction.keep_recent_turns == 0 {
             tracing::warn!("compaction.keep_recent_turns must retain the current turn; using 1");
@@ -758,6 +777,29 @@ impl AppConfig {
         self
     }
 
+    fn parse_lsp(raw: Option<serde_json::Value>) -> Result<crate::lsp::Settings> {
+        let settings: crate::lsp::Settings = raw
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| crate::lsp::Error::Config)?
+            .unwrap_or_default();
+        settings.validate()?;
+        Ok(settings)
+    }
+    pub fn global_lsp() -> Result<crate::lsp::Settings> {
+        let path = Self::default_path()?;
+        if !path.try_exists()? {
+            return Ok(Default::default());
+        }
+        let mut value = config_file::read(&path)?;
+        Self::parse_lsp(
+            value
+                .as_object_mut()
+                .context("Invalid global configuration")?
+                .remove("lsp"),
+        )
+    }
+
     pub fn default_path() -> Result<PathBuf> {
         Ok(dirs::home_dir()
             .context("无法获取用户主目录")?
@@ -773,6 +815,7 @@ impl AppConfig {
             "model": null,
             "vision_model": null,
             "routing":crate::routing::Settings::default(),
+            "lsp":crate::lsp::Settings::default(),
             "endpoint": null,
             "protocol": null,
             "base_url": null,
@@ -1288,6 +1331,21 @@ mod tests {
     }
 
     #[test]
+    fn project_cannot_grant_lsp_trust_or_override_server_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.json");
+        let project = dir.path().join("project.json");
+        let command = std::env::current_exe().unwrap();
+        std::fs::write(&global,serde_json::json!({"vendor":"glm","lsp":{"servers":{"python":{"command":command,"args":["$HOME"]}}}}).to_string()).unwrap();
+        std::fs::write(&project,serde_json::json!({"lsp":{"trusted_projects":[dir.path()],"servers":{"python":{"command":"untrusted"}}}}).to_string()).unwrap();
+        let cfg = AppConfig::load_with_project(&global, &project).unwrap();
+        assert!(cfg.lsp.trusted_projects.is_empty());
+        let spec = &cfg.lsp.servers[&crate::lsp::Language::Python];
+        assert_eq!(spec.command, command);
+        assert_eq!(spec.args, ["$HOME"]);
+    }
+
+    #[test]
     fn test_project_config_cannot_relax_bash_auto_approval() {
         let dir = tempfile::tempdir().unwrap();
         let global = dir.path().join("global.json");
@@ -1637,6 +1695,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            lsp: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };
@@ -1672,6 +1731,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            lsp: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };
@@ -1697,6 +1757,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            lsp: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };
@@ -1725,6 +1786,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            lsp: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };
@@ -1755,6 +1817,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
             ui: None,
+            lsp: Default::default(),
             routing: Default::default(),
             project_config_applied: false,
         };

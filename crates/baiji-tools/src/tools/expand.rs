@@ -1,7 +1,7 @@
 //! expand 工具：凭句柄取回被截断的完整工具输出（CCR 可逆压缩）
 //!
 //! 配合 ExecutionEnv 的内容寻址存储：read/grep/bash 等输出超限截断时，
-//! 完整内容 spill 到 `~/.baiji/ctx-store/<sha256-16>`，标记携带
+//! 完整内容 spill 到 `~/.baiji/ctx-store/<project>/<sha256-16>`，标记携带
 //! `ctx:<handle>`；LLM 调用本工具即可按需取回（支持 offset/limit 分页）。
 
 use anyhow::Result;
