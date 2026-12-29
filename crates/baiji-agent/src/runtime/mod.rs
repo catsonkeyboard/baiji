@@ -32,11 +32,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 mod budget;
+pub(crate) mod pool;
 pub use budget::{TaskBudget, TaskLimits, TaskUsage};
 mod executor;
 mod helpers;
 mod markup;
 mod repair;
+mod request_view;
 mod scheduler;
 mod streaming;
 
@@ -126,6 +128,7 @@ pub struct RunOptions<'a> {
 
 /// 每次 run 独享的执行上下文；同一运行的多轮工具调用共享审批记录。
 struct RunContext<'a> {
+    expected_json: Option<&'a serde_json::Value>,
     events: &'a dyn EventSink,
     cancel: &'a CancellationToken,
     steering: &'a SteeringQueue,
@@ -136,7 +139,10 @@ struct RunContext<'a> {
 /// 可传给子运行时的执行配置，不包含会话、审批状态和工具注册表。
 #[derive(Clone)]
 pub(crate) struct ExecutionPolicy {
+    usage: Option<Arc<dyn crate::usage::UsageSink>>,
+    pub(crate) source: crate::usage::Source,
     parallel_limit: usize,
+    compact_reads: bool,
     max_retries: u32,
     retry_base_delay: Duration,
     retry_max_delay: Duration,
@@ -146,7 +152,10 @@ pub(crate) struct ExecutionPolicy {
 impl Default for ExecutionPolicy {
     fn default() -> Self {
         Self {
+            usage: None,
+            source: Default::default(),
             parallel_limit: 8,
+            compact_reads: true,
             max_retries: 2,
             retry_base_delay: Duration::from_millis(500),
             retry_max_delay: Duration::from_millis(30_000),
@@ -218,6 +227,28 @@ impl AgentRuntime {
         }
     }
 
+    pub fn with_usage_sink(mut self, sink: Arc<dyn crate::usage::UsageSink>) -> Self {
+        self.policy.usage = Some(sink);
+        self
+    }
+    pub fn usage_sink(&self) -> Option<&dyn crate::usage::UsageSink> {
+        self.policy.usage.as_deref()
+    }
+    pub fn context_saved(&self, saved: usize) {
+        if saved != 0
+            && let Some(sink) = self.usage_sink()
+        {
+            crate::usage::report(
+                sink,
+                self.policy.source,
+                self.provider().as_ref(),
+                crate::usage::Sample::Context {
+                    tokens_saved: saved as u64,
+                },
+            );
+        }
+    }
+
     pub fn with_tools(mut self, tools: ToolRegistry) -> Self {
         self.tools = tools;
         self
@@ -250,6 +281,13 @@ impl AgentRuntime {
     /// 单次 LLM 响应的输出上限（对应配置 `max_tokens`）
     pub fn with_max_tokens(self, max_tokens: u32) -> Self {
         self.model.set_requested_tokens(max_tokens);
+        self
+    }
+
+    /// Keep the original tool results in history, but avoid sending identical
+    /// large reads twice in one active tool loop.
+    pub fn with_read_deduplication(mut self, enabled: bool) -> Self {
+        self.policy.compact_reads = enabled;
         self
     }
 
@@ -461,6 +499,7 @@ impl AgentRuntime {
 
         let mut final_answer = String::new();
         let run = RunContext {
+            expected_json: None,
             events,
             cancel,
             steering,
@@ -533,6 +572,7 @@ impl AgentRuntime {
         let (events, cancel, steering) = (run.events, run.cancel, run.steering);
         let mut turn: u32 = 0;
         let mut estimate = baiji_context::TokenEstimate::default();
+        let request_start = convo.len();
         // 补救用的请求后缀（仅进入下一次请求副本，不进历史）：空响应/信封解析失败提醒、
         // 截断续写的"半截回答 + 继续"
         let mut request_suffix: Vec<Message> = Vec::new();
@@ -589,9 +629,10 @@ impl AgentRuntime {
             }
             let suffix = std::mem::take(&mut request_suffix);
             let tools = self.request_tool_definitions();
-            let input = if task.is_some() {
-                estimate
-                    .extend(convo)
+            let view =
+                request_view::RequestView::inspect(convo, request_start, self.policy.compact_reads);
+            let input = if task.is_some() || self.usage_sink().is_some() {
+                view.estimate(estimate.extend(convo))
                     .saturating_add(baiji_context::estimate_tokens(&suffix))
             } else {
                 0
@@ -600,11 +641,27 @@ impl AgentRuntime {
                 Some(meter) => meter.begin(input, self.max_tokens())?,
                 None => self.max_tokens(),
             };
+            let reservation = if let Some(pool) = task.and_then(|m| m.pool.as_ref()) {
+                Some(
+                    pool.reserve(
+                        input.saturating_add(self.tool_schema_tokens()) as u64,
+                        max_tokens.max(1),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let max_tokens = reservation.as_ref().map_or(max_tokens, |r| r.output);
+            if view.saved > 0 {
+                self.context_saved(view.saved);
+            }
             let thinking = self.thinking();
             // 按实际请求次数才构造消息副本。重试复用同一轮的后缀和参数。
             let request = || {
                 let mut messages = Vec::with_capacity(convo.len() + suffix.len());
                 messages.extend_from_slice(convo);
+                view.apply(&mut messages);
                 if self.verbosity_steer {
                     steer_last_user(&mut messages);
                 }
@@ -633,14 +690,33 @@ impl AgentRuntime {
                     return Err(e);
                 }
             };
-            if let Some(meter) = task {
-                meter.charge(
+            if task.is_some() || self.usage_sink().is_some() {
+                let usage = TaskUsage::completion(
                     response.usage,
                     input,
                     &response.content,
                     response.tool_calls.as_deref(),
                     response.reasoning.as_deref().unwrap_or_default(),
-                )?;
+                );
+                if let Some(sink) = self.usage_sink() {
+                    crate::usage::report(
+                        sink,
+                        self.policy.source,
+                        self.provider().as_ref(),
+                        crate::usage::Sample::Completion(usage),
+                    );
+                }
+                if let Some(meter) = task {
+                    meter.add(usage)?;
+                }
+                if let Some(hold) = reservation {
+                    let schema = if usage.estimated {
+                        self.tool_schema_tokens() as u64
+                    } else {
+                        0
+                    };
+                    hold.settle(usage.tokens.saturating_add(schema))?;
+                }
             }
             // 还有轮次可用于补救（最后一轮不再重试/续写，直接收尾）
             let can_retry = turn < run.max_turns;
@@ -769,7 +845,8 @@ impl AgentRuntime {
                     if budget > 0 {
                         // usage 覆盖至 assistant 调用为止，本轮刚产生的工具结果必须另计。
                         let prefix = estimate.extend(&convo[..convo.len() - 1]);
-                        let observed = estimate.extend(convo).saturating_add(
+                        let before = estimate.extend(convo);
+                        let observed = before.saturating_add(
                             response
                                 .usage
                                 .map(|u| {
@@ -783,6 +860,11 @@ impl AgentRuntime {
                             let freed = elide_old_tool_results(convo, self.policy.spill.as_ref());
                             if freed > 0 {
                                 estimate.reset();
+                                if self.usage_sink().is_some() {
+                                    self.context_saved(
+                                        before.saturating_sub(estimate.extend(convo)),
+                                    );
+                                }
                                 warn!(
                                     "context ~{observed} tokens over budget {budget}: elided {freed} bytes of old tool results"
                                 );

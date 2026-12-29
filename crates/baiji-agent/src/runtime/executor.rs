@@ -2,6 +2,7 @@
 use super::helpers::CANCELLED_BY_USER;
 use super::repair::{coerce_args, resolve_tool_name};
 use super::{AgentRuntime, RunContext};
+use crate::subagent::runs::Ticket;
 use crate::{AgentEvent, ConfirmationDecision, ConfirmationRequest, ToolOutput, ToolStatus};
 use baiji_ai::ToolCall;
 use baiji_telemetry::{AttrValue, attrs};
@@ -9,9 +10,21 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+mod batch;
+
+struct CallTrace {
+    started: std::time::Instant,
+    span: baiji_telemetry::TraceSpan,
+}
+
 impl RunContext<'_> {
     /// 无效参数或未知工具也必须有配对的开始和结束事件。
-    pub(super) async fn reject_call(&self, call: &ToolCall, message: String) -> ToolOutput {
+    pub(super) async fn reject_call(
+        &self,
+        runtime: &AgentRuntime,
+        call: &ToolCall,
+        message: String,
+    ) -> ToolOutput {
         self.events
             .emit(AgentEvent::ToolStarted {
                 id: call.id.clone(),
@@ -20,6 +33,7 @@ impl RunContext<'_> {
             })
             .await;
         let output = ToolOutput::err(message);
+        runtime.account_tool(self, &call.name, &output);
         self.emit_result(call, &call.name, &output, 0).await;
         output
     }
@@ -55,6 +69,58 @@ fn plan_denial(name: &str) -> ToolOutput {
 }
 
 impl AgentRuntime {
+    fn account_tool(&self, run: &RunContext<'_>, name: &str, output: &ToolOutput) {
+        if let Some(sink) = self.usage_sink() {
+            let source = if run.confirmation.verification {
+                crate::usage::Source::Verification
+            } else if self.tools.get(name).is_some_and(|t| t.is_external_agent()) {
+                crate::usage::Source::External
+            } else {
+                self.policy.source
+            };
+            crate::usage::report(
+                sink,
+                source,
+                self.provider().as_ref(),
+                crate::usage::Sample::tool(output),
+            );
+        }
+    }
+
+    pub fn subagent_tool(&self) -> Option<&crate::SubagentTool> {
+        self.tools.get("task")?.as_subagent()
+    }
+
+    /// User-initiated retry gets fresh approvals and traverses both hooks.
+    /// Never insert a second response for an already committed tool_call_id.
+    pub async fn retry_subagent(
+        &self,
+        id: u64,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<ToolStatus> {
+        let Some((ticket, arguments)) = self.subagent_tool().and_then(|t| t.retry(id)) else {
+            anyhow::bail!("Subtask unavailable for retry or role changed")
+        };
+        let call = ToolCall {
+            id: format!("retry-{}", ticket.id),
+            name: "task".into(),
+            arguments,
+        };
+        let run = RunContext {
+            expected_json: None,
+            events: &crate::event::DiscardEvents,
+            cancel,
+            steering: &crate::SteeringQueue::new(),
+            confirmation: self.confirmation.for_run(),
+            max_turns: 0,
+        };
+        let output = self
+            .execute_tool_with_hooks(&call, &run, None, Some(&ticket))
+            .await;
+        ticket.finish(&output);
+        Ok(output.status)
+    }
+
     /// A foreground check uses the same bash implementation, approvals,
     /// cancellation, risk checks, hooks and telemetry as a normal tool call.
     pub async fn verify_command(
@@ -63,14 +129,29 @@ impl AgentRuntime {
         custom: bool,
         cancel: &CancellationToken,
     ) -> ToolOutput {
+        self.verify_with_expectation(command, custom, None, cancel)
+            .await
+    }
+
+    /// The expected value is never exposed to the model, shell or command hook.
+    pub async fn verify_with_expectation(
+        &self,
+        command: &str,
+        custom: bool,
+        expected_json: Option<&serde_json::Value>,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
         if self.tools.get("bash").is_none() {
             return ToolOutput::policy_denied("bash is not registered");
         }
         let run = RunContext {
+            expected_json,
             events: &crate::event::DiscardEvents,
             cancel,
             steering: &crate::SteeringQueue::new(),
-            confirmation: self.confirmation.for_verification(custom),
+            confirmation: self
+                .confirmation
+                .for_verification(custom || expected_json.is_some()),
             max_turns: 0,
         };
         let call = ToolCall {
@@ -81,7 +162,7 @@ impl AgentRuntime {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
-            output = self.execute_tool_with_hooks(&call, &run, None) => output,
+            output = self.execute_tool_with_hooks(&call, &run, None,None) => output,
         }
     }
 
@@ -101,6 +182,7 @@ impl AgentRuntime {
             "external agent is not registered"
         );
         let run = RunContext {
+            expected_json: None,
             events,
             cancel,
             steering: &crate::SteeringQueue::new(),
@@ -112,7 +194,10 @@ impl AgentRuntime {
             name: name.to_owned(),
             arguments: serde_json::json!({"prompt":prompt}),
         };
-        Ok(self.execute_tool_with_hooks(&call, &run, None).await.status)
+        Ok(self
+            .execute_tool_with_hooks(&call, &run, None, None)
+            .await
+            .status)
     }
 
     /// 工具执行 + hooks + HITL 确认 + 事件 + 遥测
@@ -121,27 +206,51 @@ impl AgentRuntime {
         tool_call: &ToolCall,
         run: &RunContext<'_>,
         permit: Option<OwnedSemaphorePermit>,
+        job: Option<&Ticket>,
     ) -> ToolOutput {
-        let events = run.events;
         // 工具名修复（functions.read / read_file / Bash → read / bash）；未知名带建议回给模型
         let resolved = match resolve_tool_name(&tool_call.name, &self.tools) {
             Ok(resolved) => resolved,
             Err(message) => {
                 warn!("unknown tool '{}'", tool_call.name);
-                return run.reject_call(tool_call, message).await;
+                return run.reject_call(self, tool_call, message).await;
             }
         };
         let name = resolved.as_str();
         if name != tool_call.name {
             info!("tool name '{}' resolved to '{name}'", tool_call.name);
         }
+        let (call_args, trace) = self.start_tool(tool_call, name, run).await;
+        let allowed = self.tool_allowed(name);
+        // 计划模式在钩子之前检查；工具实际开始前还要复核审批期间的模式切换。
+        let output = if !allowed {
+            trace
+                .span
+                .set_attribute("denied", AttrValue::from("plan_mode"));
+            plan_denial(name)
+        } else {
+            trace
+                .span
+                .scope(self.authorize_and_run(tool_call, name, call_args, run, permit, job))
+                .await
+        };
+        self.finish_tool(tool_call, name, run, trace, output, allowed)
+            .await
+    }
+
+    async fn start_tool(
+        &self,
+        tool_call: &ToolCall,
+        name: &str,
+        run: &RunContext<'_>,
+    ) -> (serde_json::Value, CallTrace) {
         // 按 schema 宽松纠正参数类型（"true" → true、"10" → 10）；hooks、确认框、
         // 工具本体看到的都是纠正后的参数
         let call_args = match self.tools.get(name) {
             Some(tool) => coerce_args(&tool.parameters(), tool_call.arguments.clone()),
             None => tool_call.arguments.clone(),
         };
-        events
+        run.events
             .emit(AgentEvent::ToolStarted {
                 id: tool_call.id.clone(),
                 name: name.to_string(),
@@ -155,18 +264,38 @@ impl AgentRuntime {
                 attrs(&[("name", AttrValue::from(name.to_string()))])
             });
 
-        // 计划模式在钩子之前检查；工具实际开始前还要复核审批期间的模式切换。
-        let output = if !self.tool_allowed(name) {
-            tool_span.set_attribute("denied", AttrValue::from("plan_mode"));
-            plan_denial(name)
+        (
+            call_args,
+            CallTrace {
+                started,
+                span: tool_span,
+            },
+        )
+    }
+
+    async fn finish_tool(
+        &self,
+        tool_call: &ToolCall,
+        name: &str,
+        run: &RunContext<'_>,
+        trace: CallTrace,
+        output: ToolOutput,
+        run_hooks: bool,
+    ) -> ToolOutput {
+        let CallTrace {
+            started,
+            span: tool_span,
+        } = trace;
+        let output = if !run_hooks {
+            output
         } else {
-            let output = tool_span
-                .scope(self.authorize_and_run(tool_call, name, call_args, run, permit))
-                .await;
             let status = output.status;
             // 结果钩子允许脱敏，不能抹掉取消或拒绝状态。
             match self.hooks.tool_result(name, output.clone()).await {
-                Ok(rewritten) if run.confirmation.verification && status.is_error() => {
+                Ok(rewritten)
+                    if (run.confirmation.verification || matches!(name, "edit" | "write"))
+                        && status.is_error() =>
+                {
                     rewritten.with_status(status)
                 }
                 Ok(rewritten) => rewritten.normalized(status),
@@ -195,6 +324,7 @@ impl AgentRuntime {
             tool_span.set_attribute("tokens_original", AttrValue::Uint(tokens));
             tool_span.set_attribute("tokens_saved", AttrValue::Uint(output.tokens_saved()));
         }
+        self.account_tool(run, name, &output);
         tool_span.finish(output.status.as_str());
 
         run.emit_result(tool_call, name, &output, duration_ms).await;
@@ -208,34 +338,12 @@ impl AgentRuntime {
         args: serde_json::Value,
         run: &RunContext<'_>,
         permit: Option<OwnedSemaphorePermit>,
+        job: Option<&Ticket>,
     ) -> ToolOutput {
-        // 钩子改写后的参数必须同时用于确认和执行。
-        let args = match self.hooks.tool_call(name, &args).await {
-            Ok(crate::HookDecision::Modify(new_args))
-                if run.confirmation.verification && new_args != args =>
-            {
-                return ToolOutput::err("Verification command modified by hook")
-                    .with_status(ToolStatus::DeniedByHook);
-            }
-            Ok(crate::HookDecision::Modify(new_args)) => new_args,
-            Ok(crate::HookDecision::Deny(reason)) => {
-                run.confirmation.permissions().record(
-                    name,
-                    false,
-                    crate::permissions::Decision::Blocked,
-                );
-                return ToolOutput::err(format!("[Denied by hook] {reason}"))
-                    .with_status(ToolStatus::DeniedByHook);
-            }
-            Err(error) => {
-                return ToolOutput::err(format!("[Denied by hook] hook error: {error}"))
-                    .with_status(ToolStatus::DeniedByHook);
-            }
-            Ok(crate::HookDecision::Proceed) => args,
+        let args = match self.filter_args(call, name, args, run).await {
+            Ok(args) => args,
+            Err(output) => return output,
         };
-        if !self.tool_allowed(name) {
-            return plan_denial(name);
-        }
         let mut prepared = None;
         if run.confirmation.needs(name) {
             if run.confirmation.wants_file_preview()
@@ -250,38 +358,155 @@ impl AgentRuntime {
                     },
                 };
             }
-            let request = ConfirmationRequest {
-                call_id: Some(call.id.clone()),
-                directory: prepared.as_ref().map(|c| c.directory.clone()),
-                file_change: prepared.as_ref().map(|change| change.preview.clone()),
-                ..ConfirmationRequest::new(name, args.clone())
-            };
-            if let ConfirmationDecision::Deny(reason) =
-                run.confirmation.confirm(request, run.cancel).await
+            if let Err(output) = self
+                .confirm_call(
+                    Self::approval_request(call, name, &args, prepared.as_ref()),
+                    run,
+                )
+                .await
             {
-                let status = if run.cancel.is_cancelled() {
-                    ToolStatus::Cancelled
-                } else {
-                    ToolStatus::DeniedByUser
-                };
-                return ToolOutput::err(format!("[Denied by user] {reason}")).with_status(status);
+                return output;
             }
         }
         if !self.tool_allowed(name) {
             return plan_denial(name);
         }
         if let Some(change) = prepared {
-            let output = tokio::select! {
-                biased;
-                _ = run.cancel.cancelled() => ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
-                output = change.apply => output,
-            };
-            if output.is_error {
-                run.confirmation.revoke(name);
-            }
-            return output;
+            let path = change.preview.path.clone();
+            let output = self.apply_change(name, change, run).await;
+            return self.after_change(name, Some(path), output, run).await;
         }
-        self.run_tool(name, args, run.cancel, permit).await
+        let changed = matches!(name, "write" | "edit")
+            .then(|| args.get("path")?.as_str().map(str::to_owned))
+            .flatten();
+        let tracked = job.map(|t| (t, args == call.arguments));
+        let output = self.run_tool(name, args, run, permit, tracked).await;
+        self.after_change(name, changed, output, run).await
+    }
+
+    async fn filter_args(
+        &self,
+        call: &ToolCall,
+        name: &str,
+        args: serde_json::Value,
+        run: &RunContext<'_>,
+    ) -> Result<serde_json::Value, ToolOutput> {
+        // 钩子改写后的参数必须同时用于确认和执行。
+        let args = match self.hooks.tool_call(name, &args).await {
+            Ok(crate::HookDecision::Modify(new_args))
+                if run.confirmation.verification && new_args != args =>
+            {
+                return Err(ToolOutput::err("Verification command modified by hook")
+                    .with_status(ToolStatus::DeniedByHook));
+            }
+            Ok(crate::HookDecision::Modify(new_args)) => {
+                if matches!(name, "edit" | "write") {
+                    if args.get("expected_revision").is_some()
+                        && (args.get("expected_revision") != new_args.get("expected_revision")
+                            || args.get("path") != new_args.get("path"))
+                    {
+                        return Err(ToolOutput::err(
+                            "[Denied by hook] Cannot change a guarded revision or target",
+                        )
+                        .with_status(ToolStatus::DeniedByHook));
+                    }
+                    run.events.file_target(&call.id, new_args["path"].as_str());
+                }
+                new_args
+            }
+            Ok(crate::HookDecision::Deny(reason)) => {
+                run.confirmation.permissions().record(
+                    name,
+                    false,
+                    crate::permissions::Decision::Blocked,
+                );
+                return Err(ToolOutput::err(format!("[Denied by hook] {reason}"))
+                    .with_status(ToolStatus::DeniedByHook));
+            }
+            Err(error) => {
+                return Err(
+                    ToolOutput::err(format!("[Denied by hook] hook error: {error}"))
+                        .with_status(ToolStatus::DeniedByHook),
+                );
+            }
+            Ok(crate::HookDecision::Proceed) => args,
+        };
+        if !self.tool_allowed(name) {
+            return Err(plan_denial(name));
+        }
+        Ok(args)
+    }
+
+    fn approval_request(
+        call: &ToolCall,
+        name: &str,
+        args: &serde_json::Value,
+        prepared: Option<&crate::PreparedFileChange>,
+    ) -> ConfirmationRequest {
+        ConfirmationRequest {
+            call_id: Some(call.id.clone()),
+            directory: prepared.map(|c| c.directory.clone()),
+            file_change: prepared.map(|change| change.preview.clone()),
+            ..ConfirmationRequest::new(name, args.clone())
+        }
+    }
+
+    async fn confirm_call(
+        &self,
+        request: ConfirmationRequest,
+        run: &RunContext<'_>,
+    ) -> Result<(), ToolOutput> {
+        if let ConfirmationDecision::Deny(reason) =
+            run.confirmation.confirm(request, run.cancel).await
+        {
+            let status = if run.cancel.is_cancelled() {
+                ToolStatus::Cancelled
+            } else {
+                ToolStatus::DeniedByUser
+            };
+            return Err(ToolOutput::err(format!("[Denied by user] {reason}")).with_status(status));
+        }
+        Ok(())
+    }
+
+    async fn apply_change(
+        &self,
+        name: &str,
+        change: crate::PreparedFileChange,
+        run: &RunContext<'_>,
+    ) -> ToolOutput {
+        let output = tokio::select! {
+            biased;
+            _ = run.cancel.cancelled() => ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
+            output = change.apply => output,
+        };
+        if output.is_error {
+            run.confirmation.revoke(name);
+        }
+        output
+    }
+
+    async fn after_change(
+        &self,
+        name: &str,
+        changed: Option<String>,
+        mut output: ToolOutput,
+        run: &RunContext<'_>,
+    ) -> ToolOutput {
+        if !output.is_error
+            && let Some(path) = changed
+            && let Some(tool) = self.tools.get(name)
+        {
+            tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => {},
+                feedback = tool.after_file_change(&path) => if let Some(text) = feedback {
+                    output.content.push('\n');
+                    output.content.push_str(&text);
+                }
+            }
+        }
+        output
     }
 
     /// 执行工具本体（查找 + 调用，错误包装为 ToolOutput）。
@@ -292,16 +517,23 @@ impl AgentRuntime {
         &self,
         name: &str,
         args: serde_json::Value,
-        cancel: &CancellationToken,
+        run: &RunContext<'_>,
         permit: Option<OwnedSemaphorePermit>,
+        tracked: Option<(&Ticket, bool)>,
     ) -> ToolOutput {
         let Some(tool) = self.tools.get(name) else {
             return ToolOutput::err(format!("[Unknown tool: {}]", name));
         };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
+            _ = run.cancel.cancelled() => ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
             result = async {
+                if let Some(expected) = run.expected_json {
+                    return tool.execute_json_check(args, expected).await;
+                }
+                if let (Some(child),Some((job,replayable)))=(tool.as_subagent(),tracked){
+                    return Box::pin(child.tracked(args,permit,job,replayable)).await;
+                }
                 match permit {
                     Some(permit) => tool.execute_with_permit(args,permit).await,
                     None => tool.execute(args).await,

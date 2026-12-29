@@ -7,6 +7,19 @@ pub use baiji_ai::ToolStatus;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// An edit whose exact target and input can be checked again after all
+/// approvals. Dropping either future never applies an edit.
+pub struct StagedEdit {
+    pub target: std::path::PathBuf,
+    pub change: crate::PreparedFileChange,
+    pub recheck: futures::future::BoxFuture<'static, Result<(), ToolOutput>>,
+}
+
+#[async_trait]
+pub trait BatchEditor: Send + Sync {
+    async fn stage(&self, args: &Value) -> Result<StagedEdit, ToolOutput>;
+}
+
 /// 工具执行结果
 #[derive(Debug, Clone)]
 pub struct ToolOutput {
@@ -126,12 +139,30 @@ pub trait AgentTool: Send + Sync {
 
     async fn execute(&self, args: Value) -> Result<ToolOutput>;
 
+    /// Verification-only contract. Never fall back to checking formatted tool
+    /// output when the tool cannot inspect the complete original stdout.
+    async fn execute_json_check(&self, _args: Value, _expected: &Value) -> Result<ToolOutput> {
+        Ok(ToolOutput::policy_denied(
+            "Raw JSON verification is unavailable",
+        ))
+    }
+
+    /// 成功写盘后才运行。取消复查时保留已经完成的写入结果。
+    async fn after_file_change(&self, _path: &str) -> Option<String> {
+        None
+    }
+
     /// 仅由需要交互确认的文件工具实现。此时 hook 已经处理完毕，尚未获准写盘。
     async fn prepare_file_change(
         &self,
         _args: &Value,
     ) -> Result<Option<crate::PreparedFileChange>, ToolOutput> {
         Ok(None)
+    }
+
+    /// Only tools which can stage and revalidate exact replacements opt in.
+    fn batch_editor(&self) -> Option<&dyn BatchEditor> {
+        None
     }
 
     /// 只有明确注册的外部代理允许从客户端直接调用，且始终受计划模式限制。
@@ -144,6 +175,11 @@ pub trait AgentTool: Send + Sync {
     /// 运行时只并发执行连续的独立调用，串行工具和确认操作分隔相邻批次。
     fn parallel(&self) -> bool {
         false
+    }
+
+    /// Only the built-in task implementation participates in local job control.
+    fn as_subagent(&self) -> Option<&crate::SubagentTool> {
+        None
     }
 
     /// 可选的跨会话配额。等待配额时不占用父运行的并发名额。

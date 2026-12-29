@@ -14,6 +14,8 @@ pub mod openai;
 pub mod provider;
 pub mod schema;
 mod sse;
+mod unique_json;
+pub use unique_json::parse_unique_json;
 pub mod types;
 pub mod vendors;
 

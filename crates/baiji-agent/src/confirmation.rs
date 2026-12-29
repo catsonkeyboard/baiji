@@ -55,6 +55,8 @@ pub struct ConfirmationRequest {
     /// `baiji serve` 据此等这次调用的 tool_started 写出之后，才把审批请求发给桌宠
     pub call_id: Option<String>,
     pub file_change: Option<Arc<FileChange>>,
+    /// One-based position and total for related edits. Carries no grant.
+    pub edit_group: Option<(usize, usize)>,
     /// Offered only for task-bound, ordinary foreground approvals.
     pub task_scope: bool,
     pub directory: Option<PathBuf>,

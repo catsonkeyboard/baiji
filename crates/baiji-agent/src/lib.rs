@@ -18,6 +18,7 @@ pub mod runtime;
 pub mod subagent;
 mod suggest;
 pub mod tool;
+pub mod usage;
 pub use suggest::suggest_name;
 
 pub use confirmation::{
@@ -40,4 +41,5 @@ pub use tool::{AgentTool, ToolOutput, ToolRegistry, ToolStatus, estimate_text_to
 
 pub use baiji_ai::{
     ChatRequest, ChatResponse, Message, Role, StreamChunk, ToolCall, ToolDefinition, ToolResult,
+    parse_unique_json,
 };

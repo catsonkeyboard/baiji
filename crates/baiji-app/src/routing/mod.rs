@@ -280,6 +280,14 @@ impl Router {
             last_side: Default::default(),
         })))
     }
+    pub(crate) fn fixed_subagent_route(&self) -> bool {
+        self.plans
+            .read()
+            .unwrap()
+            .cfg
+            .routes
+            .contains_key(&Purpose::Subagent)
+    }
     fn meter(&self) -> Meter {
         self.task.read().unwrap().0.clone()
     }

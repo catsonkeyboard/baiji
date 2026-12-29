@@ -10,6 +10,9 @@ use serde_json::Value;
 #[async_trait::async_trait]
 pub trait EventSink: Send + Sync {
     async fn emit(&self, event: AgentEvent);
+
+    /// Internal bookkeeping only. Never expose hook-rewritten paths in public events.
+    fn file_target(&self, _call_id: &str, _path: Option<&str>) {}
 }
 
 #[async_trait::async_trait]

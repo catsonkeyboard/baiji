@@ -38,6 +38,49 @@ pub struct TaskUsage {
     pub stagnant_runs: u32,
 }
 
+impl TaskUsage {
+    /// Shared by the task guard and the local ledger. Input already includes
+    /// cache hits and writes from the protocol adapters.
+    pub fn completion(
+        reported: Option<baiji_ai::TokenUsage>,
+        input: usize,
+        text: &str,
+        calls: Option<&[ToolCall]>,
+        reasoning: &[baiji_ai::ReasoningBlock],
+    ) -> Self {
+        if let Some(u) = reported.filter(|u| u.input_tokens != 0 || u.output_tokens != 0) {
+            return Self {
+                turns: 1,
+                input_tokens: u.input_tokens.into(),
+                output_tokens: u.output_tokens.into(),
+                cache_read_tokens: u.cache_read_tokens.into(),
+                cache_write_tokens: u.cache_write_tokens.into(),
+                tokens: u64::from(u.input_tokens) + u64::from(u.output_tokens),
+                ..Default::default()
+            };
+        }
+        let mut output = baiji_context::estimate_text_tokens(text);
+        for call in calls.unwrap_or_default() {
+            output = output
+                .saturating_add(baiji_context::estimate_text_tokens(&call.name))
+                .saturating_add(baiji_context::estimate_text_tokens(
+                    &call.arguments.to_string(),
+                ));
+        }
+        for block in reasoning {
+            output = output.saturating_add(baiji_context::estimate_text_tokens(&block.text));
+        }
+        Self {
+            turns: 1,
+            input_tokens: input as u64,
+            output_tokens: output as u64,
+            tokens: input.saturating_add(output) as u64,
+            estimated: true,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 struct State {
     usage: TaskUsage,
@@ -48,6 +91,7 @@ struct State {
 
 #[derive(Default, Debug)]
 pub struct TaskBudget {
+    pub(crate) pool: Option<std::sync::Arc<super::pool::Pool>>,
     limits: TaskLimits,
     state: Mutex<State>,
 }
@@ -57,6 +101,17 @@ impl TaskBudget {
         Self {
             limits,
             ..Default::default()
+        }
+    }
+    pub(crate) fn child(pool: &std::sync::Arc<super::pool::Pool>) -> Self {
+        Self {
+            pool: (pool.cap != 0).then(|| pool.clone()),
+            limits: TaskLimits {
+                tokens: 0,
+                repeated_batches: 0,
+                stagnant_turns: 0,
+            },
+            ..Self::default()
         }
     }
     pub fn limits(&self) -> TaskLimits {
@@ -101,7 +156,8 @@ impl TaskBudget {
         Ok(output)
     }
 
-    pub(super) fn charge(
+    #[cfg(test)]
+    fn charge(
         &self,
         reported: Option<baiji_ai::TokenUsage>,
         input: usize,
@@ -109,36 +165,23 @@ impl TaskBudget {
         calls: Option<&[ToolCall]>,
         reasoning: &[baiji_ai::ReasoningBlock],
     ) -> Result<(), RunError> {
+        self.add(TaskUsage::completion(
+            reported, input, text, calls, reasoning,
+        ))
+    }
+    pub(super) fn add(&self, usage: TaskUsage) -> Result<(), RunError> {
         let mut s = self.state.lock().unwrap();
-        let (input, output) =
-            if let Some(u) = reported.filter(|u| u.input_tokens != 0 || u.output_tokens != 0) {
-                s.usage.cache_read_tokens = s
-                    .usage
-                    .cache_read_tokens
-                    .saturating_add(u64::from(u.cache_read_tokens));
-                s.usage.cache_write_tokens = s
-                    .usage
-                    .cache_write_tokens
-                    .saturating_add(u64::from(u.cache_write_tokens));
-                (u64::from(u.input_tokens), u64::from(u.output_tokens))
-            } else {
-                s.usage.estimated = true;
-                let mut estimate = baiji_context::estimate_text_tokens(text);
-                for call in calls.unwrap_or_default() {
-                    estimate = estimate
-                        .saturating_add(baiji_context::estimate_text_tokens(&call.name))
-                        .saturating_add(baiji_context::estimate_text_tokens(
-                            &call.arguments.to_string(),
-                        ));
-                }
-                for block in reasoning {
-                    estimate =
-                        estimate.saturating_add(baiji_context::estimate_text_tokens(&block.text));
-                }
-                (input as u64, estimate as u64)
-            };
-        s.usage.input_tokens = s.usage.input_tokens.saturating_add(input);
-        s.usage.output_tokens = s.usage.output_tokens.saturating_add(output);
+        s.usage.input_tokens = s.usage.input_tokens.saturating_add(usage.input_tokens);
+        s.usage.output_tokens = s.usage.output_tokens.saturating_add(usage.output_tokens);
+        s.usage.cache_read_tokens = s
+            .usage
+            .cache_read_tokens
+            .saturating_add(usage.cache_read_tokens);
+        s.usage.cache_write_tokens = s
+            .usage
+            .cache_write_tokens
+            .saturating_add(usage.cache_write_tokens);
+        s.usage.estimated |= usage.estimated;
         s.usage.tokens = s.usage.input_tokens.saturating_add(s.usage.output_tokens);
         if self.limits.tokens != 0 && s.usage.tokens > self.limits.tokens {
             return Err(RunError::TokenLimit(self.limits.tokens));
@@ -147,6 +190,11 @@ impl TaskBudget {
     }
 
     pub(super) fn check_tools_allowed(&self) -> Result<(), RunError> {
+        if let Some(pool) = &self.pool
+            && pool.usage().1 >= pool.cap
+        {
+            return Err(RunError::TokenLimit(pool.cap));
+        }
         let cap = self.limits.tokens;
         if cap != 0 && self.usage().tokens >= cap {
             return Err(RunError::TokenLimit(cap));

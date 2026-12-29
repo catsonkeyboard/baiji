@@ -2353,6 +2353,7 @@ async fn parallel_limit_preserves_pairing_and_does_not_start_cancelled_queue() {
         .collect();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
+        expected_json: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2440,6 +2441,7 @@ async fn mixed_batches_parallelize_runs_without_crossing_serial_or_approval_step
         .with_parallel_limit(2);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
+        expected_json: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2500,6 +2502,7 @@ async fn saturated_subagents_do_not_block_independent_work_or_ignore_steering() 
         .with_parallel_limit(2);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
+        expected_json: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2550,6 +2553,7 @@ async fn steering_before_the_first_serial_call_prevents_its_execution() {
     let runtime = AgentRuntime::new(Arc::new(SeqProvider::new(vec![]))).with_tools(append_tools());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
+        expected_json: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2593,6 +2597,7 @@ async fn cancellation_releases_the_shared_slot_to_another_parent() {
     let b = task_runtime(second.clone(), slots.clone(), 0);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run_a = RunContext {
+        expected_json: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2600,6 +2605,7 @@ async fn cancellation_releases_the_shared_slot_to_another_parent() {
         max_turns: 1,
     };
     let run_b = RunContext {
+        expected_json: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2645,6 +2651,7 @@ async fn subagent_failure_respects_parent_retry_policy_and_releases_its_permit()
     let runtime = task_runtime(provider.clone(), slots.clone(), 0);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
+        expected_json: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2676,6 +2683,7 @@ async fn single_slot_runtime_observes_steering_while_waiting_for_quota() {
     let runtime = task_runtime(provider.clone(), slots.clone(), 0).with_parallel_limit(1);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
+        expected_json: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2924,4 +2932,167 @@ async fn switching_to_plan_during_confirmation_blocks_a_pending_tool() {
     approver.0.notify_one();
     assert_eq!(command.await.unwrap(), crate::ToolStatus::DeniedByPolicy);
     assert_eq!(invoked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn subagent_cancel_queued_and_running_preserves_order_and_sibling() {
+    use crate::subagent::runs::{State, Summary};
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![StreamChunk::Error("overloaded_error".into())],
+        vec![
+            StreamChunk::Content("sibling".into()),
+            StreamChunk::Usage(baiji_ai::TokenUsage {
+                input_tokens: 23,
+                output_tokens: 7,
+                ..Default::default()
+            }),
+            StreamChunk::Done,
+        ],
+    ]));
+    let runtime = task_runtime(provider.clone(), slots.clone(), 1);
+    let jobs = runtime.subagent_tool().unwrap().runs();
+    let ctx = RunContext {
+        expected_json: None,
+        events: &crate::event::DiscardEvents,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::default(),
+        max_turns: 1,
+    };
+    let calls = [
+        batch_call("first", "task"),
+        batch_call("second", "task"),
+        batch_call("third", "task"),
+    ];
+    let valid = Default::default();
+    let run = runtime.schedule_tools(&calls, &valid, None, &ctx);
+    tokio::pin!(run);
+    assert!(futures::poll!(&mut run).is_pending());
+    let rows = jobs.snapshot();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].state, State::Running);
+    assert_eq!(rows[1].state, State::Queued);
+    assert!(jobs.cancel(rows[1].id));
+    assert!(jobs.cancel(rows[0].id));
+    assert!(!jobs.cancel(rows[0].id));
+    let results = tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .unwrap();
+    for (result, call) in results.iter().zip(&calls) {
+        assert_eq!(result.tool_call_id, call.id);
+    }
+    assert!(
+        results[..2]
+            .iter()
+            .all(|r| r.status == Some(crate::ToolStatus::Cancelled))
+    );
+    assert!(!ctx.cancel.is_cancelled());
+    assert_eq!(results[2].content, "sibling");
+    let rows = jobs.snapshot();
+    assert_eq!(rows[2].batch, rows[0].batch);
+    assert_eq!(rows[2].usage.input_tokens, 23);
+    assert_eq!(rows[2].usage.output_tokens, 7);
+    assert!(!rows[2].usage.estimated);
+    let sum = Summary::of(&rows);
+    assert_eq!((sum.cancelled, sum.completed, sum.active), (2, 1, 0));
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn subagent_retry_pairs_a_new_attempt_and_checks_approval_again() {
+    use crate::subagent::runs::{State, Summary};
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![StreamChunk::Error("overloaded_error".into())],
+        text("recovered"),
+    ]));
+    let runtime = task_runtime(
+        provider.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        0,
+    );
+    let task = runtime.subagent_tool().unwrap();
+    let args = serde_json::json!({"prompt":"try me"});
+    assert!(task.execute(args).await.unwrap().is_error);
+    let id = task.runs().snapshot()[0].id;
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        runtime.retry_subagent(id, &cancel).await.unwrap(),
+        crate::ToolStatus::Success
+    );
+    let rows = task.runs().snapshot();
+    assert_eq!(rows[1].state, State::Completed);
+    assert_eq!(rows[1].retry_of, Some(id));
+    assert!(rows[1].usage.estimated && rows[1].usage.tokens > 0);
+    assert_eq!(rows[1].output, "recovered");
+    assert!(runtime.retry_subagent(id, &cancel).await.is_err());
+    assert!(runtime.retry_subagent(rows[1].id, &cancel).await.is_err());
+    let total = Summary::of(&rows);
+    assert_eq!((total.attempts, total.completed, total.failed), (2, 1, 0));
+
+    let provider = Arc::new(SeqProvider::new(vec![vec![StreamChunk::Error(
+        "overloaded_error".into(),
+    )]]));
+    let runtime = task_runtime(
+        provider.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        0,
+    )
+    .with_confirmation(ConfirmationGate::new(
+        vec!["task".into()],
+        Arc::new(crate::DenyAllApprover),
+    ));
+    let task = runtime.subagent_tool().unwrap();
+    assert!(
+        task.execute(serde_json::json!({"prompt":"check"}))
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert_eq!(
+        runtime.retry_subagent(1, &cancel).await.unwrap(),
+        crate::ToolStatus::DeniedByUser
+    );
+    assert_eq!(task.runs().snapshot()[1].state, State::Denied);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn subagent_limit_leaves_spare_capacity_and_parent_drop_stops_the_queue() {
+    use crate::subagent::runs::State;
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let provider = Arc::new(SeqProvider::new(vec![
+        vec![StreamChunk::Error("overloaded_error".into())],
+        text("not reached"),
+    ]));
+    let runtime = task_runtime(provider.clone(), slots.clone(), 1);
+    let jobs = runtime.subagent_tool().unwrap().runs();
+    jobs.set_limit(Some(1));
+    let ctx = RunContext {
+        expected_json: None,
+        events: &crate::event::DiscardEvents,
+        cancel: &CancellationToken::new(),
+        steering: &SteeringQueue::new(),
+        confirmation: ConfirmationGate::default(),
+        max_turns: 1,
+    };
+    let calls = [batch_call("first", "task"), batch_call("second", "task")];
+    let valid = Default::default();
+    {
+        let run = runtime.schedule_tools(&calls, &valid, None, &ctx);
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        let rows = jobs.snapshot();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].state, State::Running);
+        assert_eq!(rows[1].state, State::Queued);
+        assert_eq!(slots.available_permits(), 3);
+    }
+    assert_eq!(jobs.active_count(), 0);
+    assert!(jobs.snapshot().iter().all(|j| j.state == State::Cancelled));
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(slots.available_permits(), 4);
+    jobs.reset();
+    assert!(jobs.limit().is_none());
 }

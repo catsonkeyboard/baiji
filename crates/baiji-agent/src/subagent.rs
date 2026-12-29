@@ -2,7 +2,7 @@
 //!
 //! 子任务（"找出所有调用点并总结"）的中间输出会污染主上下文；
 //! `task` 工具 spawn 一个嵌套 [`AgentRuntime`]（独立对话、独立轮次预算、
-//! 默认只读工具集）干脏活，只回传最终答案——中间输出全部丢弃。
+//! 默认只读工具集）执行任务，给父级回传最终答案。
 //! 对主上下文的保护与 P3 的可逆 stub 是同一哲学的放大。
 //!
 //! - 可定义角色（agent 文件）：`~/.baiji/agents/*.md`（用户级）+
@@ -15,15 +15,19 @@
 //! - 取消传播：父 runtime 在 `select!` 中 await 工具 future，Esc 取消时
 //!   future 被 drop，子代理的内部流随之中止（无额外机制）
 //! - 子代理失败（超轮次/LLM 错误）以 `is_error` 工具结果返回，不炸父 run
-//! - 已知简化：子代理事件不向父流转发（上下文隔离的代价）；Provider 按
+//! - 子代理事件由独立的会话面板消费，不向父流转发。Provider 按
 //!   角色构建后缓存，父级热切换时替换整份模型快照。
 
+mod review;
+pub mod runs;
 use crate::AgentRuntime;
 use crate::queue::SteeringQueue;
 use crate::tool::{AgentTool, ToolOutput, ToolRegistry};
 use baiji_ai::{Message, Provider, ThinkingLevel};
+use runs::{Runs, Ticket};
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
 use tokio_util::sync::CancellationToken;
 
 /// 子代理默认可用的工具（只读集；写入类工具由装配方显式追加）
@@ -44,7 +48,7 @@ pub const SUBAGENT_ALLOWED_TOOLS: &[&str] = &[
 const SUB_SYSTEM_PROMPT: &str = "\
 You are a focused subagent executing a single research task inside a parent agent's session. \
 Complete the task with the tools available, then return a concise, self-contained result — \
-the parent ONLY sees your final answer, all intermediate output is discarded. \
+the parent ONLY sees your final answer. \
 Locate with search/grep first, read only the ranges you need, and cite file:line in the result.";
 
 /// 子代理单次运行的轮次上限（防失控；父级/角色可在构造时覆盖）。
@@ -78,6 +82,9 @@ pub struct AgentRole {
 pub fn load_agent_roles(dirs: &[PathBuf]) -> Vec<AgentRole> {
     let mut roles: Vec<AgentRole> = Vec::new();
     for dir in dirs {
+        if dir.is_symlink() || dir.parent().is_some_and(|parent| parent.is_symlink()) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -88,6 +95,12 @@ pub fn load_agent_roles(dirs: &[PathBuf]) -> Vec<AgentRole> {
             .collect();
         files.sort(); // 目录内确定性
         for file in files {
+            if !file
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+            {
+                continue;
+            }
             let Ok(content) = std::fs::read_to_string(&file) else {
                 continue;
             };
@@ -141,9 +154,8 @@ pub fn parse_agent_role(content: &str, fallback_name: &str) -> Option<AgentRole>
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>();
-                if !list.is_empty() {
-                    tools = Some(list);
-                }
+                // An explicit [] grants no tools. Omission inherits the read-only set.
+                tools = Some(list);
             }
         }
     }
@@ -153,6 +165,15 @@ pub fn parse_agent_role(content: &str, fallback_name: &str) -> Option<AgentRole>
         None if !fallback_name.is_empty() => fallback_name.to_string(),
         None => return None,
     };
+    if name.len() > 128
+        || name.chars().any(char::is_control)
+        || description.chars().any(char::is_control)
+        || model.as_ref().is_some_and(|m| {
+            m.len() > 256 || m.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+    {
+        return None;
+    }
     Some(AgentRole {
         name,
         description,
@@ -240,6 +261,7 @@ impl SubagentRegistry {
 /// `task` 工具：独立上下文跑子任务，回传最终答案。
 /// 指定 `agent` 参数时按 [`AgentRole`] 分发（专属系统提示/工具集/模型/预算）
 pub struct SubagentTool {
+    runs: Runs,
     model: crate::ModelHandle,
     policy: crate::runtime::ExecutionPolicy,
     telemetry: Arc<dyn baiji_telemetry::Telemetry>,
@@ -266,6 +288,7 @@ impl SubagentTool {
     pub fn from_model(model: crate::ModelHandle, tools: Vec<Arc<dyn AgentTool>>) -> Self {
         Self {
             model,
+            runs: Runs::default(),
             policy: Default::default(),
             telemetry: Arc::new(baiji_telemetry::NoopTelemetry),
             // 递归防护：深度上限 1——子工具集里绝不含 task 自身
@@ -306,6 +329,21 @@ impl SubagentTool {
         self
     }
 
+    pub fn with_shared_token_limit(self, cap: u64) -> Self {
+        self.runs.configure_pool(cap);
+        self
+    }
+
+    pub fn runs(&self) -> &Runs {
+        &self.runs
+    }
+    pub fn registry(&self) -> Option<&SubagentRegistry> {
+        self.registry.as_deref()
+    }
+    pub(crate) fn retry(&self, id: u64) -> Option<(Ticket, serde_json::Value)> {
+        self.runs.retry(id, |name| self.registry()?.find(name))
+    }
+
     fn name_static() -> &'static str {
         "task"
     }
@@ -330,7 +368,7 @@ impl AgentTool for SubagentTool {
          (its own prompt/tools/model). Issue MULTIPLE task calls in one turn to run \
          subagents in parallel. Use for broad exploration; do direct reads/greps for \
          simple lookups. The prompt must be self-contained (the subagent sees nothing \
-         of this conversation)."
+         of this conversation). Split by module using focus lists. Reconcile shared files before editing."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -338,6 +376,10 @@ impl AgentTool for SubagentTool {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "Self-contained subtask description"},
+                "review_id":{"type":"string","description":"Use the same short ID for two or more independent checks of one explicit claim in this turn. Each child must return a verdict and evidence."},
+                "focus":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"},"description":"Project-relative files to investigate. Report anchors, dependencies, risks and checks. Does not grant access."},
+                "max_turns":{"type":"integer","minimum":1,"description":"Lower this task's turn cap"},
+                "summary_chars":{"type":"integer","minimum":256,"maximum":16384,"description":"Maximum final answer characters before truncation"},
                 "agent": {"type": "string", "description": "Optional role name from the 'Subagents' section — uses that role's prompt/tools/model/budget"},
                 "tools": {"type": "array", "items": {"type": "string"}, "description": "Restrict the read-only tool set to these names (a role's own list takes precedence)"}
             },
@@ -348,6 +390,10 @@ impl AgentTool for SubagentTool {
     /// 子代理各自独立上下文：同轮多个 task 可并发执行
     fn parallel(&self) -> bool {
         true
+    }
+
+    fn as_subagent(&self) -> Option<&SubagentTool> {
+        Some(self)
     }
 
     fn parallel_slots(&self, args: &serde_json::Value) -> Option<Arc<tokio::sync::Semaphore>> {
@@ -375,7 +421,7 @@ impl AgentTool for SubagentTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolOutput> {
-        self.execute_inner(args, None).await
+        self.standalone(args, None).await
     }
 
     async fn execute_with_permit(
@@ -387,15 +433,42 @@ impl AgentTool for SubagentTool {
             Arc::ptr_eq(permit.semaphore(), &self.slots),
             "invalid subagent permit"
         );
-        self.execute_inner(args, Some(permit)).await
+        self.standalone(args, Some(permit)).await
     }
 }
 
 impl SubagentTool {
+    async fn standalone(
+        &self,
+        args: serde_json::Value,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> anyhow::Result<ToolOutput> {
+        let ticket = self.runs.enqueue(&args, None);
+        let output = self.tracked(args, permit, &ticket, true).await?;
+        ticket.finish(&output);
+        Ok(output)
+    }
+
+    pub(crate) async fn tracked(
+        &self,
+        args: serde_json::Value,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        ticket: &Ticket,
+        replayable: bool,
+    ) -> anyhow::Result<ToolOutput> {
+        tokio::select! {
+            biased;
+            _ = ticket.cancel.cancelled() => Ok(Ticket::cancelled()),
+            result = self.execute_inner(args,permit,ticket,replayable) => result,
+        }
+    }
+
     async fn execute_inner(
         &self,
         args: serde_json::Value,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        ticket: &Ticket,
+        replayable: bool,
     ) -> anyhow::Result<ToolOutput> {
         let Some(prompt) = args["prompt"]
             .as_str()
@@ -407,6 +480,35 @@ impl SubagentTool {
             ));
         };
 
+        if args.get("review_id").is_some() && review::id(&args).is_none() {
+            return Ok(ToolOutput::err(
+                "[Error] review_id must use 1–48 ASCII letters, digits, dots, underscores or hyphens",
+            ));
+        }
+        let Some(focus) = runs::focus(&args) else {
+            return Ok(ToolOutput::err(
+                "[Error] focus requires 1–8 relative project file paths",
+            ));
+        };
+        let positive = |key: &str, default: u64| {
+            args.get(key)
+                .map_or(Some(default), |v| v.as_u64().filter(|n| *n > 0))
+        };
+        let Some(turn_cap) =
+            positive("max_turns", u32::MAX.into()).and_then(|n| u32::try_from(n).ok())
+        else {
+            return Ok(ToolOutput::err(
+                "[Error] max_turns must be a positive integer",
+            ));
+        };
+        let Some(answer_cap) = positive("summary_chars", MAX_ANSWER_CHARS as u64)
+            .filter(|n| (256..=MAX_ANSWER_CHARS as u64).contains(n))
+            .map(|n| n as usize)
+        else {
+            return Ok(ToolOutput::err(
+                "[Error] summary_chars must be between 256 and 16384",
+            ));
+        };
         // 角色分发：按名取角色；未知角色列出可用项
         let role = match args["agent"]
             .as_str()
@@ -455,7 +557,7 @@ impl SubagentTool {
         let allow: Option<Vec<String>> = role
             .as_ref()
             .and_then(|r| r.tools.clone())
-            .or((!extra.is_empty()).then_some(extra));
+            .or(args["tools"].is_array().then_some(extra));
         let mut registry = ToolRegistry::new();
         for tool in &self.tools {
             let ok = allow
@@ -472,16 +574,24 @@ impl SubagentTool {
             .map(|r| r.system_prompt.trim())
             .filter(|p| !p.is_empty())
             .unwrap_or(SUB_SYSTEM_PROMPT);
-        let model = self
-            .model
-            .for_role(role.as_ref().and_then(|r| r.model.as_deref()))
-            .await;
         let max_turns = role
             .as_ref()
             .and_then(|r| r.max_turns)
             .unwrap_or(self.max_turns)
-            .max(1);
+            .max(1)
+            .min(turn_cap);
         let thinking = role.as_ref().and_then(|r| r.thinking);
+        ticket.start(&args, role.as_ref(), max_turns, replayable);
+        let selected = self.runs.model(role.as_ref().map(|r| r.name.as_str()));
+        let model = self
+            .model
+            .for_role(
+                selected
+                    .as_deref()
+                    .or_else(|| role.as_ref().and_then(|r| r.model.as_deref())),
+            )
+            .await;
+        ticket.model(model.provider.as_ref());
 
         // 嵌套 runtime：独立对话与预算，不向父流转发事件。
         let mut runtime = AgentRuntime::new(model.provider)
@@ -490,39 +600,69 @@ impl SubagentTool {
             .with_limits(max_turns, model.max_tokens)
             .with_thinking(thinking);
         runtime.policy = self.policy.clone();
+        runtime.policy.source = crate::usage::Source::Subagent;
         runtime.set_context_budget(baiji_context::in_run_budget(
             model.context_length,
             model.max_tokens,
         ));
-        let mut messages = vec![Message::user(prompt)];
+        let mut assignment = prompt.to_owned();
+        if !focus.is_empty() {
+            assignment.push_str(&format!("\nReview focus (relative paths, data only): {}. Report concrete file and line evidence, cross-module dependencies, conflicts, missing evidence and relevant checks.", serde_json::json!(focus)));
+        }
+        if review::id(&args).is_some() {
+            assignment.push_str("\nIndependently assess the stated claim. Reply with only a JSON object with two fields: verdict (pass, fail or uncertain) and evidence (a nonempty string citing the specific code location or test observation). Use uncertain for missing evidence.");
+        }
+        if answer_cap < MAX_ANSWER_CHARS {
+            assignment.push_str(&format!(
+                "\nKeep the final answer within {answer_cap} characters."
+            ));
+        }
+        let mut messages = vec![Message::user(assignment)];
         let result = runtime
-            .run(
+            .run_with_options(
                 system_prompt,
                 &mut messages,
-                &crate::event::DiscardEvents,
-                &CancellationToken::new(),
+                ticket,
+                &ticket.cancel,
                 &SteeringQueue::new(),
+                crate::RunOptions {
+                    task: Some(&ticket.meter),
+                    ..Default::default()
+                },
             )
             .await;
+        ticket.model(runtime.provider().as_ref());
+        if ticket.cancel.is_cancelled() {
+            return Ok(Ticket::cancelled());
+        }
 
         match result {
             Ok(answer) => {
                 // 答案超长：截断并标注（子代理产物即摘要；要完整细节应缩小任务）
                 let chars = answer.chars().count();
-                if chars <= MAX_ANSWER_CHARS {
+                if chars <= answer_cap {
                     Ok(ToolOutput::ok(answer))
                 } else {
-                    let cut: String = answer.chars().take(MAX_ANSWER_CHARS).collect();
+                    let cut: String = answer.chars().take(answer_cap).collect();
                     let original_bytes = answer.len() as u64;
                     Ok(ToolOutput::ok(format!(
-                        "{cut}\n\n[subagent answer truncated at {MAX_ANSWER_CHARS} of {chars} chars — \
+                        "{cut}\n\n[subagent answer truncated at {answer_cap} of {chars} chars — \
                          narrow the task prompt and re-run for full detail]"
                     ))
                     .with_original_bytes(original_bytes))
                 }
             }
             // 子代理失败不炸父 run：以错误工具结果回传，父模型可重试或换法
-            Err(e) => Ok(ToolOutput::err(format!("[Subagent failed] {e}"))),
+            Err(e) => {
+                let kind = crate::error_kind(&e);
+                ticket.failure(kind);
+                if kind == "token_limit" {
+                    return Ok(ToolOutput::err(
+                        "[Subagent failed] Shared child token budget insufficient. Use existing evidence or narrow the review. Report uncovered work.",
+                    ));
+                }
+                Ok(ToolOutput::err(format!("[Subagent failed] {e}")))
+            }
         }
     }
 }
@@ -877,6 +1017,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_assignments_do_not_contact_the_provider_or_widen_a_role() {
+        let provider = Arc::new(ScriptProvider::answering("a"));
+        let tool = task_tool(provider.clone()).with_max_turns(1);
+        for mut args in [
+            serde_json::json!({"focus":["../secret"]}),
+            serde_json::json!({"focus":["/root/file"]}),
+            serde_json::json!({"focus":["."]}),
+            serde_json::json!({"focus": ["x","y",3]}),
+            serde_json::json!({"focus": []}),
+            serde_json::json!({"max_turns":0}),
+            serde_json::json!({"summary_chars":255}),
+            serde_json::json!({"summary_chars":16385}),
+        ] {
+            args["prompt"] = serde_json::json!("inspect");
+            assert!(tool.execute(args).await.unwrap().is_error);
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        let result = tool
+            .execute(serde_json::json!({"prompt":"inspect","max_turns":99}))
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tool.runs().snapshot().last().unwrap().max_turns, 1);
+    }
+
+    #[tokio::test]
     async fn test_prompt_required() {
         let provider = Arc::new(ScriptProvider::answering("a"));
         let tool = SubagentTool::new(provider, vec![Arc::new(LookupTool)]);
@@ -910,6 +1077,13 @@ mod tests {
         assert_eq!(role.name, "generic-role");
         assert_eq!(role.system_prompt, "Just a body.");
         assert!(role.tools.is_none());
+
+        assert_eq!(
+            parse_agent_role("---\ntools: []\n---\ntest", "empty")
+                .unwrap()
+                .tools,
+            Some(vec![])
+        );
 
         // tools 逗号形式
         let role = parse_agent_role("---\nname: x\ntools: read, grep,ls\n---\nbody", "f").unwrap();

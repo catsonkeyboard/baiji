@@ -346,3 +346,169 @@ async fn stale_file_approval_does_not_authorize_a_followup_write() {
     assert_eq!(std::fs::read_to_string(file).unwrap(), "user update");
     assert!(!dir.path().join("original.txt").exists());
 }
+
+fn edit_runtime(env: ExecutionEnv, calls: Vec<(&'static str, Value)>) -> AgentRuntime {
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(baiji_tools::tools::EditTool::new(Arc::new(env))));
+    AgentRuntime::new(Arc::new(ScriptedProvider {
+        calls,
+        turn: AtomicUsize::new(0),
+    }))
+    .with_tools(tools)
+}
+
+fn replacement(path: &str, old: &str, new: &str) -> Value {
+    json!({"path":path,"old_string":old,"new_string":new})
+}
+
+#[tokio::test]
+async fn a_cross_file_mismatch_does_not_publish_the_first_edit() {
+    let (dir, env) = workspace();
+    let runtime = edit_runtime(
+        env,
+        vec![
+            (
+                "functions.edit",
+                replacement("src/util.rs", "helper", "renamed"),
+            ),
+            ("edit", replacement("src/lib.rs", "missing-site", "renamed")),
+        ],
+    );
+    let history = run(&runtime).await;
+    let saved = history
+        .iter()
+        .find_map(|m| m.tool_results.as_ref())
+        .unwrap();
+    assert_eq!(saved.len(), 2);
+    for (i, out) in saved.iter().enumerate() {
+        assert_eq!(out.tool_call_id, format!("t{i}"));
+        assert_eq!(out.status, Some(baiji_agent::ToolStatus::Failed));
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/util.rs")).unwrap(),
+        "pub fn helper() {}\n"
+    );
+    assert!(
+        !serde_json::to_string(&history)
+            .unwrap()
+            .contains("[Edit review]")
+    );
+}
+
+#[tokio::test]
+async fn group_uses_post_hook_paths_and_rechecks_before_any_file_is_published() {
+    use baiji_agent::{Hook, HookDecision, HookRegistry};
+    struct Retarget(std::sync::Mutex<Vec<String>>);
+    #[async_trait]
+    impl Hook for Retarget {
+        fn name(&self) -> &str {
+            "retarget"
+        }
+        async fn on_tool_call(&self, _: &str, args: &Value) -> anyhow::Result<HookDecision> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(args["path"].as_str().unwrap().to_owned());
+            if args["path"] == "redirect.rs" {
+                let mut updated = args.clone();
+                updated["path"] = json!("src/util.rs");
+                Ok(HookDecision::Modify(updated))
+            } else {
+                Ok(HookDecision::Proceed)
+            }
+        }
+    }
+    struct Reviewer(std::path::PathBuf, AtomicUsize);
+    #[async_trait]
+    impl Approver for Reviewer {
+        async fn confirm(
+            &self,
+            request: ConfirmationRequest,
+            _: &CancellationToken,
+        ) -> ConfirmationDecision {
+            let i = self.1.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.edit_group, Some((i + 1, 2)));
+            let path = ["src/util.rs", "src/lib.rs"][i];
+            assert_eq!(request.args["path"], path);
+            assert_eq!(request.file_change.unwrap().path, path);
+            if i == 1 {
+                std::fs::write(self.0.join(path), "external change").unwrap();
+            }
+            ConfirmationDecision::Allow
+        }
+    }
+    let (dir, env) = workspace();
+    let hook = Arc::new(Retarget(Default::default()));
+    let reviewer = Arc::new(Reviewer(dir.path().to_owned(), AtomicUsize::new(0)));
+    let mut hooks = HookRegistry::new();
+    hooks.register(hook.clone());
+    let runtime = edit_runtime(
+        env,
+        vec![
+            ("edit", replacement("redirect.rs", "helper", "renamed")),
+            ("edit", replacement("src/lib.rs", "helper();", "renamed();")),
+        ],
+    )
+    .with_hooks(hooks)
+    .with_confirmation(ConfirmationGate::new(vec!["edit".into()], reviewer.clone()));
+    let history = run(&runtime).await;
+    // The registry checks the final arguments again after a rewrite.
+    assert_eq!(
+        *hook.0.lock().unwrap(),
+        ["redirect.rs", "src/util.rs", "src/lib.rs"]
+    );
+    assert_eq!(reviewer.1.load(Ordering::SeqCst), 2);
+    assert!(results(&history)[1].contains("Conflict"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/util.rs")).unwrap(),
+        "pub fn helper() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        "external change"
+    );
+}
+
+#[tokio::test]
+async fn same_file_sequences_retain_order_and_plan_mode_rejects_groups() {
+    let (dir, env) = workspace();
+    let runtime = edit_runtime(
+        env.clone(),
+        vec![
+            ("edit", replacement("src/util.rs", "helper", "intermediate")),
+            (
+                "edit",
+                replacement("src/util.rs", "intermediate", "renamed"),
+            ),
+        ],
+    );
+    run(&runtime).await;
+    let file = dir.path().join("src/util.rs");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "pub fn renamed() {}\n"
+    );
+    let readonly = edit_runtime(
+        env,
+        vec![
+            ("edit", replacement("src/util.rs", "renamed", "wrong")),
+            ("edit", replacement("src/lib.rs", "alpha", "wrong")),
+        ],
+    );
+    readonly.set_plan_mode(true);
+    let history = run(&readonly).await;
+    let saved = history
+        .iter()
+        .find_map(|m| m.tool_results.as_ref())
+        .unwrap();
+    assert!(
+        saved
+            .iter()
+            .any(|r| r.status == Some(baiji_agent::ToolStatus::DeniedByPolicy))
+    );
+    assert!(saved.iter().all(|r| r.status.unwrap().is_error()));
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        "pub fn renamed() {}\n"
+    );
+}
