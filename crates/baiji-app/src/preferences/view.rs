@@ -217,6 +217,7 @@ impl Center {
             .as_deref()
             .unwrap_or(&self.resolved)
             .clone();
+        session.refresh_skill_settings(&mut active.skills);
         active.model = settings.model.clone();
         active.vendor = settings.vendor.clone();
         active.protocol = settings.protocol.clone();

@@ -175,31 +175,14 @@ pub(crate) async fn assemble(
         session_cursor.clone(),
     )));
 
-    // skills：同名时项目级 ./.baiji/skills 覆盖用户级 ~/.baiji/skills
-    // （load_skills 后者覆盖前者，故用户级在前）。系统提示只列清单，正文经 skill 工具按需加载
-    let skills = baiji_harness::load_skills(&[
-        baiji_dir.join("skills"),
-        workdir.join(".baiji").join("skills"),
-    ]);
-    // 配置过滤:skills.enabled 总开关 + disabled 按名禁用
-    let (skills, skills_skipped) = baiji_harness::filter_skills(
-        skills,
+    // Keep one tool registered, even for an empty initial inventory. Its
+    // dynamic availability and the harness prompt share the same registry.
+    let skills = baiji_harness::skills::Registry::new(
+        crate::skills::discover(baiji_dir, workdir),
         app_config.skills.enabled,
         &app_config.skills.disabled,
     );
-    if !app_config.skills.enabled {
-        info!("skills disabled by config (BAIJI_SKILLS=off does the same without editing)");
-    } else if !skills_skipped.is_empty() {
-        warn!("skills disabled by name: {:?}", skills_skipped);
-    }
-    if !skills.is_empty() {
-        info!(
-            "loaded {} skills: {:?}",
-            skills.len(),
-            skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
-        );
-        tools.register(Arc::new(baiji_harness::SkillTool::new(skills.clone())));
-    }
+    tools.register(Arc::new(baiji_harness::SkillTool::managed(skills.clone())));
 
     // 计划模式不暴露 MCP 工具，也不启动其进程。其他入口只使用用户批准过的快照。
     let mut servers = Vec::new();
@@ -269,6 +252,7 @@ pub(crate) async fn assemble(
     tools.register(Arc::new(
         baiji_agent::SubagentTool::from_runtime(&runtime, sub_tools)
             .with_slots(shared.subagent_slots.clone())
+            .with_shared_token_limit(app_config.policy.max_subagent_tokens)
             .with_max_turns(20)
             .with_roles(subagent_registry.clone()),
     ));
@@ -279,7 +263,7 @@ pub(crate) async fn assemble(
     let applied = baiji_extensions::PluginManager::new()
         .with_plugin(baiji_extensions::ClockPlugin)
         .with_plugin(baiji_extensions::SafetyPlugin::new(workdir))
-        .apply(&mut tools, &mut hooks)?;
+        .apply_with_info(&mut tools, &mut hooks)?;
     // 内置工具和插件优先。斜杠命令从最终注册表生成，不能使用被跳过的配置。
     baiji_tools::register_external_agents(
         &mut tools,
@@ -290,7 +274,11 @@ pub(crate) async fn assemble(
         "tools: {} ({}) · plugins: {}",
         tools.len(),
         tools.names().join(", "),
-        applied.join(", ")
+        applied
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
 
     // ---- 用户命令钩子（config `hooks` 段；BAIJI_HOOKS=off 总闸已在配置层处理） ----
@@ -417,9 +405,7 @@ pub(crate) async fn assemble(
     // 跨会话记忆注入系统提示
     harness.set_memory(memory_store, memory_project);
 
-    if !skills.is_empty() {
-        harness.set_skills(&skills);
-    }
+    harness.set_skill_registry(skills.clone());
 
     // 自定义系统提示：项目级 ./.baiji/system.md 优先于用户级 ~/.baiji/system.md
     // （模板变量 {{cwd}} {{date}} {{os}} {{model}} 每次运行时渲染）
@@ -463,6 +449,9 @@ pub(crate) async fn assemble(
 
     Ok(Assembled {
         access: crate::project::ProjectAccess {
+            skills,
+            plugins: applied,
+            hooks: app_config.hooks.count(),
             home: baiji_dir.to_owned(),
             workdir: workdir.to_owned(),
             readonly: app_config.policy.auto_approve_readonly,
@@ -558,6 +547,73 @@ mod tests {
         )
         .await
     }
+
+    #[tokio::test]
+    async fn skills_reload_from_empty_and_reset_on_new_session() {
+        use crate::skills::{Error, Status};
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let built = assemble_in(home.path(), work.path(), None).await.unwrap();
+        let session = crate::SessionManager::from(built.harness).with_project_access(built.access);
+        let tool = session.runtime.tools().get("skill").unwrap();
+        assert!(!tool.available());
+        let before = session.extensions().unwrap();
+        assert!(
+            before
+                .plugins
+                .iter()
+                .any(|p| p.id == "clock" && p.tools == ["now"])
+        );
+        assert!(
+            before
+                .plugins
+                .iter()
+                .any(|p| p.id == "safety" && p.hooks == 1)
+        );
+        let dir = work.path().join(".baiji/skills/example");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "new instructions").unwrap();
+        let cfg = work.path().join(".baiji/config.json");
+        std::fs::write(&cfg, r#"{"skills":{"disabled":["example"]}}"#).unwrap();
+        let data = session.reload_skills().await.unwrap();
+        assert_ne!(data.items[0].status, Status::Active);
+        assert!(!tool.available());
+        assert_eq!(
+            session.set_skill_enabled("example", true).unwrap_err(),
+            Error::ConfiguredOff
+        );
+        std::fs::write(&cfg, "{}").unwrap();
+        let data = session.reload_skills().await.unwrap();
+        if !data.enabled {
+            return;
+        } // Respect an explicit BAIJI_SKILLS=off in the test environment.
+        assert!(tool.available());
+        assert!(
+            tool.execute(serde_json::json!({"name":"example"}))
+                .await
+                .unwrap()
+                .content
+                .contains("new instructions")
+        );
+        std::fs::write(&cfg, "{").unwrap();
+        assert_eq!(session.reload_skills().await.unwrap_err(), Error::Config);
+        assert!(tool.available());
+        {
+            let _active = session.harness.lock().await;
+            assert_eq!(
+                session.set_skill_enabled("example", false).unwrap_err(),
+                Error::Busy
+            );
+            assert_eq!(session.reload_skills().await.unwrap_err(), Error::Busy);
+        }
+        session.set_skill_enabled("example", false).unwrap();
+        assert!(!tool.available());
+        assert_eq!(session.extensions().unwrap().skills.calls.len(), 1);
+        session.new_session().await.unwrap();
+        assert!(tool.available());
+        assert!(session.extensions().unwrap().skills.calls.is_empty());
+    }
+
 
     #[test]
     fn test_build_env_applies_policy_extra_roots_and_background_flag() {

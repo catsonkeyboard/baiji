@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 /// 对话和本地命令共用会话互斥、取消和事件通道。只有对话会写入会话历史。
 pub enum SessionAction {
     Conversation(RunRequest),
+    RetrySubagent { id: u64 },
     ExternalAgent { name: String, prompt: String },
 }
 
@@ -175,6 +176,9 @@ impl SessionManager {
             SessionAction::Conversation(request) => {
                 if !control.followup {
                     self.budget.reset();
+                    if let Some(runs) = self.subagent_runs() {
+                        runs.reset_budget();
+                    }
                 }
                 let has_images = !request.images.is_empty();
                 anyhow::ensure!(
@@ -215,6 +219,12 @@ impl SessionManager {
                     .await?;
                 unresolved_edits = runner.last_unresolved_edits();
                 (answer, false)
+            }
+            SessionAction::RetrySubagent { id } => {
+                h.runtime_handle()
+                    .retry_subagent(id, &control.cancel)
+                    .await?;
+                (String::new(), control.cancel.is_cancelled())
             }
             SessionAction::ExternalAgent { name, prompt } => {
                 let status = h

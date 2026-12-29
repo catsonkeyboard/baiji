@@ -285,7 +285,61 @@ impl SessionManager {
         self.harness.lock().await.session().messages.clone()
     }
 
+    /// Progress does not need the harness lock held by a running conversation.
+    pub fn subagent_runs(&self) -> Option<&crate::subagent_runs::Runs> {
+        self.runtime.subagent_tool().map(|t| t.runs())
+    }
+
+    pub fn set_subagent_limit(&self, limit: Option<usize>) -> Result<()> {
+        let _idle = self
+            .harness
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("session busy"))?;
+        anyhow::ensure!(
+            limit.is_none_or(|n| (1..=8).contains(&n)),
+            "invalid concurrency limit"
+        );
+        self.subagent_runs()
+            .ok_or_else(|| anyhow::anyhow!("subagents not available"))?
+            .set_limit(limit);
+        Ok(())
+    }
+
+    pub fn subagent_route_fixed(&self) -> bool {
+        self.router
+            .as_ref()
+            .is_some_and(|r| r.fixed_subagent_route())
+    }
+
+    pub fn set_subagent_model(&self, role: Option<&str>, model: Option<&str>) -> Result<()> {
+        let _idle = self
+            .harness
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("session busy"))?;
+        let task = self
+            .runtime
+            .subagent_tool()
+            .ok_or_else(|| anyhow::anyhow!("subagents not available"))?;
+        if let Some(name) = role {
+            anyhow::ensure!(
+                task.registry().and_then(|r| r.find(name)).is_some(),
+                "unknown role"
+            );
+        }
+        if let Some(id) = model {
+            anyhow::ensure!(
+                !self.subagent_route_fixed() && crate::vision::valid_model(id),
+                "model override unavailable"
+            );
+        }
+        task.runs().set_model(role, model);
+        Ok(())
+    }
+
     pub fn subagents(&self) -> Vec<AgentRole> {
+        if let Some(registry) = self.runtime.subagent_tool().and_then(|t| t.registry()) {
+            return registry.roles();
+        }
         self.harness
             .try_lock()
             .map(|h| h.subagent_roles())
@@ -293,6 +347,9 @@ impl SessionManager {
     }
 
     pub fn subagent_dirs(&self) -> Vec<PathBuf> {
+        if let Some(registry) = self.runtime.subagent_tool().and_then(|t| t.registry()) {
+            return registry.dirs().to_vec();
+        }
         self.harness
             .try_lock()
             .map(|h| h.subagent_dirs())
@@ -300,7 +357,12 @@ impl SessionManager {
     }
 
     pub fn reload_subagents(&self) -> Option<usize> {
-        self.harness.try_lock().ok().map(|h| h.subagents_reload())
+        let h = self.harness.try_lock().ok()?;
+        let count = h.subagents_reload();
+        if let Some(runs) = self.subagent_runs() {
+            runs.invalidate_changed_roles(&h.subagent_roles());
+        }
+        Some(count)
     }
 
     pub async fn set_subagents(&self, registry: Arc<SubagentRegistry>) {

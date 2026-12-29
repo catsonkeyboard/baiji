@@ -73,6 +73,7 @@
     "auto_continue": false,
     "auto_verify": true,
     "max_task_tokens": 0,
+    "max_subagent_tokens": 0,
     "repeated_tool_limit": 3,
     "no_progress_limit": 4,
     "verify_repair_attempts": 0,

@@ -102,6 +102,7 @@ impl SessionManager {
 
     pub fn startup_settings_summary(&self, auto: crate::AutoContinueConfig) -> Option<String> {
         let mut cfg = self.active_config.as_deref()?.clone();
+        self.refresh_skill_settings(&mut cfg.skills);
         cfg.policy.auto_continue = auto.enabled;
         cfg.policy.auto_continue_max_turns = auto.max_turns;
         Some(cfg.startup_summary())

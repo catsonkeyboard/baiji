@@ -1631,7 +1631,7 @@ impl App {
                 .as_ref()
                 .filter(|refs| !refs.items().is_empty())
                 .map_or(0, |refs| refs.tokens()),
-            SessionAction::ExternalAgent { .. } => 0,
+            SessionAction::RetrySubagent { .. } | SessionAction::ExternalAgent { .. } => 0,
         };
         self.verification.conversation = matches!(action, SessionAction::Conversation(_));
         if self.verification.conversation {

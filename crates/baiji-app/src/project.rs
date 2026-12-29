@@ -36,6 +36,9 @@ pub fn untrust_mcp(home: &Path, workdir: &Path) -> Result<bool> {
 /// Live state for one assembly. Never serialize a service command, environment
 /// or trust token into session history.
 pub struct ProjectAccess {
+    pub(crate) skills: baiji_harness::skills::Registry,
+    pub(crate) plugins: Vec<baiji_extensions::PluginInfo>,
+    pub(crate) hooks: usize,
     pub(crate) home: std::path::PathBuf,
     pub(crate) workdir: std::path::PathBuf,
     pub readonly: bool,

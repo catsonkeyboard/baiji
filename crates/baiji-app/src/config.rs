@@ -223,6 +223,9 @@ pub struct PolicyConfig {
     /// Per-request chain limits. Only a global user setting can change these.
     #[serde(default)]
     pub max_task_tokens: u64,
+    /// Separate shared pool for all child agents in one parent task chain.
+    #[serde(default)]
+    pub max_subagent_tokens: u64,
     #[serde(default = "default_repeat_limit")]
     pub repeated_tool_limit: u32,
     #[serde(default = "default_stagnant_limit")]
@@ -289,6 +292,7 @@ impl Default for PolicyConfig {
             auto_continue: false,
             auto_verify: true,
             max_task_tokens: 0,
+            max_subagent_tokens: 0,
             repeated_tool_limit: default_repeat_limit(),
             no_progress_limit: default_stagnant_limit(),
             verify_repair_attempts: 0,
@@ -351,7 +355,7 @@ pub(crate) fn allows_project(key: &str) -> bool {
 }
 
 /// 深合并：对象递归合并，数组/标量整体覆盖（overlay 优先）——与 pi 的语义一致
-fn deep_merge(base: serde_json::Value, overlay: serde_json::Value) -> serde_json::Value {
+pub(crate) fn deep_merge(base: serde_json::Value, overlay: serde_json::Value) -> serde_json::Value {
     match (base, overlay) {
         (serde_json::Value::Object(mut b), serde_json::Value::Object(o)) => {
             for (k, v) in o {
@@ -811,6 +815,7 @@ impl AppConfig {
                 "auto_continue": false,
                 "auto_verify": true,
                 "max_task_tokens":0,
+                "max_subagent_tokens":0,
                 "repeated_tool_limit":default_repeat_limit(),
                 "no_progress_limit":default_stagnant_limit(),
                 "verify_repair_attempts": 0,
@@ -1264,20 +1269,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let global = dir.path().join("global.json");
         let project = dir.path().join("project.json");
-        std::fs::write(&global,r#"{"vendor":"glm","policy":{"max_task_tokens":12000,"repeated_tool_limit":5,"no_progress_limit":7}}"#).unwrap();
+        std::fs::write(&global,r#"{"vendor":"glm","policy":{"max_task_tokens":12000,"max_subagent_tokens":4300,"repeated_tool_limit":5,"no_progress_limit":7}}"#).unwrap();
         std::fs::write(
             &project,
-            r#"{"policy":{"max_task_tokens":0,"repeated_tool_limit":0,"no_progress_limit":0}}"#,
+            r#"{"policy":{"max_task_tokens":0,"max_subagent_tokens":0,"repeated_tool_limit":0,"no_progress_limit":0}}"#,
         )
         .unwrap();
         let (cfg, _) = AppConfig::inspect(&global, &project).unwrap();
         assert_eq!(
             (
                 cfg.policy.max_task_tokens,
+                cfg.policy.max_subagent_tokens,
                 cfg.policy.repeated_tool_limit,
                 cfg.policy.no_progress_limit
             ),
-            (12000, 5, 7)
+            (12000, 4300, 5, 7)
         );
     }
 

@@ -18,13 +18,16 @@ mod session;
 pub mod settings;
 pub mod setup;
 pub mod side_question;
+pub mod skills;
 pub mod verification;
 pub mod vision;
 
 pub use assemble::{AssembleOptions, SessionNotFound};
+pub use baiji_agent::subagent::runs as subagent_runs;
 pub use baiji_harness::persist::SessionConflict;
 pub use baiji_harness::{
-    SessionCatalog, SessionEdit, SessionLabels, SessionLibrary, SessionSummary,
+    Intervention, SessionCatalog, SessionEdit, SessionLabels, SessionLibrary, SessionSummary,
+    TaskBlock, TaskProgress, TaskStatus, VerificationSummary,
 };
 pub use baiji_tools::changes;
 pub use baiji_tools::tools::{JobRegistry, jobs::JobState};
