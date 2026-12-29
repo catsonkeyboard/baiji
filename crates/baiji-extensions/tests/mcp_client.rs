@@ -144,6 +144,14 @@ async fn managed_mcp_rechecks_trust_on_every_call_and_restart() {
         .await
         .unwrap();
     let service = &services[0];
+    assert_eq!(service.tools, service.catalog.len());
+    assert_eq!(service.skipped, 0);
+    assert_eq!(service.catalog[0].name, "mcp__demo__echo");
+    assert_eq!(
+        service.catalog[0].parameters,
+        vec![("text".to_owned(), true)]
+    );
+    assert!(service.catalog[0].description.contains("Echo"));
     let echo = tools.get("mcp__demo__echo").unwrap();
     assert_eq!(service.status(), ServerStatus::Running);
     assert!(echo.available());

@@ -24,9 +24,56 @@ pub enum ServerStatus {
     Untrusted,
 }
 
+/// A bounded display view of tools/list. No server startup arguments, raw
+/// schema, property examples, defaults or environment values are retained here.
+#[derive(Debug, Clone)]
+pub struct ToolInfo {
+    pub name: String,
+    pub description: String,
+    pub parameters: Vec<(String, bool)>,
+}
+
+impl ToolInfo {
+    fn from_tool(tool: &McpTool) -> Self {
+        let schema = &tool.parameters;
+        let required = schema["required"].as_array();
+        let parameters = schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.keys())
+            .take(64)
+            .map(|key| {
+                (
+                    display(key, 96),
+                    required.is_some_and(|r| r.iter().any(|s| s == key)),
+                )
+            })
+            .collect();
+        Self {
+            name: tool.llm_name.clone(),
+            description: display(&tool.description, 512),
+            parameters,
+        }
+    }
+}
+pub fn display(s: &str, limit: usize) -> String {
+    s.chars()
+        .take(limit)
+        .map(|c| {
+            if c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub struct ManagedServer {
     pub name: String,
     pub tools: usize,
+    pub catalog: Vec<ToolInfo>,
+    pub skipped: usize,
     client: Option<Arc<McpClient>>,
 }
 impl ManagedServer {
@@ -215,13 +262,31 @@ pub async fn register_mcp_tools(tools: &mut ToolRegistry, config_path: PathBuf) 
         .sum())
 }
 
+fn register_catalog(
+    tools: &mut ToolRegistry,
+    client: &Arc<McpClient>,
+    server: &str,
+    definitions: &[Value],
+) -> Vec<ToolInfo> {
+    let mut catalog = Vec::new();
+    for definition in definitions {
+        let tool = McpTool::new(Arc::clone(client), server, definition);
+        if tool.tool_name.trim().is_empty() || tools.get(&tool.llm_name).is_some() {
+            continue;
+        }
+        catalog.push(ToolInfo::from_tool(&tool));
+        tools.register(Arc::new(tool));
+    }
+    catalog
+}
+
 async fn register_servers(
     tools: &mut ToolRegistry,
     servers: Vec<(String, ServerSpec)>,
     binding: Option<&trust::Binding>,
 ) -> Result<Vec<ManagedServer>> {
     // 并发启动 + 握手：串行时每个慢 server 都给启动加最多 INIT 超时
-    let results = futures::future::join_all(servers.into_iter().map(|(name, spec)| {
+    let mut results = futures::future::join_all(servers.into_iter().map(|(name, spec)| {
         let mut client = McpClient::new(spec);
         if let Some(binding) = binding {
             client = client.in_project(binding.clone());
@@ -234,20 +299,22 @@ async fn register_servers(
     }))
     .await;
 
+    // A sanitized or truncated name may collide across servers. Never
+    // silently redirect an already registered tool to another endpoint.
+    results.sort_by(|a, b| a.0.cmp(&b.0));
     let mut managed = Vec::new();
     let mut count = 0;
     for (name, client, list) in results {
         match list {
             Ok(tool_defs) => {
                 info!("MCP server '{name}': {} tools", tool_defs.len());
-                for tool in &tool_defs {
-                    let mcp_tool = McpTool::new(Arc::clone(&client), &name, tool);
-                    tools.register(Arc::new(mcp_tool));
-                    count += 1;
-                }
+                let catalog = register_catalog(tools, &client, &name, &tool_defs);
+                count += catalog.len();
                 managed.push(ManagedServer {
                     name,
-                    tools: tool_defs.len(),
+                    tools: catalog.len(),
+                    skipped: tool_defs.len() - catalog.len(),
+                    catalog,
                     client: Some(client),
                 });
             }
@@ -256,6 +323,8 @@ async fn register_servers(
                 managed.push(ManagedServer {
                     name,
                     tools: 0,
+                    skipped: 0,
+                    catalog: vec![],
                     client: None,
                 });
             }
@@ -264,7 +333,6 @@ async fn register_servers(
     if count > 0 {
         info!("registered {count} MCP tool(s) via resident stdio processes");
     }
-    managed.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(managed)
 }
 
@@ -282,6 +350,30 @@ mod tests {
         assert_eq!(
             rpc_failure(anyhow::anyhow!("timed out")).status,
             baiji_agent::ToolStatus::Failed
+        );
+    }
+
+    #[test]
+    fn catalog_filters_ambiguous_names_and_omits_sensitive_schema_fields() {
+        let client = Arc::new(McpClient::new(ServerSpec {
+            command: "unused".into(),
+            args: vec![],
+            env: HashMap::new(),
+        }));
+        let defs = serde_json::json!([
+            {"name":"find/path","description":"Safe\x1bLabel","inputSchema":{"properties":{"path":{"default":"PRIVATE"}},"required":["path"]}},
+            {"name":"find_path","description":"not registered"},
+            {"name":"  "}
+        ]);
+        let mut tools = ToolRegistry::new();
+        let catalog = register_catalog(&mut tools, &client, "local", defs.as_array().unwrap());
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].description, "Safe Label");
+        assert_eq!(catalog[0].parameters, vec![("path".to_owned(), true)]);
+        assert!(!format!("{catalog:?}").contains("PRIVATE"));
+        assert_eq!(
+            tools.get("mcp__local__find_path").unwrap().description(),
+            "Safe\x1bLabel"
         );
     }
 

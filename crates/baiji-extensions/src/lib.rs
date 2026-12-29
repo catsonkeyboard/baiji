@@ -53,6 +53,15 @@ pub trait Plugin: Send + Sync {
     fn register(&self, ctx: &mut PluginContext) -> Result<()>;
 }
 
+/// Runtime inventory, collected from the actual registrations.
+#[derive(Debug, Clone)]
+pub struct PluginInfo {
+    pub id: String,
+    pub description: String,
+    pub tools: Vec<String>,
+    pub hooks: usize,
+}
+
 /// 插件管理器
 #[derive(Default)]
 pub struct PluginManager {
@@ -89,11 +98,34 @@ impl PluginManager {
 
     /// 执行所有插件的注册，合并进工具/hook 注册表
     pub fn apply(self, tools: &mut ToolRegistry, hooks: &mut HookRegistry) -> Result<Vec<String>> {
+        Ok(self
+            .apply_with_info(tools, hooks)?
+            .into_iter()
+            .map(|p| p.id)
+            .collect())
+    }
+
+    pub fn apply_with_info(
+        self,
+        tools: &mut ToolRegistry,
+        hooks: &mut HookRegistry,
+    ) -> Result<Vec<PluginInfo>> {
         let mut applied = Vec::new();
         let mut ctx = PluginContext::default();
         for plugin in self.plugins {
+            let (start, hooks_before) = (ctx.tools.len(), ctx.hooks.len());
             plugin.register(&mut ctx)?;
-            applied.push(plugin.id().to_string());
+            applied.push(PluginInfo {
+                id: plugin.id().to_owned(),
+                description: plugin.description().to_owned(),
+                tools: ctx
+                    .tools
+                    .iter()
+                    .skip(start)
+                    .map(|t| t.name().to_owned())
+                    .collect(),
+                hooks: ctx.hooks.len().saturating_sub(hooks_before),
+            });
         }
         for tool in ctx.tools {
             tools.register(tool);

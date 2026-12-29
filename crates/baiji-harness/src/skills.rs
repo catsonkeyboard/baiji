@@ -19,6 +19,14 @@ use baiji_agent::{AgentTool, ToolOutput};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod catalog;
+#[cfg(test)]
+#[path = "skills/tests.rs"]
+mod catalog_tests;
+mod registry;
+pub use catalog::{Catalog, Issue, Problem, Source};
+pub use registry::{Call, ChangeError, Listing, Outcome, Registry, Status, Summary};
+
 /// 一个技能
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skill {
@@ -32,38 +40,14 @@ pub struct Skill {
 
 /// 从多个技能根目录加载（后者覆盖同名前者）
 pub fn load_skills(dirs: &[std::path::PathBuf]) -> Vec<Skill> {
-    let mut skills: Vec<Skill> = Vec::new();
-    for dir in dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        // 排序:同一根目录下若多个目录声明了相同的 frontmatter name,
-        // 去重结果不依赖文件系统返回顺序——路径字典序大者后处理、获胜
-        // (与多根目录"后者覆盖前者"的心智一致)
-        let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
-        for entry in entries {
-            let skill_file = entry.path().join("SKILL.md");
-            if let Some(skill) = load_skill_file(&skill_file) {
-                if let Some(existing) = skills.iter_mut().find(|s| s.name == skill.name) {
-                    *existing = skill;
-                } else {
-                    skills.push(skill);
-                }
-            }
-        }
-    }
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
-    skills
+    Catalog::discover(dirs).into_skills()
 }
 
-fn load_skill_file(path: &Path) -> Option<Skill> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let (frontmatter, body) = split_frontmatter(&content);
-
+fn parse_skill(path: &Path, content: &str) -> Option<Skill> {
+    let (frontmatter, body) = split_frontmatter(content);
+    if content.trim_start().lines().next() == Some("---") && frontmatter.is_none() {
+        return None;
+    }
     let name = frontmatter
         .as_ref()
         .and_then(|fm| fm.lines().find_map(|l| parse_kv(l, "name")))
@@ -135,11 +119,11 @@ pub fn filter_skills(
 
 /// 生成注入系统提示的技能清单段
 pub fn skills_section(skills: &[Skill]) -> Option<String> {
-    if skills.is_empty() {
-        return None;
-    }
+    section(skills.iter())
+}
+
+fn section<'a>(skills: impl Iterator<Item = &'a Skill>) -> Option<String> {
     let lines: Vec<String> = skills
-        .iter()
         .map(|s| {
             if s.description.is_empty() {
                 format!("- {}", s.name)
@@ -148,6 +132,9 @@ pub fn skills_section(skills: &[Skill]) -> Option<String> {
             }
         })
         .collect();
+    if lines.is_empty() {
+        return None;
+    }
     Some(format!(
         "## Available skills\nWhen a task matches one of these skills, call the `skill` tool with its name to load the full instructions BEFORE starting the task:\n{}",
         lines.join("\n")
@@ -159,16 +146,21 @@ const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 
 /// `skill` 工具：按名加载技能正文 / 技能目录内的附带文件
 pub struct SkillTool {
-    skills: Vec<Skill>,
+    skills: Registry,
 }
 
 impl SkillTool {
     pub fn new(skills: Vec<Skill>) -> Self {
+        Self::managed(Registry::new(Catalog::from_skills(skills), true, &[]))
+    }
+
+    pub fn managed(skills: Registry) -> Self {
         Self { skills }
     }
 
     /// 读取技能目录内的附带文件；拒绝绝对路径、`..` 与逃出目录的符号链接
     fn read_bundled(skill: &Skill, file: &str) -> std::result::Result<String, String> {
+        use std::io::Read;
         let relative = Path::new(file);
         let escapes = relative.is_absolute()
             || relative
@@ -183,6 +175,9 @@ impl SkillTool {
             .dir
             .canonicalize()
             .map_err(|e| format!("skill directory unavailable: {e}"))?;
+        if root != skill.dir {
+            return Err("skill directory changed, reload skills".into());
+        }
         let target = root
             .join(relative)
             .canonicalize()
@@ -190,11 +185,24 @@ impl SkillTool {
         if !target.starts_with(&root) {
             return Err(format!("'{file}' resolves outside the skill directory"));
         }
-        let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+        let meta = std::fs::metadata(&target).map_err(|_| "file unavailable")?;
+        if !meta.is_file() {
+            return Err("expected a regular supporting file".into());
+        }
+        let size = meta.len();
         if size > MAX_SKILL_FILE_BYTES {
             return Err(format!("'{file}' is too large ({size} bytes)"));
         }
-        std::fs::read_to_string(&target).map_err(|e| format!("cannot read '{file}': {e}"))
+        let mut content = String::new();
+        let n = std::fs::File::open(target)
+            .map_err(|_| "supporting file unavailable")?
+            .take(MAX_SKILL_FILE_BYTES + 1)
+            .read_to_string(&mut content)
+            .map_err(|_| "expected UTF-8 supporting file")?;
+        if n as u64 > MAX_SKILL_FILE_BYTES {
+            return Err("supporting file too large".into());
+        }
+        Ok(content)
     }
 }
 
@@ -220,33 +228,37 @@ impl AgentTool for SkillTool {
         })
     }
 
+    fn available(&self) -> bool {
+        self.skills.available()
+    }
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
-        let Some(name) = args["name"].as_str() else {
-            return Ok(ToolOutput::err("[Error] missing required argument 'name'"));
-        };
-        let Some(skill) = self.skills.iter().find(|s| s.name == name) else {
-            let available: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
-            return Ok(ToolOutput::err(format!(
-                "[Error] unknown skill '{name}'. Available: {}",
-                available.join(", ")
-            )));
-        };
+        Ok(self.skills.execute(
+            args["name"].as_str(),
+            args["file"].as_str().filter(|f| !f.is_empty()),
+        ))
+    }
+}
 
-        match args["file"].as_str().filter(|f| !f.is_empty()) {
-            Some(file) => Ok(match Self::read_bundled(skill, file) {
+impl SkillTool {
+    fn load(skill: &Skill, file: Option<&str>) -> ToolOutput {
+        match file {
+            Some(file) => match Self::read_bundled(skill, file) {
                 Ok(content) => ToolOutput::ok(content),
                 Err(e) => ToolOutput::err(format!("[Error] {e}")),
-            }),
+            },
             None => {
                 // 列出附带文件，模型才知道有什么可读
-                let mut extras: Vec<String> = std::fs::read_dir(&skill.dir)
+                let mut extras: Vec<String> = Some(&skill.dir)
+                    .filter(|p| p.canonicalize().is_ok_and(|v| v == skill.dir))
+                    .and_then(|dir| std::fs::read_dir(dir).ok())
                     .into_iter()
                     .flatten()
                     .flatten()
                     // 只列文件:目录经 'file' 参数读不出来,列了只会引来失败调用
                     .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
                     .map(|e| e.file_name().to_string_lossy().to_string())
-                    .filter(|f| f != "SKILL.md" && !f.starts_with('.'))
+                    .filter(|f| f != "SKILL.md" && !f.starts_with('.') && catalog::printable(f))
+                    .take(128)
                     .collect();
                 extras.sort();
                 let mut out = format!("# Skill: {}\n\n{}", skill.name, skill.body);
@@ -256,7 +268,7 @@ impl AgentTool for SkillTool {
                         extras.join(", ")
                     ));
                 }
-                Ok(ToolOutput::ok(out))
+                ToolOutput::ok(out)
             }
         }
     }
