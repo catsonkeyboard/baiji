@@ -27,6 +27,7 @@ fn parse_todo(args: &str) -> Option<Intervention> {
             let id = id.parse().ok()?;
             (!body.trim().is_empty()).then(|| Intervention::Edit(id, body.trim().into()))
         }
+        "next" => Some(Intervention::Next(rest.parse().ok()?)),
         "done" => Some(Intervention::Done(rest.parse().ok()?)),
         "remove" => Some(Intervention::Remove(rest.parse().ok()?)),
         _ => None,
@@ -34,6 +35,14 @@ fn parse_todo(args: &str) -> Option<Intervention> {
 }
 
 impl App {
+    pub(super) fn priority_scope(&self) -> Workflow {
+        if self.agent_running {
+            self.lifecycle.snapshot.clone()
+        } else {
+            self.session.workflow_snapshot()
+        }
+    }
+
     fn progress_text(&self) -> String {
         let words = self.strings.lang.lifecycle();
         let task = if self.agent_running || self.awaiting_plan {
@@ -128,6 +137,12 @@ impl App {
             return;
         }
         let items = self.todos.as_ref().map(|s| s.items()).unwrap_or_default();
+        if let Intervention::Next(id) = &action
+            && !self.priority_scope().can_prioritize(*id)
+        {
+            self.control_note(words.invalid.into());
+            return;
+        }
         if let Err(error) = action.validate(&items) {
             self.control_note(format!("{} · {error}", words.invalid));
             return;
@@ -151,6 +166,7 @@ impl App {
             action,
             Intervention::Add(_)
                 | Intervention::Edit(..)
+                | Intervention::Next(_)
                 | Intervention::Done(_)
                 | Intervention::Remove(_)
         );

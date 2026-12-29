@@ -34,6 +34,7 @@ pub enum TaskBlock {
     RunError,
     SpecChanged,
     MissingTodo,
+    UnresolvedEdits,
     Verification,
 }
 
@@ -100,6 +101,7 @@ pub struct TaskProgress {
     pub tokens: u64,
     pub estimated: bool,
     pub stagnant_runs: u32,
+    pub unresolved_edits: usize,
     pub blocker: Option<TaskBlock>,
     pub goal: Option<String>,
     pub spec: Option<String>,
@@ -107,11 +109,58 @@ pub struct TaskProgress {
     pub experts: bool,
     pub done: usize,
     pub total: usize,
+    /// Stable Todo ID, even when the approved task list is a subset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_id: Option<usize>,
     pub next: Option<String>,
     pub next_note: Option<String>,
     pub verification: Option<VerificationSummary>,
     pub paused: bool,
     pub can_continue: bool,
+}
+
+impl TaskProgress {
+    /// Evidence-based outcome, separate from the transport's completion.
+    /// Deliberately derived at read time so replay and live overlays agree.
+    pub fn assessment(&self) -> (&'static str, &'static str) {
+        use TaskBlock as B;
+        use TaskStatus as S;
+        use VerificationStatus as V;
+        match self.status {
+            S::Cancelled => ("cancelled", "none"),
+            S::Running | S::Verifying => ("in_progress", "wait"),
+            S::AwaitingApproval => ("awaiting_approval", "review"),
+            _ if matches!(self.blocker, Some(B::MissingTodo | B::SpecChanged)) => {
+                ("blocked", "review_spec")
+            }
+            _ if matches!(self.blocker, Some(B::Denied | B::Policy | B::Hook)) => {
+                ("blocked", "review_permissions")
+            }
+            _ if self.unresolved_edits > 0 => ("incomplete", "inspect_edits"),
+            _ if self.blocker == Some(B::Verification) => ("incomplete", "verify"),
+            _ if matches!(self.blocker, Some(B::RepeatedTools | B::NoProgress)) => {
+                ("blocked", "replan")
+            }
+            _ if matches!(self.blocker, Some(B::TokenLimit | B::TurnLimit)) => {
+                ("blocked", "review_budget")
+            }
+            S::Failed | S::Interrupted | S::Paused => ("incomplete", "inspect_checkpoint"),
+            S::Blocked => ("blocked", "review"),
+            S::Pending => ("incomplete", "continue"),
+            S::Completed
+                if self.done == self.total
+                    && self.verification.as_ref().is_some_and(|v| {
+                        v.status == V::Passed
+                            && v.planned > 0
+                            && v.passed == v.planned
+                    }) =>
+            {
+                ("verified", "none")
+            }
+            S::Completed => ("unverified", "verify"),
+            S::Idle => ("idle", "none"),
+        }
+    }
 }
 
 impl Workflow {
@@ -121,6 +170,23 @@ impl Workflow {
         } else {
             &self.verification_history
         }
+    }
+
+    /// A new task cannot inherit another task's result. Older logs only
+    /// stored the latest check, so retain that entry before replacing it.
+    pub(crate) fn retire_verification(&mut self) {
+        if let Some(previous) = self.verification.take()
+            && self.verification_history.is_empty()
+            && previous.status != VerificationStatus::Checking
+        {
+            self.verification_history.push(previous);
+        }
+    }
+
+    fn remember_check(&mut self, result: VerificationSummary) {
+        self.verification_history.push(result);
+        let trim = self.verification_history.len().saturating_sub(12);
+        self.verification_history.drain(..trim);
     }
 
     pub(crate) fn record(&self) -> Record {
@@ -146,6 +212,8 @@ impl Workflow {
             && check.status == VerificationStatus::Checking
         {
             check.status = VerificationStatus::Interrupted;
+            let interrupted = check.clone();
+            self.remember_check(interrupted);
         }
         // Historical goals and specifications remain inspectable without
         // becoming instructions for the user's next ordinary message.
@@ -155,24 +223,27 @@ impl Workflow {
             || todos.iter().any(|t| t.status != TodoStatus::Done);
     }
 
-    pub(crate) fn progress(&self, todos: &[TodoItem]) -> Option<TaskProgress> {
-        let phase = self.spec.as_ref().map(|s| s.phase);
-        let relevant = |item: &&TodoItem| match phase {
+    pub(crate) fn tracks_todo(&self, id: usize) -> bool {
+        match self.spec.as_ref().map(|s| s.phase) {
             None => true,
             Some(SpecPhase::Draft) => false,
-            Some(SpecPhase::Implement) => self.spec_tasks.contains(&item.id),
-        };
-        let total = todos.iter().filter(relevant).count();
-        let done = todos
+            Some(SpecPhase::Implement) => self.spec_tasks.contains(&id),
+        }
+    }
+
+    pub(crate) fn next_open<'a>(&self, todos: &'a [TodoItem]) -> Option<&'a TodoItem> {
+        todos
             .iter()
-            .filter(relevant)
-            .filter(|t| t.status == TodoStatus::Done)
-            .count();
-        let next = todos
-            .iter()
-            .filter(relevant)
-            .filter(|t| t.status != TodoStatus::Done)
-            .min_by_key(|t| t.status != TodoStatus::InProgress);
+            .filter(|t| self.tracks_todo(t.id) && t.status != TodoStatus::Done)
+            .min_by_key(|t| t.status != TodoStatus::InProgress)
+    }
+
+    pub(crate) fn progress(&self, todos: &[TodoItem]) -> Option<TaskProgress> {
+        let phase = self.spec.as_ref().map(|s| s.phase);
+        let tracked = todos.iter().filter(|item| self.tracks_todo(item.id));
+        let total = tracked.clone().count();
+        let done = tracked.filter(|t| t.status == TodoStatus::Done).count();
+        let next = self.next_open(todos);
         let mut status = self.status;
         let mut blocker = self.blocker;
         if status != TaskStatus::Cancelled
@@ -212,6 +283,7 @@ impl Workflow {
             tokens: self.tokens,
             estimated: self.estimated,
             stagnant_runs: self.stagnant_runs,
+            unresolved_edits: self.unresolved_edits.len(),
             blocker,
             goal: self.goal.clone(),
             spec: self.spec.as_ref().map(|s| s.slug.clone()),
@@ -219,6 +291,7 @@ impl Workflow {
             experts: self.experts,
             done,
             total,
+            next_id: next.map(|t| t.id),
             next: next.map(|t| t.content.clone()),
             next_note: next.and_then(|t| t.note.clone()),
             verification,
@@ -379,21 +452,41 @@ impl AgentHarness {
         Ok(())
     }
 
+    /// Built-in undo, redo and branch switching can change the checked files
+    /// without a model run. Keep the audit history, retire the current result.
+    pub fn invalidate_verification(&mut self) -> Result<()> {
+        if self.workflow.verification.is_none() {
+            return Ok(());
+        }
+        let mut next = self.workflow.clone();
+        next.retire_verification();
+        self.save_workflow(next, None)
+    }
+
     pub fn save_verification(&mut self, result: VerificationSummary) -> Result<()> {
         self.verification_lease()?.save_verification(result)
     }
 
     fn save_verification_locked(&mut self, result: VerificationSummary) -> Result<()> {
         let mut next = self.workflow.clone();
+        next.retire_verification();
         if matches!(next.status, TaskStatus::Paused | TaskStatus::Interrupted)
             && next.blocker == Some(TaskBlock::Verification)
             && result.status != VerificationStatus::Checking
         {
-            next.status = if result.status == VerificationStatus::Passed {
-                TaskStatus::Completed
-            } else {
-                TaskStatus::Blocked
+            next.status = match result.status {
+                VerificationStatus::Passed => TaskStatus::Completed,
+                VerificationStatus::Interrupted => TaskStatus::Interrupted,
+                _ => TaskStatus::Blocked,
             };
+            // Resume only the checks. Historical goals, specs and pending
+            // todos must stay dormant until explicitly continued.
+            next.paused = next.goal.is_some()
+                || next.spec.is_some()
+                || self
+                    .todos_snapshot()
+                    .iter()
+                    .any(|item| item.status != TodoStatus::Done);
         }
         if matches!(
             result.status,
@@ -410,9 +503,7 @@ impl AgentHarness {
             next.status = TaskStatus::Completed;
         }
         if result.status != VerificationStatus::Checking {
-            next.verification_history.push(result.clone());
-            let trim = next.verification_history.len().saturating_sub(12);
-            next.verification_history.drain(..trim);
+            next.remember_check(result.clone());
         }
         next.verification = Some(result);
         self.save_workflow_locked(next, None)
@@ -454,8 +545,14 @@ impl AgentHarness {
             .store
             .lock(&self.session.meta.id, Some(self.log_revision))?;
         self.workflow.paused = false;
+        self.workflow.resuming = true;
         self.workflow.status = TaskStatus::Pending;
         self.workflow.blocker = None;
+        if info.unresolved_edits > 0 {
+            return Ok(
+                "Continue the saved task from the last durable progress. Some requested file edits failed. Inspect the failed targets and actual files before correcting only the remaining changes. Preserve unrelated edits, request fresh approvals and verify the result. Never replay the whole batch blindly.",
+            );
+        }
         Ok(
             "Continue the saved task from the last durable progress. Inspect existing work and any interrupted tool effects first. Do not repeat completed actions or assume prior approvals. Only address the outstanding work.",
         )
@@ -500,6 +597,9 @@ impl AgentHarness {
                 TaskStatus::Blocked
             }
         } else if denied.is_some() {
+            TaskStatus::Blocked
+        } else if !next.unresolved_edits.is_empty() {
+            next.blocker = Some(TaskBlock::UnresolvedEdits);
             TaskStatus::Blocked
         } else if next
             .spec
@@ -569,6 +669,113 @@ mod tests {
         h
     }
 
+    fn check(status: VerificationStatus) -> VerificationSummary {
+        VerificationSummary {
+            status,
+            passed: usize::from(status == VerificationStatus::Passed),
+            planned: 1,
+            files: 1,
+            lines: None,
+            failure: None,
+            duration_ms: 12,
+            plan_id: Some(7),
+        }
+    }
+
+    #[test]
+    fn quality_requires_a_complete_task_and_nonempty_successful_checks() {
+        let mut workflow = Workflow {
+            status: TaskStatus::Completed,
+            turns: 1,
+            ..Default::default()
+        };
+        let assess = |w: &Workflow| w.progress(&[]).unwrap().assessment();
+        assert_eq!(assess(&workflow), ("unverified", "verify"));
+        for (passed, planned) in [(0, 0), (1, 2), (2, 1)] {
+            workflow.verification = Some(VerificationSummary {
+                passed,
+                planned,
+                ..check(VerificationStatus::Passed)
+            });
+            assert_eq!(assess(&workflow), ("unverified", "verify"));
+        }
+        workflow.verification = Some(check(VerificationStatus::Passed));
+        assert_eq!(assess(&workflow), ("verified", "none"));
+        let open = TodoItem {
+            id: 2,
+            content: "Review tests".into(),
+            status: TodoStatus::Pending,
+            note: None,
+        };
+        assert_eq!(
+            workflow.progress(&[open]).unwrap().assessment(),
+            ("incomplete", "continue")
+        );
+        workflow.status = TaskStatus::Blocked;
+        workflow.blocker = Some(TaskBlock::NoProgress);
+        assert_eq!(assess(&workflow), ("blocked", "replan"));
+        workflow.unresolved_edits.insert("key".into());
+        assert_eq!(assess(&workflow), ("incomplete", "inspect_edits"));
+        workflow.blocker = Some(TaskBlock::Denied);
+        assert_eq!(assess(&workflow), ("blocked", "review_permissions"));
+    }
+
+    #[test]
+    fn legacy_check_is_retained_only_as_history_on_task_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = open(tmp.path(), None);
+        let id = h.session.meta.id.clone();
+        let old = check(VerificationStatus::Passed);
+        h.workflow.verification = Some(old.clone());
+        h.intervene(crate::Intervention::Add("next".into()), false)
+            .unwrap();
+        let restored = open(tmp.path(), Some(&id));
+        assert_eq!(restored.workflow.verification_history(), &[old]);
+        assert!(restored.task_progress().unwrap().verification.is_none());
+    }
+
+    #[test]
+    fn check_restart_releases_the_pause_without_reactivating_an_old_goal() {
+        for goal in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut h = open(tmp.path(), None);
+            if goal {
+                h.goal_set("DormantGoal").unwrap();
+            }
+            h.intervene(crate::Intervention::PauseVerification, true)
+                .unwrap();
+            h.save_verification(check(VerificationStatus::Checking))
+                .unwrap();
+            h.save_verification(check(VerificationStatus::Passed))
+                .unwrap();
+            assert_eq!(h.workflow.status, TaskStatus::Completed);
+            assert_eq!(h.workflow.paused, goal);
+            assert!(!h.system_prompt().contains("DormantGoal"));
+            assert_eq!(h.may_auto_continue(), !goal);
+        }
+    }
+
+    #[test]
+    fn a_crashed_check_supersedes_previous_success_even_after_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = open(tmp.path(), None);
+        let id = h.session.meta.id.clone();
+        h.save_verification(check(VerificationStatus::Passed))
+            .unwrap();
+        h.save_verification(check(VerificationStatus::Checking))
+            .unwrap();
+        let mut restored = open(tmp.path(), Some(&id));
+        let past = restored.workflow.verification_history();
+        assert_eq!(past.len(), 2);
+        assert_eq!(past.last().unwrap().status, VerificationStatus::Interrupted);
+        assert!(restored.continue_task().is_err());
+        restored
+            .save_verification(check(VerificationStatus::Passed))
+            .unwrap();
+        let reopened = open(tmp.path(), Some(&id));
+        assert_eq!(reopened.workflow.verification_history().len(), 3);
+    }
+
     #[test]
     fn restored_workflows_are_dormant_until_user_continues_and_off_is_durable() {
         let tmp = tempfile::tempdir().unwrap();
@@ -608,7 +815,15 @@ mod tests {
         let path = h.spec_start("review", "Review OAuth").unwrap();
         fs::write(&path, "- [ ] A\n- [ ] B\n").unwrap();
         h.spec_approve().unwrap();
+        assert!(h.system_prompt().contains("focus on todo #2 first"));
+        assert!(!h.system_prompt().contains("1. unrelated"));
+        assert_eq!(todos.items().len(), 3);
+        h.set_plan_mode(true);
+        assert!(!h.system_prompt().contains("focus on todo"));
+        h.set_plan_mode(false);
         todos.update(2, Some(TodoStatus::Done), None, None).unwrap();
+        assert!(h.system_prompt().contains("focus on todo #3 first"));
+        assert_eq!(h.task_progress().unwrap().next_id, Some(3));
         todos
             .update(
                 3,

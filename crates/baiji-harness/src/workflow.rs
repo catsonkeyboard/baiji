@@ -23,6 +23,11 @@ pub struct Workflow {
     pub(crate) tokens: u64,
     pub(crate) estimated: bool,
     pub(crate) stagnant_runs: u32,
+    /// Fingerprints of requested targets, never paths, arguments or diagnostics.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) unresolved_edits: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) resuming: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) blocker: Option<crate::TaskBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,6 +208,7 @@ impl AgentHarness {
         if next.status == TaskStatus::Cancelled {
             next.goal = None;
         }
+        next.unresolved_edits.clear();
         next.spec = Some(ActiveSpec {
             slug: slug.into(),
             phase: SpecPhase::Draft,
@@ -213,7 +219,7 @@ impl AgentHarness {
         next.status = TaskStatus::Pending;
         next.blocker = None;
         next.paused = false;
-        next.verification = None;
+        next.retire_verification();
         self.save_workflow(next, None)?;
         Ok(path)
     }
@@ -311,7 +317,7 @@ impl AgentHarness {
         next.last_todo_id = last_id;
         next.status = TaskStatus::Pending;
         next.paused = false;
-        next.verification = None;
+        next.retire_verification();
         next.blocker = None;
         self.save_workflow(next, Some(items))?;
         Ok(SpecApproval::Approved(slug))
@@ -378,10 +384,11 @@ impl AgentHarness {
             next.spec = None;
             next.spec_tasks.clear();
         }
+        next.unresolved_edits.clear();
         next.goal = Some(objective.to_owned());
         next.status = TaskStatus::Pending;
         next.paused = false;
-        next.verification = None;
+        next.retire_verification();
         next.blocker = None;
         self.save_workflow(next, None)
     }
@@ -474,7 +481,8 @@ impl AgentHarness {
         if let Some(goal) = &self.workflow.goal {
             prompt.push_str(&format!(
                 "\n\n## Goal\nDrive autonomously toward this objective: {}. First break it \
-                 into a todo list (definition of done as the last item), then execute items one \
+                 into a todo list (use todo action=plan for new work with ordered steps and a final check). \
+                 If a plan already exists, inspect its progress and continue the next open step. Execute items one \
                  by one, marking them done as you go. The run chain continues automatically \
                  until every todo is done — do not stop to ask unless truly blocked. Stay \
                  faithful to the objective: do not swap in a narrower or easier-to-test solution. \

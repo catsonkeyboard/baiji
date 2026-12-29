@@ -83,7 +83,10 @@ impl Lang {
             S::Blocked => text("Blocked", "受阻"),
             S::Interrupted => text("Interrupted", "已中断"),
             S::Failed => text("Failed", "失败"),
-            S::Completed => text("Completed", "已完成"),
+            S::Completed if task.assessment().0 == "verified" => {
+                text("Completed · verified", "已完成 · 验证通过")
+            }
+            S::Completed => text("Completed · unverified", "已完成 · 尚未验证"),
         };
         let mut parts = vec![format!("{} · {label}", text("Task", "任务"))];
         let short = |v: &str| crate::markdown::sanitize(&v.chars().take(180).collect::<String>());
@@ -110,18 +113,20 @@ impl Lang {
             ));
         }
         if let Some(next) = &task.next {
-            parts.push(format!("{}  {}", text("Next", "下一项"), short(next)));
+            let id = task.next_id.map(|n| format!(" #{n}")).unwrap_or_default();
+            parts.push(format!("{}{id}  {}", text("Next", "下一项"), short(next)));
         }
         if let Some(note) = &task.next_note {
             parts.push(format!("{}  {}", text("Note", "备注"), short(note)));
         }
         if task.turns > 0 || task.tokens > 0 {
             parts.push(format!(
-                "{} {} · {}{} tokens",
+                "{} {} · {}{} {}",
                 text("Turns", "轮次"),
                 task.turns,
                 if task.estimated { "~" } else { "" },
-                task.tokens
+                task.tokens,
+                text("tokens", "Token")
             ));
         }
         if task.stagnant_runs > 0 {
@@ -152,10 +157,20 @@ impl Lang {
                         "规格文件缺失或变化，请先用 /spec show 复核，再用 /spec approve 批准。",
                     ),
                     B::MissingTodo => text("Spec task IDs are missing", "规格关联的待办已缺失"),
+                    B::UnresolvedEdits => {
+                        text("File changes still need correction", "文件修改尚未修正")
+                    }
                     B::Verification => text("Review /verify last", "请查看 /verify last"),
                 }
                 .into(),
             );
+        }
+        if task.unresolved_edits > 0 {
+            parts.push(format!(
+                "{}  {}",
+                text("Unresolved file edits", "未修正文件数"),
+                task.unresolved_edits
+            ));
         }
         if let Some(v) = &task.verification {
             parts.push(self.saved_check(v));
@@ -300,7 +315,7 @@ impl Lang {
                 run_limit: "Run turn limit",
                 chain_limit: "Continuation cap",
                 waiting: "Stopping current work… waiting for the checkpoint.",
-                todo_usage: "/todo add <text> · edit <id> <text> · done <id> · remove <id>",
+                todo_usage: "/todo add <text> · edit <id> <text> · next <id> · done <id> · remove <id>",
                 usage: "/progress · /pause · /stop · /todo",
                 invalid: "Task change rejected",
                 retained: "Unsent instructions moved back to the draft.",
@@ -312,7 +327,7 @@ impl Lang {
                 run_limit: "单次轮次上限",
                 chain_limit: "接力轮次上限",
                 waiting: "正在停止当前操作，等待进度保存。",
-                todo_usage: "/todo add <内容> · edit <编号> <内容> · done <编号> · remove <编号>",
+                todo_usage: "/todo add <内容> · edit <编号> <内容> · next <编号> · done <编号> · remove <编号>",
                 usage: "/progress · /pause · /stop · /todo",
                 invalid: "任务调整失败",
                 retained: "未发送的补充指令已放回草稿。",

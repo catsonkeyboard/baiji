@@ -151,6 +151,7 @@ impl AgentHarness {
         steering: &SteeringQueue,
         options: RunOptions<'_>,
     ) -> Result<String> {
+        self.last_unresolved_edits = 0;
         let run_span =
             baiji_telemetry::TraceSpan::start(self.telemetry.as_ref(), "harness.run", || {
                 baiji_telemetry::attrs(&[
@@ -262,8 +263,16 @@ impl AgentHarness {
         let followup = options.task.is_some_and(|meter| meter.usage().turns > 0);
         let before = if followup {
             self.todos_snapshot()
+                .into_iter()
+                .map(|t| (t.id, t.status))
+                .collect::<std::collections::HashMap<_, _>>()
         } else {
-            Vec::new()
+            Default::default()
+        };
+        let initial_revision = if followup {
+            self.change_revision.as_ref().and_then(|read| read())
+        } else {
+            None
         };
         if !self.workflow.paused
             && let Some(meter) = options.task
@@ -283,6 +292,11 @@ impl AgentHarness {
         }
         let checkpoint = self.session.messages.len();
 
+        if let Some(store) = &self.todos {
+            store.lock_planning(
+                self.workflow.paused || self.workflow.spec.is_some() || self.plan_mode(),
+            );
+        }
         let prompt = self.system_prompt();
         let runtime_cancel = cancel.child_token();
         let sink = run_events::RunEvents {
@@ -291,7 +305,10 @@ impl AgentHarness {
             store: &self.store,
             session_id: &self.session.meta.id,
             todos: self.todos.as_deref(),
-            progress: Default::default(),
+            root: self.workdir.as_deref(),
+            revision: self.change_revision.as_deref(),
+            workflow: &self.workflow,
+            progress: std::sync::Mutex::new(run_events::RunProgress::for_workflow(&self.workflow)),
         };
         let answer = self
             .runtime
@@ -304,7 +321,11 @@ impl AgentHarness {
                 options,
             )
             .await;
-        let progress = sink.progress.into_inner().unwrap();
+        let mut progress = sink.progress.into_inner().unwrap();
+        self.last_unresolved_edits = progress.unresolved.len();
+        if self.workflow.status == crate::TaskStatus::Running {
+            self.workflow.unresolved_edits = std::mem::take(&mut progress.unresolved);
+        }
         let interrupted = progress.interrupted;
         let denied = progress.denied;
         let wrote = progress.wrote;
@@ -321,17 +342,22 @@ impl AgentHarness {
                 && denied.is_none()
                 && self.has_continuation_work()
             {
-                let advanced = wrote
+                let changed = wrote
+                    && initial_revision.is_none_or(|old| {
+                        self.change_revision
+                            .as_ref()
+                            .and_then(|read| read())
+                            .is_some_and(|new| new != old)
+                    });
+                let advanced = changed
                     || self.todos_snapshot().iter().any(|item| {
-                        item.status != crate::TodoStatus::Pending
-                            && before
-                                .iter()
-                                .find(|old| old.id == item.id)
-                                .is_none_or(|old| {
-                                    old.status == crate::TodoStatus::Pending
-                                        || (old.status != crate::TodoStatus::Done
-                                            && item.status == crate::TodoStatus::Done)
-                                })
+                        self.workflow.tracks_todo(item.id)
+                            && item.status != crate::TodoStatus::Pending
+                            && before.get(&item.id).is_none_or(|old| {
+                                *old == crate::TodoStatus::Pending
+                                    || (*old != crate::TodoStatus::Done
+                                        && item.status == crate::TodoStatus::Done)
+                            })
                     });
                 if meter.observe_followup(advanced) {
                     answer =
@@ -373,8 +399,14 @@ impl AgentHarness {
         }
         let mut next = self.workflow.clone();
         if !next.paused {
+            if !std::mem::take(&mut next.resuming) {
+                next.unresolved_edits.clear();
+            }
             next.status = crate::TaskStatus::Running;
             next.blocker = None;
+        }
+        if !next.paused || next.verification.is_some() {
+            next.retire_verification();
             records.push(next.record());
         }
         self.store.append_batch(&self.session.meta.id, &records)?;
@@ -419,6 +451,7 @@ impl AgentHarness {
             &anchored_policy,
         );
         if stubbed > 0 {
+            self.runtime.context_saved(stub_saved);
             info!(
                 "stubbed {stubbed} old tool result(s), ~{stub_saved} tokens saved (reversible via expand)"
             );

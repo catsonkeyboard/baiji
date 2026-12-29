@@ -51,6 +51,7 @@ impl SummaryPlan {
         &self,
         messages: &[Message],
         provider: Option<&dyn baiji_ai::Provider>,
+        sink: Option<&dyn baiji_agent::usage::UsageSink>,
     ) -> String {
         let older = &messages[..self.cutoff];
         let generated = match provider {
@@ -60,7 +61,24 @@ impl SummaryPlan {
                     Message::user(transcript(older, self.transcript)),
                 ])
                 .with_max_tokens(self.output.min(1024) as u32);
-                match provider.chat(request).await {
+                let input = estimate_tokens(&request.messages);
+                let reply = provider.chat(request).await;
+                if let (Ok(r), Some(sink)) = (&reply, sink) {
+                    let usage = baiji_agent::TaskUsage::completion(
+                        r.usage,
+                        input,
+                        &r.content,
+                        r.tool_calls.as_deref(),
+                        &[],
+                    );
+                    baiji_agent::usage::report(
+                        sink,
+                        baiji_agent::usage::Source::Summary,
+                        provider,
+                        baiji_agent::usage::Sample::Completion(usage),
+                    );
+                }
+                match reply {
                     Ok(response) if !response.content.trim().is_empty() => Some(response.content),
                     Ok(_) => {
                         tracing::warn!("LLM compaction returned empty summary, falling back");
@@ -96,7 +114,7 @@ pub async fn compact_with_llm(
     policy: &CompactionPolicy,
 ) -> Option<String> {
     let plan = SummaryPlan::over_budget(messages, policy)?;
-    let summary = plan.summarize(messages, Some(provider)).await;
+    let summary = plan.summarize(messages, Some(provider), None).await;
     Some(rebuild(messages, plan.cutoff, summary))
 }
 
@@ -110,7 +128,10 @@ impl crate::AgentHarness {
         let provider = self
             .llm_compaction
             .then(|| self.runtime.model_handle().summary_provider());
-        let content = plan.summarize(messages, provider.as_deref()).await;
+        let before = estimate_tokens(messages);
+        let content = plan
+            .summarize(messages, provider.as_deref(), self.runtime.usage_sink())
+            .await;
         let record = crate::Record::Summary {
             content: content.clone(),
             kept_messages: Some(messages.len() - plan.cutoff),
@@ -118,11 +139,10 @@ impl crate::AgentHarness {
         self.store.append_locked(&self.session.meta.id, &record)?;
         self.last_context_tokens = None;
         self.invalidate_usage_anchor();
-        Ok(Some(rebuild(
-            &mut self.session.messages,
-            plan.cutoff,
-            content,
-        )))
+        let summary = rebuild(&mut self.session.messages, plan.cutoff, content);
+        self.runtime
+            .context_saved(before.saturating_sub(estimate_tokens(&self.session.messages)));
+        Ok(Some(summary))
     }
 }
 

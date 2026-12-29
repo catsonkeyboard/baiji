@@ -1,7 +1,7 @@
 //! 会话级任务清单（todo）——长程任务的状态外置
 //!
 //! 计划只活在对话流里会被压缩摘要丢掉；本模块把任务清单外置到稳定结构：
-//! - `TodoTool` 供 LLM 增删改查（add / update / list / clear）
+//! - `TodoTool` 供 LLM 增删改查（plan / replan / add / update / list / clear）
 //! - 当前清单渲染进**系统提示**（`## Task list` 段）——系统提示永不参与压缩，
 //!   这是"目标外置"的关键性质；resume 会话后自动恢复定位
 //! - 每次变更由 harness 在 run 结束时落盘（`Record::Todo`，重放取最后状态）
@@ -59,11 +59,130 @@ pub struct TodoStore {
     items: Mutex<Vec<TodoItem>>,
     dirty: AtomicBool,
     last_id: AtomicUsize,
+    plan_locked: AtomicBool,
 }
 
 impl TodoStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // Saved or approved work retains its own scope. The harness sets this
+    // at the start of each run, including after a switch or explicit resume.
+    pub(crate) fn lock_planning(&self, locked: bool) {
+        self.plan_locked.store(locked, Ordering::Relaxed);
+    }
+
+    /// Validate the whole ordered plan before reserving any IDs. Repeating
+    /// it after a retry preserves progress, notes and unrelated work.
+    fn merge_plan(&self, args: &serde_json::Value) -> Result<Vec<TodoItem>, &'static str> {
+        if self.plan_locked.load(Ordering::Relaxed) {
+            return Err(
+                "Planning is unavailable during read-only planning, a spec or paused work. Review the current task list.",
+            );
+        }
+        let steps = args["steps"]
+            .as_array()
+            .filter(|s| (1..=12).contains(&s.len()))
+            .ok_or("plan requires 1-12 ordered steps")?;
+        let mut labels = Vec::new();
+        for value in steps.iter().chain(std::iter::once(&args["check"])) {
+            let text = value
+                .as_str()
+                .map(str::trim)
+                .filter(|v| {
+                    !v.is_empty() && v.chars().count() <= 240 && !v.chars().any(char::is_control)
+                })
+                .ok_or("each step and the final check must be a single line of 1-240 characters")?;
+            if labels.contains(&text) {
+                return Err("steps and the final check must be distinct");
+            }
+            labels.push(text);
+        }
+        let mut items = self.items.lock().unwrap();
+        let mut id = self.last_id();
+        let mut added = Vec::new();
+        let mut planned = Vec::new();
+        for text in labels {
+            if let Some(existing) = items.iter().find(|t| t.content.trim() == text) {
+                planned.push(existing.clone());
+            } else {
+                id = id.checked_add(1).ok_or("todo ID overflow")?;
+                let item = TodoItem {
+                    id,
+                    content: text.to_owned(),
+                    status: TodoStatus::Pending,
+                    note: None,
+                };
+                planned.push(item.clone());
+                added.push(item);
+            }
+        }
+        if !added.is_empty() {
+            items.extend(added);
+            self.last_id.store(id, Ordering::Relaxed);
+            self.mark_dirty();
+        }
+        Ok(planned)
+    }
+
+    /// Check the full open ID set under the same lock as publication. A stale
+    /// proposal must not drop a new task, reopen completed work or change notes.
+    fn replan(&self, args: &serde_json::Value) -> Result<String, &'static str> {
+        if self.plan_locked.load(Ordering::Relaxed) {
+            return Err("Cannot replan a paused task, a spec or read-only planning session");
+        }
+        let reason = args["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty() && s.chars().count() <= 240 && !s.chars().any(char::is_control)
+            })
+            .ok_or("Provide a short reason for changing the execution order")?;
+        let order = args["order"]
+            .as_array()
+            .filter(|ids| !ids.is_empty())
+            .ok_or("Provide all open task IDs in execution order")?;
+        let mut items = self.items.lock().unwrap();
+        let mut open = items
+            .iter()
+            .filter(|t| t.status != TodoStatus::Done)
+            .map(|t| (t.id, t))
+            .collect::<std::collections::HashMap<_, _>>();
+        let stale = "Open tasks changed or IDs are invalid. List tasks and include every open ID exactly once.";
+        if order.len() != open.len() {
+            return Err(stale);
+        }
+        let mut ordered = Vec::with_capacity(open.len());
+        for value in order {
+            let id = value
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or(stale)?;
+            ordered.push(open.remove(&id).ok_or(stale)?.clone());
+        }
+        let next = ordered[0].id;
+        let mut changed = false;
+        for (i, (slot, mut replacement)) in items
+            .iter_mut()
+            .filter(|t| t.status != TodoStatus::Done)
+            .zip(ordered)
+            .enumerate()
+        {
+            // A postponed task stays open. Reordering alone is not progress.
+            if i > 0 {
+                replacement.status = TodoStatus::Pending;
+            }
+            changed |= slot.id != replacement.id || slot.status != replacement.status;
+            *slot = replacement;
+        }
+        if changed {
+            self.mark_dirty();
+        }
+        Ok(format!(
+            "Next task #{next}. Reason: {reason}\n{}",
+            todo_section(&items).unwrap_or_default()
+        ))
     }
 
     /// 当前清单快照
@@ -209,7 +328,13 @@ impl baiji_agent::AgentTool for TodoTool {
 
     fn description(&self) -> &str {
         "Manage the session task list — the plan lives OUTSIDE the conversation and is \
-         never lost to context compaction. Actions: 'add' (content), 'update' (id + \
+         never lost to context compaction. Use 'plan' once for a new complex task with ordered steps \
+         and a separate final check. Each entry in steps creates one todo. The check creates \
+         one additional todo automatically. For N changes plus acceptance, supply exactly N steps. \
+         Never repeat the acceptance work in steps. Exact task names keep their existing status. \
+         When a new dependency or failure changes the order, use 'replan' with all open IDs \
+         in order and a short reason. Preserve the acceptance check as the last step. \
+         Other actions: 'add' (content), 'update' (id + \
          status: pending/in_progress/done, optional content/note), 'list', 'clear'. \
          Workflow: before a multi-step task, add the steps; mark one in_progress when \
          you start it and done when finished — the current list is always visible to \
@@ -220,7 +345,11 @@ impl baiji_agent::AgentTool for TodoTool {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["add", "update", "list", "clear"]},
+                "action": {"type": "string", "enum": ["plan", "replan", "add", "update", "list", "clear"]},
+                "order": {"type":"array","items":{"type":"integer"},"description":"replan: every open ID once, next task first"},
+                "reason": {"type":"string","description":"replan: evidence or dependency that changed the order"},
+                "steps": {"type":"array","items":{"type":"string"},"description":"plan: 1-12 implementation steps in dependency order, excluding the final check. Max 240 characters each"},
+                "check": {"type":"string","description":"plan: one separate final acceptance task or command, appended after steps. Max 240 characters"},
                 "content": {"type": "string", "description": "Task text (action=add)"},
                 "id": {"type": "integer", "description": "Task id to modify (action=update)"},
                 "status": {"type": "string", "enum": ["pending", "in_progress", "done"]},
@@ -237,6 +366,17 @@ impl baiji_agent::AgentTool for TodoTool {
             todo_section(items).unwrap_or_else(|| "(task list is empty)".to_string())
         };
         match action {
+            "replan" => Ok(match self.store.replan(&args) {
+                Ok(summary) => ToolOutput::ok(summary),
+                Err(error) => ToolOutput::err(format!("[Invalid plan] {error}")),
+            }),
+            "plan" => Ok(match self.store.merge_plan(&args) {
+                Ok(items) => ToolOutput::ok(format!(
+                    "Plan saved. The last item is the acceptance check.\n{}",
+                    render(&items)
+                )),
+                Err(reason) => ToolOutput::err(format!("[Invalid plan] {reason}")),
+            }),
             "add" => {
                 let Some(content) = args["content"]
                     .as_str()
@@ -303,7 +443,7 @@ impl baiji_agent::AgentTool for TodoTool {
                 )))
             }
             other => Ok(ToolOutput::err(format!(
-                "[Error] unknown action '{other}' (add/update/list/clear)"
+                "[Error] unknown action '{other}' (plan/replan/add/update/list/clear)"
             ))),
         }
     }
@@ -321,6 +461,90 @@ mod tests {
             store.update(item.id, Some(*status), None, None).unwrap();
         }
         store
+    }
+
+    #[test]
+    fn replanning_preserves_completed_positions_and_refuses_a_stale_order() {
+        use serde_json::json;
+        let store = store_with(&[
+            ("old", TodoStatus::InProgress),
+            ("keep", TodoStatus::Done),
+            ("dependency", TodoStatus::Pending),
+            ("check", TodoStatus::Pending),
+        ]);
+        store
+            .update(1, None, None, Some(Some("preserve evidence".into())))
+            .unwrap();
+        let proposal = json!({"order":[3,1,4],"reason":"dependency must land first"});
+        store.replan(&proposal).unwrap();
+        let now = store.items();
+        assert_eq!(now.iter().map(|i| i.id).collect::<Vec<_>>(), [3, 2, 1, 4]);
+        assert_eq!(now[1].status, TodoStatus::Done);
+        assert_eq!(now[2].note.as_deref(), Some("preserve evidence"));
+        assert_eq!(now[2].status, TodoStatus::Pending);
+        assert!(store.take_dirty());
+        store.replan(&proposal).unwrap();
+        assert!(!store.take_dirty());
+        for invalid in [
+            json!([3, 1, 1]),
+            json!([3, 2, 4]),
+            json!([4, 3]),
+            json!([1, 0, 3]),
+        ] {
+            assert!(
+                store
+                    .replan(&json!({"order":invalid,"reason":"test"}))
+                    .is_err()
+            );
+        }
+        assert!(!store.take_dirty());
+        store.add("new".to_string());
+        assert!(store.replan(&proposal).is_err());
+        store.lock_planning(true);
+        assert!(
+            store
+                .replan(&json!({"order":[3,1,4,5],"reason":"test"}))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn plans_are_atomic_retryable_and_preserve_existing_evidence() {
+        use serde_json::json;
+        let store = store_with(&[("existing", TodoStatus::Done)]);
+        store
+            .update(1, None, None, Some(Some("evidence".into())))
+            .unwrap();
+        let tool = TodoTool::new(store.clone());
+        let plan =
+            json!({"action":"plan","steps":[" existing ","change callers"],"check":"run tests"});
+        assert!(!tool.execute(plan.clone()).await.unwrap().is_error);
+        assert!(store.take_dirty());
+        assert!(!tool.execute(plan).await.unwrap().is_error);
+        assert!(!store.take_dirty());
+        let items = store.items();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].note.as_deref(), Some("evidence"));
+        assert_eq!(items[0].status, TodoStatus::Done);
+        assert_eq!((items[1].id, items[2].id), (2, 3));
+        assert_eq!(items[2].content, "run tests");
+        for bad in [
+            json!({"action":"plan","steps":["new"]}),
+            json!({"action":"plan","steps":["new","new"],"check":"verify"}),
+            json!({"action":"plan","steps":["new",""],"check":"verify"}),
+            json!({"action":"plan","steps":["new"],"check":"new"}),
+        ] {
+            assert!(tool.execute(bad).await.unwrap().is_error);
+        }
+        store.lock_planning(true);
+        assert!(
+            tool.execute(json!({"action":"plan","steps":["new"],"check":"verify"}))
+                .await
+                .unwrap()
+                .is_error
+        );
+        assert_eq!(store.last_id(), 3);
+        assert!(!store.take_dirty());
     }
 
     #[test]

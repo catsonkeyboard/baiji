@@ -12,12 +12,19 @@ pub enum Intervention {
     Add(String),
     Edit(usize, String),
     Done(usize),
+    Next(usize),
     Remove(usize),
 }
 
 impl Intervention {
     pub fn validate(&self, items: &[TodoItem]) -> Result<()> {
         match self {
+            Self::Next(id) => ensure!(
+                items
+                    .iter()
+                    .any(|t| t.id == *id && t.status != TodoStatus::Done),
+                "choose an open todo ID"
+            ),
             Self::Edit(id, _) | Self::Done(id) | Self::Remove(id) => {
                 ensure!(
                     items.iter().any(|item| item.id == *id),
@@ -40,6 +47,10 @@ impl Intervention {
 }
 
 impl Workflow {
+    pub fn can_prioritize(&self, id: usize) -> bool {
+        self.status != TaskStatus::Cancelled && self.tracks_todo(id)
+    }
+
     pub fn live_progress(
         &self,
         todos: &[TodoItem],
@@ -50,6 +61,7 @@ impl Workflow {
         current.status = status;
         current.paused = false;
         current.blocker = None;
+        current.verification = None;
         current.update_usage(usage);
         let mut view = current
             .progress(todos)
@@ -131,6 +143,28 @@ impl AgentHarness {
                 items.iter_mut().find(|t| t.id == id).unwrap().content = text.trim().to_owned();
                 changed = true;
             }
+            Next(id) => {
+                ensure!(next.can_prioritize(id), "not an active task");
+                let positions: Vec<_> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        (t.status != TodoStatus::Done && next.tracks_todo(t.id)).then_some(i)
+                    })
+                    .collect();
+                let to = positions
+                    .iter()
+                    .position(|&i| items[i].id == id)
+                    .expect("validated todo");
+                for i in (1..=to).rev() {
+                    items.swap(positions[i - 1], positions[i]);
+                }
+                for &i in positions.iter().skip(1) {
+                    items[i].status = TodoStatus::Pending;
+                }
+                changed = true;
+                pause = true;
+            }
             Done(id) => {
                 items.iter_mut().find(|t| t.id == id).unwrap().status = TodoStatus::Done;
                 changed = true;
@@ -142,7 +176,7 @@ impl AgentHarness {
                 changed = true;
             }
         }
-        next.verification = None;
+        next.retire_verification();
         if !cancelled {
             next.paused = pause;
             next.blocker = None;
@@ -155,6 +189,9 @@ impl AgentHarness {
                 .is_some_and(|s| s.phase == SpecPhase::Draft)
             {
                 TaskStatus::AwaitingApproval
+            } else if !next.unresolved_edits.is_empty() {
+                next.blocker = Some(crate::TaskBlock::UnresolvedEdits);
+                TaskStatus::Blocked
             } else if !open && changed && !running {
                 TaskStatus::Completed
             } else if pause {
@@ -192,6 +229,29 @@ mod tests {
         h.set_todos(Arc::new(TodoStore::new()));
         h.set_workdir(tmp.path());
         h
+    }
+
+    #[test]
+    fn manual_priority_is_durable_and_does_not_reopen_completed_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = harness(&dir);
+        h.intervene(Add("first".into()), false).unwrap();
+        h.intervene(Add("finished".into()), false).unwrap();
+        h.intervene(Add("dependency".into()), false).unwrap();
+        h.intervene(Done(2), false).unwrap();
+        assert!(h.intervene(Next(2), false).is_err());
+        h.intervene(Next(3), false).unwrap();
+        let progress = h
+            .session_library()
+            .summary(&h.session().meta.id)
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(
+            (progress.next_id, progress.done, progress.paused),
+            (Some(3), 1, true)
+        );
+        assert_eq!(progress.assessment(), ("incomplete", "inspect_checkpoint"));
     }
 
     #[test]

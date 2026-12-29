@@ -392,6 +392,8 @@ pub(crate) async fn assemble(
 
     // 任务清单（与已注册的 TodoTool 共享存储）
     harness.set_todos(todo_store);
+    let journal = agent_env.change_history();
+    harness.set_change_revision(move || journal.task_revision());
     harness.set_session_cursor(session_cursor);
 
     // 子代理角色（与已注册的 task 工具共享注册表：分发 + 系统提示段）

@@ -79,6 +79,7 @@ pub struct RunSummary {
     pub turns: u32,
     pub denied_tools: usize,
     pub denied_by_user: usize,
+    pub unresolved_edits: usize,
 }
 
 impl RunSummary {
@@ -169,6 +170,7 @@ impl SessionManager {
             .harness
             .try_lock()
             .map_err(|_| anyhow::anyhow!("session is busy"))?;
+        let mut unresolved_edits = 0;
         let (answer, cancelled) = match request.into() {
             SessionAction::Conversation(request) => {
                 if !control.followup {
@@ -211,6 +213,7 @@ impl SessionManager {
                         },
                     )
                     .await?;
+                unresolved_edits = runner.last_unresolved_edits();
                 (answer, false)
             }
             SessionAction::ExternalAgent { name, prompt } => {
@@ -224,6 +227,7 @@ impl SessionManager {
         drop(h);
         let (mut summary, _) = events.state.into_inner().unwrap();
         summary.answer = answer;
+        summary.unresolved_edits = unresolved_edits;
         summary.cancelled |= cancelled;
         Ok(summary)
     }

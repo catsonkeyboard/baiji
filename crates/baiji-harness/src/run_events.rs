@@ -3,7 +3,12 @@ use crate::TodoStore;
 use crate::{JsonlStore, Record};
 use baiji_agent::EventSink;
 use baiji_agent::{AgentEvent, estimate_text_tokens};
-use std::sync::Mutex;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+};
 
 #[derive(Default)]
 pub(super) struct RunProgress {
@@ -21,6 +26,53 @@ pub(super) struct RunProgress {
     pub interrupted: bool,
     pub denied: Option<crate::TaskBlock>,
     pub wrote: bool,
+    targets: HashMap<String, (String, Option<u64>)>,
+    pub unresolved: BTreeSet<String>,
+    edits_changed: bool,
+}
+
+impl RunProgress {
+    pub fn for_workflow(workflow: &crate::Workflow) -> Self {
+        let mut state = Self::default();
+        if !workflow.paused {
+            state.unresolved.clone_from(&workflow.unresolved_edits);
+        }
+        state
+    }
+
+    fn target(path: &str, root: Option<&Path>) -> String {
+        // Track the requested path (including aliases like ./src), without
+        // reading the filesystem before the approval gate.
+        let path = Path::new(path);
+        let relative = root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path);
+        let key: PathBuf = relative
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
+        format!("{:x}", Sha256::digest(key.as_os_str().as_encoded_bytes()))
+    }
+
+    fn track(&mut self, id: &str, path: Option<&str>, root: Option<&Path>, revision: Option<u64>) {
+        if let Some(path) = path.filter(|s| !s.is_empty()) {
+            self.targets
+                .insert(id.to_owned(), (Self::target(path, root), revision));
+        } else {
+            self.targets.remove(id);
+        }
+    }
+
+    fn complete(&mut self, id: &str, status: baiji_agent::ToolStatus, revision: Option<u64>) {
+        let Some((key, before)) = self.targets.remove(id) else {
+            return;
+        };
+        use baiji_agent::ToolStatus as S;
+        self.edits_changed |= match status {
+            S::Failed | S::TimedOut => self.unresolved.insert(key),
+            // A successful write of the original contents does not repair a failed edit.
+            S::Success if before.is_none() || before != revision => self.unresolved.remove(&key),
+            _ => false,
+        };
+    }
 }
 
 /// 运行时直接交付，无须中转队列。消息和任务快照在进入下一轮之前写入。
@@ -29,6 +81,9 @@ pub(super) struct RunEvents<'a> {
     pub output: &'a dyn EventSink,
     pub store: &'a JsonlStore,
     pub session_id: &'a str,
+    pub root: Option<&'a Path>,
+    pub revision: Option<&'a (dyn Fn() -> Option<u64> + Send + Sync)>,
+    pub workflow: &'a crate::Workflow,
     pub todos: Option<&'a TodoStore>,
     pub progress: Mutex<RunProgress>,
 }
@@ -65,6 +120,14 @@ pub(super) fn checkpoint_todos(
 
 #[async_trait::async_trait]
 impl EventSink for RunEvents<'_> {
+    fn file_target(&self, id: &str, path: Option<&str>) {
+        let revision = self.revision.and_then(|read| read());
+        self.progress
+            .lock()
+            .unwrap()
+            .track(id, path, self.root, revision);
+    }
+
     async fn emit(&self, event: AgentEvent) {
         match event {
             AgentEvent::MessageCommitted { message } => {
@@ -97,6 +160,12 @@ impl EventSink for RunEvents<'_> {
                 };
                 records.push(Record::Message { message });
                 let committed = records.len();
+                if progress.edits_changed && !self.workflow.paused {
+                    let mut checkpoint = self.workflow.clone();
+                    checkpoint.unresolved_edits.clone_from(&progress.unresolved);
+                    records.push(checkpoint.record());
+                    progress.edits_changed = false;
+                }
                 match append_checkpoint(self.store, self.session_id, records, todos) {
                     Ok(()) => progress.persisted += committed,
                     Err(error) => {
@@ -123,7 +192,15 @@ impl EventSink for RunEvents<'_> {
                 self.progress.lock().unwrap().pending_usage =
                     Some((input_tokens as usize).saturating_add(output_tokens as usize));
             }
+            AgentEvent::ToolStarted {
+                ref id,
+                ref name,
+                ref args,
+            } if matches!(name.as_str(), "write" | "edit") => {
+                self.file_target(id, args["path"].as_str());
+            }
             AgentEvent::ToolFinished {
+                ref id,
                 output: ref text,
                 ref name,
                 status,
@@ -131,7 +208,13 @@ impl EventSink for RunEvents<'_> {
                 original_tokens,
                 ..
             } => {
+                let revision = if matches!(name.as_str(), "write" | "edit") {
+                    self.revision.and_then(|read| read())
+                } else {
+                    None
+                };
                 let mut progress = self.progress.lock().unwrap();
+                progress.complete(id, status, revision);
                 progress.wrote |= status == baiji_agent::ToolStatus::Success
                     && matches!(name.as_str(), "write" | "edit");
                 progress.denied = match status {
@@ -164,6 +247,26 @@ mod tests {
     use futures::{StreamExt, stream::BoxStream};
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn failed_target_requires_a_change_at_the_effective_path() {
+        use baiji_agent::ToolStatus::*;
+        let mut state = RunProgress::default();
+        let root = Some(Path::new("/work"));
+        state.track("a", Some("src/one"), root, Some(0));
+        state.complete("a", Failed, Some(0));
+        state.track("b", Some("/work/src/one"), root, Some(0));
+        state.track("b", Some("src/two"), root, Some(0));
+        state.complete("b", Success, Some(1));
+        state.track("c", Some("src/one"), root, Some(1));
+        state.complete("c", Success, Some(1));
+        state.track("d", None, root, Some(1));
+        state.complete("d", Failed, Some(1));
+        assert_eq!(state.unresolved.len(), 1);
+        state.track("e", Some("/work/./src/one"), root, Some(1));
+        state.complete("e", Success, Some(2));
+        assert!(state.unresolved.is_empty());
+    }
 
     struct StepThenWait;
 

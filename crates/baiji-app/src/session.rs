@@ -327,6 +327,10 @@ impl SessionManager {
             .intervene(action, running)
     }
 
+    pub fn requires_resume(&self) -> bool {
+        self.harness.try_lock().is_ok_and(|h| h.requires_resume())
+    }
+
     pub fn task_progress(&self) -> Option<baiji_harness::TaskProgress> {
         self.harness.try_lock().ok()?.task_progress()
     }
