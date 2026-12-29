@@ -8,7 +8,10 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use baiji_agent::{AgentTool, ToolOutput};
+use baiji_agent::{
+    AgentTool, PreparedFileChange, ToolOutput,
+    tool::{BatchEditor, StagedEdit},
+};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::fs;
@@ -41,7 +44,7 @@ impl EditTool {
         &self,
         args: &Value,
         before_approval: bool,
-    ) -> Result<Option<baiji_agent::PreparedFileChange>, ToolOutput> {
+    ) -> Result<(std::path::PathBuf, PreparedFileChange), ToolOutput> {
         let (ops, batch) = parse_ops(args).map_err(ToolOutput::err)?;
         let snapshot = super::change::Snapshot::read(&self.env, args).await?;
         let original = snapshot
@@ -59,7 +62,26 @@ impl EditTool {
             )
         })?;
         let message = edit_message(&display, &applied, batch.then_some(ops.len()));
-        snapshot.prepare(applied.content, Some(applied.replaced), message)
+        let target = snapshot.target.clone();
+        let change = snapshot
+            .prepare(applied.content, Some(applied.replaced), message)?
+            .expect("built-in edits always prepare a snapshot");
+        Ok((target, change))
+    }
+}
+
+#[async_trait]
+impl BatchEditor for EditTool {
+    async fn stage(&self, args: &Value) -> Result<StagedEdit, ToolOutput> {
+        let (target, change) = self.snapshot_edit(args, true).await?;
+        let env = self.env.clone();
+        let preview = change.preview.clone();
+        let path = target.clone();
+        Ok(StagedEdit {
+            target,
+            change,
+            recheck: Box::pin(async move { super::change::recheck(&env, &path, &preview).await }),
+        })
     }
 }
 
@@ -90,6 +112,8 @@ impl AgentTool for EditTool {
          or edits (an array of {old_string, new_string, replace_all?} for several changes to the \
          same file, applied in order; all succeed or nothing is written). Each old_string must \
          match exactly once (include surrounding context to disambiguate), or set replace_all=true. \
+         For a coordinated change, send consecutive edit calls in one turn, one per file. \
+         They are preflighted together before any is written. Inspect partial failures before retrying. \
          On a mismatch the error explains why (whitespace/indentation/closest line). On success \
          a numbered snippet of the result around each change is returned (same line numbers \
          as read), so no re-read is needed."
@@ -99,6 +123,7 @@ impl AgentTool for EditTool {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "expected_revision": {"type":"string","description":"Only modify the exact file version returned by read mode=versioned."},
                 "path": {"type": "string", "description": "File path to edit"},
                 "old_string": {"type": "string", "description": "Exact text to replace (single-change form; omit when using edits)"},
                 "new_string": {"type": "string", "description": "Replacement text (single-change form)"},
@@ -131,16 +156,21 @@ impl AgentTool for EditTool {
         &self,
         args: &Value,
     ) -> Result<Option<baiji_agent::PreparedFileChange>, ToolOutput> {
-        self.snapshot_edit(args, true).await
+        self.snapshot_edit(args, true)
+            .await
+            .map(|(_, change)| Some(change))
+    }
+
+    fn batch_editor(&self) -> Option<&dyn BatchEditor> {
+        Some(self)
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
         // Auto-approved calls also need an exact before-image when tracking.
-        if self.env.tracking_changes() {
+        if self.env.tracking_changes() || args.get("expected_revision").is_some() {
             match self.snapshot_edit(&args, false).await {
-                Ok(Some(prepared)) => return Ok(prepared.apply.await),
+                Ok((_, prepared)) => return Ok(prepared.apply.await),
                 Err(error) => return Ok(error),
-                Ok(None) => unreachable!("built-in file change always prepares a snapshot"),
             }
         }
         let Some(path) = args["path"].as_str() else {

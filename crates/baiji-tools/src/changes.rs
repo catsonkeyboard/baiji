@@ -252,6 +252,13 @@ impl ChangeHistory {
             .collect()
     }
 
+    /// Revision of the active change journal. A successful no-op write does
+    /// not advance it. No journal is active for untracked requests.
+    pub fn task_revision(&self) -> Option<u64> {
+        let journal = self.journal().lock().unwrap();
+        journal.active().then_some(journal.revision)
+    }
+
     pub fn task_file_count(&self) -> usize {
         let j = self.journal().lock().unwrap();
         j.edits

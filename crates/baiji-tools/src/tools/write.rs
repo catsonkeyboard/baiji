@@ -34,6 +34,7 @@ impl AgentTool for WriteTool {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "expected_revision": {"type":"string","description":"Only modify the exact file version returned by read mode=versioned, or use absent for create-only."},
                 "path": {"type": "string", "description": "File path to write"},
                 "content": {"type": "string", "description": "Full content to write"}
             },
@@ -64,7 +65,7 @@ impl AgentTool for WriteTool {
 
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
         // Auto-approved calls also need an exact before-image when tracking.
-        if self.env.tracking_changes() {
+        if self.env.tracking_changes() || args.get("expected_revision").is_some() {
             match self.prepare_file_change(&args).await {
                 Ok(Some(prepared)) => return Ok(prepared.apply.await),
                 Err(error) => return Ok(error),

@@ -182,7 +182,8 @@ impl ReadTool {
         } else {
             format!("full:{offset}:{limit:?}:{density:?}")
         };
-        if let Some((mtime, size)) = stamp
+        if mode != "versioned"
+            && let Some((mtime, size)) = stamp
             && let Some(stub) = self.cache_stub(resolved, &key, mtime, size)
         {
             return Ok(stub);
@@ -193,7 +194,7 @@ impl ReadTool {
         let mut content = String::new();
         // 限定这次读取的快照长度。即使文件正在增长，读取也不会越过预算。
         let reader = file.take(len);
-        if mode == "signatures" || (offset == 1 && limit.is_none()) {
+        if matches!(mode, "signatures" | "versioned") || (offset == 1 && limit.is_none()) {
             text_io::chunks(reader, cancel, |text| {
                 content.push_str(text);
                 true
@@ -202,6 +203,28 @@ impl ReadTool {
             text_io::page(reader, offset, limit, cancel, |_, part| {
                 content.push_str(part)
             })?;
+        }
+        if mode == "versioned" {
+            anyhow::ensure!(
+                content.len() as u64 == len && !content.contains('\0'),
+                "incomplete or binary file"
+            );
+            let revision = super::change::revision(resolved, &content);
+            let lines = content
+                .lines()
+                .skip(offset - 1)
+                .take(limit.unwrap_or(usize::MAX))
+                .collect::<Vec<_>>();
+            let mut out = self.render_full(resolved, &lines, offset - 1, density);
+            let header = format!("[revision {revision}]\n");
+            if let Some(bytes) = out.original_bytes.as_mut() {
+                *bytes += header.len() as u64;
+            }
+            if let Some(tokens) = out.original_tokens.as_mut() {
+                *tokens += estimate_text_tokens(&header) as u64;
+            }
+            out.content = self.env.truncate_output(&(header + &out.content));
+            return Ok(out);
         }
         if mode == "signatures" {
             let out = self.read_signatures(resolved, &content);
@@ -408,7 +431,7 @@ impl AgentTool for ReadTool {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "File path (or directory for mode=map)"},
-                "mode": {"type": "string", "enum": ["full", "signatures", "map"], "description": "Read mode (default full)"},
+                "mode": {"type": "string", "enum": ["full", "signatures", "map", "versioned"], "description": "Read mode (default full). versioned returns a fresh full-file revision for guarded edits, even with offset/limit"},
                 "offset": {"type": "integer", "description": "Starting line number (1-based, full mode)"},
                 "limit": {"type": "integer", "description": "Maximum lines to return (full mode)"},
                 "density": {"type": "number", "description": "Fraction of lines to keep, selected by information entropy (full mode, e.g. 0.4)"}
@@ -426,8 +449,9 @@ impl AgentTool for ReadTool {
         let limit = args["limit"].as_u64().map(|l| l as usize);
         let density = args["density"].as_f64().map(|d| d.clamp(0.0, 1.0) as f32);
 
-        let resolved = match self.env.resolve_path(path) {
-            Ok(p) => p,
+        let resolved = match self.env.resolve_paths(path) {
+            Ok((_, target)) if mode == "versioned" => target,
+            Ok((p, _)) => p,
             Err(e) => return Ok(ToolOutput::policy_denied(format!("[Policy denied] {e}"))),
         };
 

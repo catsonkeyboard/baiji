@@ -6,6 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::{fs, io::AsyncReadExt};
 
+/// Opaque, workspace-local precondition for a versioned read. Bind identical
+/// contents in different files to distinct revisions. No path is disclosed.
+pub(super) fn revision(target: &Path, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(target.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(text.as_bytes());
+    format!("r1_{}", &format!("{:x}", hash.finalize())[..24])
+}
+
 pub(super) struct Snapshot {
     env: Arc<ExecutionEnv>,
     path: String,
@@ -62,6 +73,14 @@ impl Snapshot {
             .ok_or_else(|| ToolOutput::err("[Error] missing required argument 'path'"))?;
         let target = target_for(env, path)?;
         let before = read_text(&target, env.max_file_size).await?;
+        if let Some(expected) = args.get("expected_revision") {
+            let current = before.as_deref().map(|text| revision(&target, text));
+            if expected.as_str() != Some(current.as_deref().unwrap_or("absent")) {
+                return Err(ToolOutput::err(
+                    "[Revision conflict] No change applied. Read the current file with mode=versioned, reconcile external edits and recheck dependent files before retrying.",
+                ));
+            }
+        }
         Ok(Self {
             env: env.clone(),
             path: path.to_owned(),
@@ -118,6 +137,19 @@ fn conflict() -> ToolOutput {
     )
 }
 
+pub(super) async fn recheck(
+    env: &ExecutionEnv,
+    target: &Path,
+    change: &FileChange,
+) -> Result<(), ToolOutput> {
+    if target_for(env, &change.path)? != target
+        || read_text(target, env.max_file_size).await? != change.before
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
 async fn commit(
     env: &ExecutionEnv,
     target: &Path,
@@ -136,11 +168,7 @@ async fn commit(
         .map_err(io_error)?;
     // 同一进程内的审批写入不能同时通过旧内容校验。
     let _guard = PUBLISH.lock().await;
-    if target_for(env, &change.path)? != target
-        || read_text(target, env.max_file_size).await? != change.before
-    {
-        return Err(conflict());
-    }
+    recheck(env, target, &change).await?;
     let mut journal = env.journal.lock().unwrap();
     let stamps = if journal.active() {
         if change.before.as_deref() == Some(change.after.as_str()) {
@@ -174,6 +202,61 @@ mod tests {
     use crate::tools::{EditTool, WriteTool};
     use baiji_agent::{AgentTool, ToolStatus};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn guarded_changes_bind_the_full_fresh_file_and_target_even_without_a_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Arc::new(ExecutionEnv::new(dir.path()));
+        let reader = crate::tools::ReadTool::new(env.clone());
+        let edit = EditTool::new(env.clone());
+        let write = WriteTool::new(env.clone());
+        let path = dir.path().join("a");
+        fs::write(&path, "one\r\ntwo\r\n").await.unwrap();
+        fs::write(dir.path().join("b"), "one\r\ntwo\r\n")
+            .await
+            .unwrap();
+        let read = json!({"mode":"versioned", "path":"./a", "limit":1});
+        let first = reader.execute(read.clone()).await.unwrap();
+        assert!(first.content.contains("1\tone") && !first.content.contains("two"));
+        let token = |s: &str| {
+            s.strip_prefix("[revision ")
+                .unwrap()
+                .split(']')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let old = token(&first.content);
+        let mut change =
+            json!({"path":"b","old_string":"one","new_string":"new","expected_revision": old});
+        assert!(edit.execute(change.clone()).await.unwrap().is_error);
+        change["path"] = json!("a");
+        fs::write(&path, "one\r\nTWO\r\n").await.unwrap();
+        assert!(edit.prepare_file_change(&change).await.is_err());
+        assert!(edit.execute(change.clone()).await.unwrap().is_error);
+        assert!(
+            write
+                .execute(json!({"path":"a","content":"bad","expected_revision":old}))
+                .await
+                .unwrap()
+                .is_error
+        );
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), "one\r\nTWO\r\n");
+        let fresh = reader.execute(read).await.unwrap();
+        change["expected_revision"] = json!(token(&fresh.content));
+        assert!(!edit.execute(change).await.unwrap().is_error);
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), "new\r\nTWO\r\n");
+        let create = json!({"path":"fresh","content":"once","expected_revision":"absent"});
+        assert!(!write.execute(create.clone()).await.unwrap().is_error);
+        assert!(write.execute(create).await.unwrap().is_error);
+        assert!(
+            write
+                .execute(json!({"path":"a","content":"bad","expected_revision":null}))
+                .await
+                .unwrap()
+                .is_error
+        );
+    }
 
     #[tokio::test]
     async fn new_file_preview_neither_creates_directories_nor_overwrites_a_late_arrival() {
