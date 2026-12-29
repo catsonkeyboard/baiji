@@ -24,24 +24,41 @@ fn group(name: &str) -> Group {
     match name {
         "plan" | "spec" | "goal" | "progress" | "pause" | "continue" | "stop" | "todo"
         | "todos" => Group::Task,
-        "new" | "session" | "resume" | "fork" | "compact" | "context" | "memory" => Group::Session,
-        "index" | "diff" | "changes" | "redo" | "checkpoint" | "undo" | "restore" | "verify" => {
-            Group::Files
-        }
+        "chat" | "prompts" | "copy" | "projects" | "new" | "session" | "resume" | "fork"
+        | "compact" | "context" | "memory" => Group::Session,
+        "lsp" | "index" | "diff" | "changes" | "redo" | "checkpoint" | "undo" | "restore"
+        | "verify" => Group::Files,
         "git" | "branch" | "history" | "blame" | "review" | "commit" => Group::Git,
-        "route" | "image" | "model" | "models" | "config" | "settings" | "thinking" | "usage" => {
-            Group::Model
-        }
-        "experts" | "subagents" | "tasks" | "kill" | "permissions" => Group::Tools,
+        "ui" | "keys" | "route" | "image" | "model" | "models" | "config" | "settings"
+        | "thinking" | "usage" => Group::Model,
+        "skills" | "experts" | "subagents" | "tasks" | "kill" | "permissions" => Group::Tools,
         _ => Group::General,
     }
 }
 
 fn arguments(cmd: &str) -> &'static [&'static str] {
     match cmd {
+        "subagents" => &[
+            "jobs", "roles", "summary", "show", "cancel", "retry", "model", "limit", "reload",
+        ],
+        "skills" => &[
+            "list", "show", "enable", "disable", "reload", "history", "plugins", "mcp", "doctor",
+        ],
+        "lsp" => &[
+            "status",
+            "start",
+            "stop",
+            "restart",
+            "definition",
+            "references",
+            "type",
+            "hover",
+            "signature",
+            "diagnostics",
+        ],
         "index" => &[
-            "status", "build", "refresh", "rebuild", "overview", "search", "related", "flow",
-            "task",
+            "status", "build", "refresh", "rebuild", "overview", "search", "related", "impact",
+            "flow", "task",
         ],
         "memory" => &[
             "list", "search", "add", "edit", "pin", "private", "delete", "pinned", "local",
@@ -52,7 +69,7 @@ fn arguments(cmd: &str) -> &'static [&'static str] {
         "models" => &["add", "show", "use"],
         "settings" => &[
             "global", "project", "model", "routing", "ui", "tools", "verify", "context", "retry",
-            "skills", "hooks", "web", "env", "mcp",
+            "skills", "hooks", "web", "usage", "env", "mcp",
         ],
         "review" => &["diff", "staged"],
         "commit" => &["split", "en", "zh"],
@@ -67,7 +84,7 @@ fn arguments(cmd: &str) -> &'static [&'static str] {
         "thinking" => &["minimal", "low", "medium", "high", "off"],
         "experts" => &["on", "off"],
         "goal" => &["edit", "done", "off"],
-        "todo" => &["add", "edit", "done", "remove"],
+        "todo" => &["add", "edit", "next", "done", "remove"],
         "checkpoint" => &[
             "list",
             "storage",
@@ -270,7 +287,6 @@ impl App {
                 | "tasks"
                 | "todos"
                 | "compact"
-                | "subagents"
                 | "progress"
                 | "pause"
                 | "stop"
@@ -342,7 +358,65 @@ impl App {
         let mut start = cursor - arg.len();
         let mut values = Vec::new();
         let mut whole = false;
-        if cmd == "memory"
+        if cmd == "subagents"
+            && let Some((verb, tail)) = arg.split_once(' ')
+        {
+            start = cursor - tail.trim_start().len();
+            match verb {
+                "show" | "cancel" | "retry" => {
+                    for j in self.child_jobs() {
+                        if verb == "cancel" && !j.state.active() || verb == "retry" && !j.retryable
+                        {
+                            continue;
+                        }
+                        values.push(Entry::argument(
+                            j.id.to_string(),
+                            self.strings.lang.child_state(j.state).into(),
+                        ));
+                    }
+                }
+                "model" => {
+                    values.push(Entry::argument(
+                        "default".into(),
+                        self.strings.subagents_inherit.into(),
+                    ));
+                    for r in self
+                        .session
+                        .subagents()
+                        .into_iter()
+                        .filter(|r| !r.name.chars().any(char::is_whitespace))
+                    {
+                        values.push(Entry::argument(
+                            crate::markdown::sanitize(&r.name),
+                            self.strings
+                                .lang
+                                .child(crate::i18n::subagents::Word::Roles)
+                                .into(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        } else if cmd == "skills"
+            && let Some((action, tail)) = arg.split_once(' ')
+        {
+            start = cursor - tail.trim_start().len();
+            whole = true;
+            if let Ok(data) = self.session.extensions() {
+                if matches!(action, "show" | "enable" | "disable" | "history") {
+                    for item in data.skills.items {
+                        values.push(Entry::argument(
+                            item.name,
+                            self.strings.lang.skill(item.status.into()).into(),
+                        ));
+                    }
+                } else if action == "mcp" {
+                    for server in data.mcp.servers {
+                        values.push(Entry::argument(server, "MCP".into()));
+                    }
+                }
+            }
+        } else if cmd == "memory"
             && let Some((action, tail)) = arg.split_once(' ')
         {
             start = cursor - tail.trim_start().len();
@@ -517,13 +591,19 @@ impl App {
         } else if cmd == "todo"
             && let Some((verb, tail)) = arg.split_once(' ')
         {
-            if !matches!(verb, "done" | "remove" | "edit") || tail.trim_start().contains(' ') {
+            if !matches!(verb, "done" | "remove" | "edit" | "next")
+                || tail.trim_start().contains(' ')
+            {
                 return false;
             }
             start = cursor - tail.trim_start().len();
             if let Some(todos) = &self.todos {
+                let scope = (verb == "next").then(|| self.priority_scope());
                 for todo in todos.items() {
-                    if verb == "done" && todo.status == baiji_harness::TodoStatus::Done {
+                    if (matches!(verb, "done" | "next")
+                        && todo.status == baiji_harness::TodoStatus::Done)
+                        || scope.as_ref().is_some_and(|s| !s.can_prioritize(todo.id))
+                    {
                         continue;
                     }
                     values.push(Entry::argument(

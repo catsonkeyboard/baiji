@@ -8,12 +8,15 @@ mod git;
 mod history;
 pub(crate) mod images;
 pub(crate) mod knowledge;
+pub(crate) mod lsp;
 pub(crate) mod memory;
 pub(crate) mod permissions;
 pub(crate) mod preferences;
 pub(crate) mod profiles;
 mod routing;
 mod run;
+pub(crate) mod skills;
+pub(crate) mod subagents;
 use serde::{Deserialize, Serialize};
 
 /// 界面语言
@@ -677,7 +680,6 @@ pub struct Strings {
     pub subagents_empty2: &'static str,
     /// "Reloaded {count} subagent role(s) (effective on the next task call)"
     pub subagents_reloaded_tpl: &'static str,
-    pub subagents_busy: &'static str,
     /// "    prompt: {p}…"
     pub subagents_prompt_preview_tpl: &'static str,
     // ---- 运行事件 ----
@@ -807,7 +809,6 @@ pub struct Strings {
     pub external_interrupted: &'static str,
     // ---- 运行中不可用 ----
     pub busy_picker: &'static str,
-    pub busy_subagents: &'static str,
     // ---- 向导 ----
     pub wizard_vendor_title: &'static str,
     /// "Choose an endpoint · {vendor} (Enter=select Esc=back)"
@@ -906,7 +907,7 @@ impl Strings {
             picker_summary: "{} questions · {} tools · {}/{} tasks done\nFirst question  {}\nLatest answer  {}",
             picker_empty: "No sessions match these filters",
             picker_no_title: "(untitled)",
-            subagents_title: " Subagents (↑↓ select · r reload · Esc close) ",
+            subagents_title: "Subagents",
             subagents_inherit: "inherit",
             subagents_default: "default",
             subagents_all: "all",
@@ -914,7 +915,6 @@ impl Strings {
             subagents_empty1: "(no roles yet) create <name>.md in the dirs below; frontmatter:",
             subagents_empty2: "name/description/tools/model/thinking/max_turns; body = system prompt",
             subagents_reloaded_tpl: "Reloaded {} subagent role(s) (effective on the next task call)",
-            subagents_busy: "harness busy, try later (cannot reload while running)",
             subagents_prompt_preview_tpl: "    prompt: {}…",
             run_cancelled: "cancelled",
             run_internal_error: "Internal error during the run.",
@@ -990,7 +990,6 @@ impl Strings {
             external_usage_tpl: "Delegate a task to the external {} agent: /{} <task>",
             external_interrupted: "[cancelled] external agent interrupted by the user",
             busy_picker: "cannot open the session picker while running — press Esc first",
-            busy_subagents: "cannot open the subagents panel while running — press Esc first",
             wizard_vendor_title: " Choose a vendor (Enter=select Esc=cancel) ",
             wizard_endpoint_title_tpl: " Choose an endpoint · {} (Enter=select Esc=back) ",
             wizard_key_title_tpl: " Enter the API key ({} hint; empty keeps the current) · confirm in the input box ",
@@ -1065,7 +1064,7 @@ impl Strings {
             picker_summary: "提问 {} · 工具 {} · 已完成待办 {}/{}\n首问  {}\n最近回答  {}",
             picker_empty: "没有符合条件的会话",
             picker_no_title: "(无标题)",
-            subagents_title: " Subagents (↑↓ 选择 · r 热重载 · Esc 关闭) ",
+            subagents_title: "Subagents · 子代理",
             subagents_inherit: "继承",
             subagents_default: "默认",
             subagents_all: "全部",
@@ -1073,7 +1072,6 @@ impl Strings {
             subagents_empty1: "（尚无角色）在下列目录创建 <name>.md：frontmatter 声明",
             subagents_empty2: "name/description/tools/model/thinking/max_turns，正文为该角色的系统提示",
             subagents_reloaded_tpl: "已重载子代理角色：{} 个（下一次 task 调用生效）",
-            subagents_busy: "harness 忙，稍后再试（运行中不可重载）",
             subagents_prompt_preview_tpl: "    提示词: {}…",
             run_cancelled: "已取消",
             run_internal_error: "运行期间发生内部错误。",
@@ -1149,7 +1147,6 @@ impl Strings {
             external_usage_tpl: "委托任务给外部 {} agent：/{} <任务描述>",
             external_interrupted: "[已取消] 外部 agent 被用户中断",
             busy_picker: "运行中无法打开会话选择器，先按 Esc 取消",
-            busy_subagents: "运行中无法打开子代理面板，先按 Esc 取消",
             wizard_vendor_title: " 选择厂商 (Enter=选择 Esc=取消) ",
             wizard_endpoint_title_tpl: " 选择端点 · {} (Enter=选择 Esc=返回) ",
             wizard_key_title_tpl: " 输入 API Key（{} 提示；留空沿用现有）· 输入框回车确认 ",

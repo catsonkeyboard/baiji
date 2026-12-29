@@ -116,8 +116,13 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "index",
-        "/index [build|overview|search|related|flow|task] · Explore code or use F6 on a draft",
-        "/index [build|overview|search|related|flow|task] · 浏览项目知识库，F6 为草稿选代码",
+        "/index [build|overview|search|related|impact|flow|task] · Explore code or use F6 on a draft",
+        "/index [build|overview|search|related|impact|flow|task] · 浏览项目知识库，F6 为草稿选代码",
+    ),
+    (
+        "keys",
+        "/keys · Show active keyboard shortcuts",
+        "/keys · 查看当前快捷键",
     ),
     (
         "kill",
@@ -133,6 +138,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "models",
         "/models [add|show <profile>|use <profile> [model]] · Manage providers, gateways and favorites",
         "/models [add|show <配置名>|use <配置名> [模型]] · 管理供应商、网关与收藏",
+    ),
+    (
+        "lsp",
+        "/lsp [status|start|stop|restart|definition|references|type|hover|signature|diagnostics] · Language servers",
+        "/lsp [status|start|stop|restart|definition|references|type|hover|signature|diagnostics] · 语言服务器",
     ),
     (
         "memory",
@@ -201,6 +211,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/settings [global|project] [分组|字段] · 查看和编辑配置",
     ),
     (
+        "skills",
+        "/skills [list|show|enable|disable|reload|history|plugins|mcp|doctor] · Manage skills and inspect extensions",
+        "/skills [list|show|enable|disable|reload|history|plugins|mcp|doctor] · 技能管理、调用记录与扩展诊断",
+    ),
+    (
         "spec",
         "Spec-driven: /spec <feature> drafts a spec; /spec approve seeds tasks and implements",
         "Spec 驱动：/spec <特性> 起草规格；/spec approve 生成任务并开始实施",
@@ -217,8 +232,8 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "subagents",
-        "Manage subagent roles: inspect / hot-reload (agents/*.md)",
-        "管理子代理角色：查看/热重载（agents/*.md 定义的角色）",
+        "/subagents [jobs|roles|summary|show|cancel|retry|model|limit|reload] · F7 live subagent manager",
+        "/subagents [jobs|roles|summary|show|cancel|retry|model|limit|reload] · F7 子代理管理",
     ),
     ("tasks", "List background jobs", "查看后台任务列表"),
     (
@@ -228,8 +243,8 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "todo",
-        "Manage tasks with /todo add|edit|done|remove",
-        "管理待办 /todo add|edit|done|remove",
+        "Manage tasks with /todo add|edit|next|done|remove",
+        "管理待办 /todo add|edit|next|done|remove",
     ),
     ("todos", "Show the current todo list", "显示当前任务清单"),
     (

@@ -411,23 +411,6 @@ impl App {
     }
 }
 
-/// 子代理角色面板状态（数据每帧从 harness 快照，热重载后即时刷新）
-pub struct SubagentsPanel {
-    pub selected: usize,
-}
-
-impl SubagentsPanel {
-    pub(crate) fn move_up(&mut self) {
-        self.selected = self.selected.saturating_sub(1);
-    }
-
-    pub(crate) fn move_down(&mut self, len: usize) {
-        if self.selected + 1 < len {
-            self.selected += 1;
-        }
-    }
-}
-
 /// 确认弹窗正文
 #[derive(Debug)]
 pub enum ConfirmBody {

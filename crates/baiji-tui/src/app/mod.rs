@@ -56,6 +56,7 @@ pub(crate) mod images;
 mod input;
 pub(crate) mod knowledge;
 mod lifecycle;
+pub(crate) mod lsp;
 pub(crate) mod memory;
 pub(crate) mod permissions;
 mod pickers;
@@ -63,7 +64,9 @@ pub(crate) mod preferences;
 pub(crate) mod profiles;
 pub(crate) mod references;
 mod setup;
+pub(crate) mod skills;
 mod slash;
+pub(crate) mod subagents;
 mod terminal;
 mod verification;
 mod wizard;
@@ -86,8 +89,9 @@ pub(crate) use input::{
     cursor_row_col as input_cursor, display_width as input_display_width,
     layout_rows as input_layout,
 };
-pub use pickers::{ConfirmBody, PendingConfirm, SessionPicker, SubagentsPanel};
+pub use pickers::{ConfirmBody, PendingConfirm, SessionPicker};
 pub use setup::run_setup;
+pub use subagents::SubagentsPanel;
 pub use wizard::{ConfigWizard, WizardStep};
 
 /// 粘贴守卫窗口：粘贴后这么短时间内到达的 Enter 属于粘贴内容（换行），不是提交
@@ -194,7 +198,7 @@ pub struct App {
     active_attachments: usize,
     pub(crate) reference_panel: Option<references::Panel>,
     /// 子代理角色面板打开时为 Some
-    subagents_panel: Option<SubagentsPanel>,
+    pub(crate) subagents_panel: Option<SubagentsPanel>,
     /// 待裁决的 HITL 确认
     pending: Option<PendingConfirm>,
     /// 确认请求到达通道（来自 InteractiveApprover）
@@ -203,6 +207,8 @@ pub struct App {
     workdir: std::path::PathBuf,
     /// 启动时的 git 分支（向上查找 .git/HEAD）
     git_branch: Option<String>,
+    pub(crate) skills: Option<skills::Panel>,
+    pub(crate) lsp: Option<lsp::Panel>,
     pub(crate) knowledge: Option<knowledge::Panel>,
     pub(crate) memory_panel: Option<memory::Panel>,
     pub(crate) images: images::State,
@@ -322,6 +328,8 @@ impl App {
             confirm_rx,
             workdir,
             git_branch: None,
+            lsp: None,
+            skills: None,
             knowledge: None,
             memory_panel: None,
             images: images::State::default(),
@@ -412,8 +420,7 @@ impl App {
         const FRAME_BATCH: usize = 32;
         let mut inputs = Vec::with_capacity(FRAME_BATCH);
         loop {
-            // 250ms tick：驱动流式文本的周期性重绘
-            let tick = tokio::time::sleep(Duration::from_millis(250));
+            let animate = self.agent_running;
             let next_dialog = async {
                 match confirm_rx.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -423,7 +430,9 @@ impl App {
             let next_dirty = async { dirty_rx.recv().await };
 
             let event = tokio::select! {
-                _ = tick => LoopEvent::Tick,
+                _ = tokio::time::sleep(Duration::from_millis(250)), if animate => LoopEvent::Tick,
+                _ = skills::Panel::receive(&mut self.skills) => LoopEvent::Models,
+                _ = lsp::Panel::receive(&mut self.lsp)=>LoopEvent::Models,
                 _ = knowledge::Panel::receive(&mut self.knowledge) => LoopEvent::Models,
                 result = self.images.receive() => LoopEvent::Images(result),
                 _ = profiles::Panel::receive(&mut self.profiles) => LoopEvent::Models,
@@ -539,6 +548,14 @@ impl App {
             return true;
         }
 
+        if self.skills.is_some() {
+            self.skills_key(key);
+            return false;
+        }
+        if self.lsp.is_some() {
+            self.lsp_key(key);
+            return false;
+        }
         if self.knowledge.is_some() {
             self.index_key(key);
             return false;
@@ -618,7 +635,8 @@ impl App {
 
         // 子代理角色面板模式
         if self.subagents_panel.is_some() {
-            return self.handle_subagents_key(key).await;
+            self.handle_subagents_key(key, ui_tx);
+            return false;
         }
 
         // 向导使用独立的单行缓冲区，不进入聊天草稿、历史或命令补全。
@@ -727,7 +745,10 @@ impl App {
             && !split_slash(self.input.text().trim()).is_some_and(|(cmd, _)| {
                 lifecycle::local(cmd)
                     || git::local(cmd)
-                    || matches!(cmd, "btw" | "help" | "context" | "permissions")
+                    || matches!(
+                        cmd,
+                        "btw" | "help" | "context" | "permissions" | "subagents"
+                    )
             })
         {
             self.lines
@@ -773,6 +794,9 @@ impl App {
                         | "route"
                         | "memory"
                         | "index"
+                        | "lsp"
+                        | "skills"
+                        | "subagents"
                 )
             {
                 let quit = self.dispatch_slash(cmd, args, ui_tx, None).await;
@@ -1042,50 +1066,6 @@ impl App {
             }
             Err(error) => self.lines.push(ChatLine::System(error.to_string())),
         }
-    }
-
-    /// 子代理面板按键：↑↓ 选择 · r 热重载 · Esc/Enter/q 关闭
-    async fn handle_subagents_key(&mut self, key: KeyEvent) -> bool {
-        let roles_len = self.subagent_roles_len();
-        match key.code {
-            KeyCode::Esc | KeyCode::Enter => {
-                self.subagents_panel = None;
-            }
-            KeyCode::Char('q') => {
-                self.subagents_panel = None;
-            }
-            KeyCode::Char('r') => {
-                // 热重载：编辑 agents/*.md 后免重启生效（task 分发与系统提示段共用注册表）
-                match self.session.reload_subagents() {
-                    Some(count) => {
-                        let count = count.to_string();
-                        self.lines.push(ChatLine::System(crate::i18n::fill(
-                            self.strings.subagents_reloaded_tpl,
-                            &[&count],
-                        )));
-                    }
-                    None => self
-                        .lines
-                        .push(ChatLine::System(self.strings.subagents_busy.to_string())),
-                }
-            }
-            KeyCode::Up => {
-                if let Some(panel) = &mut self.subagents_panel {
-                    panel.move_up();
-                }
-            }
-            KeyCode::Down => {
-                if let Some(panel) = &mut self.subagents_panel {
-                    panel.move_down(roles_len);
-                }
-            }
-            _ => {}
-        }
-        false
-    }
-
-    fn subagent_roles_len(&self) -> usize {
-        self.session.subagents().len()
     }
 
     fn reset_session_state(&mut self) {
@@ -1797,7 +1777,9 @@ impl App {
 
     /// 是否有覆盖层（会话选择器 / 子代理面板 / 向导 / 确认弹窗）：此时不显示输入框光标
     pub(crate) fn overlay_active(&self) -> bool {
-        self.knowledge.is_some()
+        self.skills.is_some()
+            || self.lsp.is_some()
+            || self.knowledge.is_some()
             || self.memory_panel.is_some()
             || self.images.panel.is_some()
             || self.profiles.is_some()
@@ -1929,8 +1911,10 @@ impl App {
             rows.push(format!(
                 "{mark}{:<16} model:{:<10} think:{:<7} turns:{:<4} tools:{}",
                 role.name,
-                role.model
-                    .as_deref()
+                self.child_model(Some(&role.name))
+                    .as_ref()
+                    .or(role.model.as_ref())
+                    .map(String::as_str)
                     .unwrap_or(self.strings.subagents_inherit),
                 role.thinking.map(|t| t.effort()).unwrap_or("-"),
                 role.max_turns
@@ -1987,6 +1971,16 @@ impl App {
     /// 粘贴并入输入框（光标处）：保留多行结构；≥5 行显示为占位符、提交时展开。
     /// 向导输入步骤（API Key / 模型名）保持单行净化语义
     pub(crate) fn handle_paste(&mut self, text: String) {
+        if self.subagents_panel.is_some() {
+            return;
+        }
+        if let Some(p) = &mut self.skills {
+            p.paste(&text);
+            return;
+        }
+        if self.lsp.is_some() {
+            return;
+        }
         if let Some(p) = &mut self.knowledge {
             p.paste(&text);
             return;

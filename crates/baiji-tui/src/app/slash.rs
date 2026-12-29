@@ -2,7 +2,6 @@
 //! 静态命令与外部 agent 动态命令。
 
 use super::helpers::format_bytes;
-use super::pickers::SubagentsPanel;
 use super::wizard::{ConfigWizard, WizardStep};
 use super::{App, ChatLine, UiEvent};
 use tokio::sync::mpsc;
@@ -86,6 +85,8 @@ impl App {
             _ if super::advice::local(cmd) => self.advice_command(cmd, args),
             _ if super::git::local(cmd) => self.git_command(cmd, args),
             "context" => self.open_context(args),
+            "skills" => self.open_skills(args),
+            "lsp" => self.open_lsp(args),
             "index" => self.open_index(args),
             "memory" => self.open_memory(args),
             "route" => self.route_command(args),
@@ -166,7 +167,7 @@ impl App {
                     s.thinking.map(|l| l.effort()).unwrap_or("off"),
                     self.session_id,
                     if self.plan_mode { self.strings.plan_on_label } else { self.strings.plan_off_label },
-                    self.settings_summary
+                    self.session.startup_settings_summary(self.auto).as_deref().unwrap_or(&self.settings_summary)
                 )));
             }
             "config" => {
@@ -474,14 +475,9 @@ impl App {
                     }
                 }
             }
-            // 子代理角色管理面板：查看角色（agent 文件定义）+ r 热重载
             "subagents" => {
-                if self.agent_running {
-                    self.lines
-                        .push(ChatLine::System(self.strings.busy_subagents.to_string()));
-                } else {
-                    self.subagents_panel = Some(SubagentsPanel { selected: 0 });
-                }
+                self.input.clear();
+                self.open_subagents(args);
             }
             // spec 驱动：<描述> 起草 → approve（任务种子进 todo 并开跑）→ done
             "spec" => {
