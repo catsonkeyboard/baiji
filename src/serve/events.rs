@@ -108,7 +108,7 @@ pub fn run_event(event: &AgentEvent) -> Option<Value> {
 pub fn is_terminal(event: &Value) -> bool {
     matches!(
         event.get("type").and_then(Value::as_str),
-        Some("completed" | "failed" | "cancelled")
+        Some("completed" | "failed" | "cancelled" | "paused")
     )
 }
 

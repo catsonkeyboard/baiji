@@ -84,6 +84,8 @@ pub struct RemoteApprover {
     run_id: String,
     out: Outbox,
     approvals: Arc<Approvals>,
+    desktop: bool,
+    verifying: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RemoteApprover {
@@ -92,6 +94,8 @@ impl RemoteApprover {
             run_id,
             out,
             approvals,
+            desktop: false,
+            verifying: Default::default(),
         }
     }
 }
@@ -119,7 +123,30 @@ impl Approver for RemoteApprover {
         if let Some(reason) = &request.reason {
             params.insert("reason".to_string(), json!(reason));
         }
+        let verification = self.verifying.load(Ordering::Acquire);
+        if verification {
+            let Some(command) = request.args["command"].as_str() else {
+                return ConfirmationDecision::Deny(DENIED_BY_PET.into());
+            };
+            // The pet may put the summary into an OS timeout notification.
+            // Keep the full command inside the one-off approval card instead.
+            params.insert("summary".into(), json!("项目验证命令"));
+            let reason = request.reason.as_deref().unwrap_or("仅允许本次执行");
+            params.insert("reason".into(), json!(format!("{reason}\n{command}")));
+        }
         if let Some(change) = &request.file_change {
+            if self.desktop {
+                let summary = if let Some((index, total)) = request.edit_group {
+                    params.insert("editGroup".into(), json!({"index":index,"total":total}));
+                    format!(
+                        "文件 {index}/{total} · 全部审批通过后写入 · {}",
+                        change.path
+                    )
+                } else {
+                    change.path.clone()
+                };
+                params.insert("summary".into(), json!(summary));
+            }
             // 桌面协议只提供改动类型与规模。文件原文留在本地，既有 summary 和审批回复兼容。
             let kind = match (&change.before, change.replacements) {
                 (None, _) => "create",
@@ -146,7 +173,10 @@ impl Approver for RemoteApprover {
             biased;
             _ = cancel.cancelled() => ConfirmationDecision::Deny(RUN_CANCELLED.to_string()),
             // 发送端被丢弃（登记被清掉）按没有回答处理，同样拒绝
-            answer = reply => decision_from(answer.ok().flatten().as_deref()),
+            answer = reply => match decision_from(answer.ok().flatten().as_deref()) {
+                ConfirmationDecision::AllowAll if verification => ConfirmationDecision::Allow,
+                decision => decision,
+            },
         }
     }
 }
@@ -201,6 +231,16 @@ pub struct OrderedApprover {
 }
 
 impl OrderedApprover {
+    pub fn with_desktop(
+        mut self,
+        enabled: bool,
+        verifying: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.inner.desktop = enabled;
+        self.inner.verifying = verifying;
+        self
+    }
+
     pub fn new(inner: RemoteApprover, started: Arc<StartedCalls>, limit: Duration) -> Self {
         Self {
             inner,
@@ -220,7 +260,9 @@ impl Approver for OrderedApprover {
         request: ConfirmationRequest,
         cancel: &CancellationToken,
     ) -> ConfirmationDecision {
-        if let Some(call_id) = request.call_id.as_deref() {
+        if !self.inner.verifying.load(Ordering::Acquire)
+            && let Some(call_id) = request.call_id.as_deref()
+        {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {

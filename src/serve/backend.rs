@@ -29,6 +29,17 @@ fn real_env(name: &str) -> Option<String> {
 
 #[async_trait::async_trait]
 impl Backend for ConfigBackend {
+    fn favorite_models(&self) -> Vec<String> {
+        let mut models =
+            baiji_app::profiles::Library::active_favorites(&self.global).unwrap_or_default();
+        models.truncate(64);
+        models
+    }
+
+    fn session_library(&self, cwd: &std::path::Path) -> Option<baiji_app::SessionLibrary> {
+        Some(self.service.session_library(cwd))
+    }
+
     fn status(&self) -> StatusInfo {
         status_of(&self.global, None, &real_env)
     }
@@ -46,8 +57,12 @@ impl Backend for ConfigBackend {
     ) -> anyhow::Result<SessionManager> {
         // 每次现读：全局配置 + 工作目录下的项目配置。原因已经是写给用户看的中文，原样带出去
         let project = start.cwd.join(".baiji").join("config.json");
-        let cfg =
+        let mut cfg =
             load_checked(&self.global, Some(&project), &real_env).map_err(anyhow::Error::msg)?;
+        if let Some(model) = &start.desktop.model {
+            cfg.model = Some(model.clone());
+            cfg.routing.pin_model = true;
+        }
         let prepared = self
             .service
             .prepare_cancellable(
@@ -65,6 +80,13 @@ impl Backend for ConfigBackend {
                 &cancel,
             )
             .await?;
+        if start.desktop.action.is_some() {
+            let checks = baiji_app::verification::Settings::load(&start.cwd, &cfg.policy);
+            if let Some(history) = prepared.session.change_history() {
+                history.begin_task();
+            }
+            return Ok(prepared.session.with_verification(checks));
+        }
         Ok(prepared.session)
     }
 }
@@ -99,6 +121,7 @@ mod tests {
             session_id: None,
             extra_roots: vec![],
             images: vec![],
+            desktop: Default::default(),
         };
         let err = backend
             .prepare(
@@ -129,6 +152,7 @@ mod tests {
             session_id: None,
             extra_roots: vec![],
             images: vec![],
+            desktop: Default::default(),
         }
     }
 
@@ -232,6 +256,7 @@ mod tests {
             session_id: None,
             extra_roots: vec![],
             images: vec![],
+            desktop: Default::default(),
         };
         let prepare = || {
             backend.prepare(
@@ -282,6 +307,7 @@ mod tests {
             session_id: Some("gone_1".into()),
             extra_roots: vec![],
             images: vec![],
+            desktop: Default::default(),
         };
         let err = backend
             .prepare(
@@ -315,6 +341,7 @@ mod tests {
             session_id: Some("gone_2".into()),
             extra_roots: vec![],
             images: vec![],
+            desktop: Default::default(),
         };
         let started = std::time::Instant::now();
         let err = backend

@@ -64,25 +64,27 @@ pub enum Incoming {
 /// 不是 JSON、不是对象、没有 id 的通知、既无 result 也无 error 的，都返回 `None`
 /// （调用方直接丢弃，不回应）。id 只接受数字或字符串，缺失或为 `null` 视为没有 id。
 pub fn parse_line(line: &str) -> Option<Incoming> {
-    let value: Value = serde_json::from_str(line).ok()?;
-    let object = value.as_object()?;
+    let mut value: Value = serde_json::from_str(line).ok()?;
+    let object = value.as_object_mut()?;
 
-    let id = object.get("id")?;
+    let id = object.remove("id")?;
     if !(id.is_number() || id.is_string()) {
         return None;
     }
-    let id = id.clone();
 
     // 带 method 的是请求；method 不是字符串的整条丢弃
-    if let Some(method) = object.get("method") {
+    if let Some(method) = object.remove("method") {
+        let Value::String(method) = method else {
+            return None;
+        };
         return Some(Incoming::Request {
             id,
-            method: method.as_str()?.to_string(),
-            params: object.get("params").cloned().unwrap_or(Value::Null),
+            method,
+            params: object.remove("params").unwrap_or(Value::Null),
         });
     }
 
-    let result = object.get("result").cloned();
+    let result = object.remove("result");
     // `"error": null` 等同于没有 error
     let error = object
         .get("error")
@@ -131,7 +133,21 @@ pub struct ImageRef {
 
 /// `run/start` 的参数
 #[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Start,
+    Resume,
+    Verify,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Desktop {
+    pub action: Option<Action>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunStart {
+    pub desktop: Desktop,
     pub run_id: String,
     pub cwd: PathBuf,
     pub prompt: String,
@@ -142,7 +158,7 @@ pub struct RunStart {
 }
 
 /// 取非空字符串字段
-fn non_empty_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn non_empty_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
     params
         .get(key)
         .and_then(Value::as_str)
@@ -150,22 +166,55 @@ fn non_empty_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// 绝对路径且是已存在的目录
-fn existing_absolute_dir(path: &str) -> Option<PathBuf> {
+pub(super) fn existing_absolute_dir(path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
     (path.is_absolute() && path.is_dir()).then(|| path.to_path_buf())
 }
 
 /// 校验并解析 `run/start` 的参数；错误文字是英文，只在程序出错时出现
 pub fn parse_run_start(params: &Value) -> Result<RunStart, String> {
+    parse_action(params, Action::Start)
+}
+
+pub fn parse_action(params: &Value, action: Action) -> Result<RunStart, String> {
     let run_id = parse_run_id(params)?;
+    let v2 = match params.get("protocolVersion") {
+        None => false,
+        Some(v) if v.as_u64() == Some(2) => true,
+        _ => return Err("unsupported protocolVersion".into()),
+    };
+    let model = match params.get("model") {
+        None => None,
+        Some(v) if v2 && action != Action::Verify => Some(
+            v.as_str()
+                .filter(|s| baiji_app::vision::valid_model(s))
+                .ok_or("invalid model")?
+                .to_owned(),
+        ),
+        _ => return Err("model requires a protocol 2 conversation".into()),
+    };
 
     let cwd = non_empty_str(params, "cwd")
         .and_then(existing_absolute_dir)
         .ok_or("cwd must be an existing absolute directory")?;
 
-    let prompt = non_empty_str(params, "prompt")
-        .ok_or("prompt must be a non-empty string")?
-        .to_string();
+    let prompt = if action == Action::Start {
+        non_empty_str(params, "prompt")
+            .ok_or("prompt must be a non-empty string")?
+            .to_string()
+    } else {
+        if !v2
+            || non_empty_str(params, "sessionId").is_none()
+            || params.get("prompt").is_some()
+            || params.get("images").is_some()
+        {
+            return Err(
+                "resume/verify requires protocolVersion 2, sessionId and no prompt or images"
+                    .into(),
+            );
+        }
+        String::new()
+    };
 
     // 可选字段：缺失或 null 都算没有；有的话必须合法
     let session_id = match params.get("sessionId") {
@@ -207,7 +256,14 @@ pub fn parse_run_start(params: &Value) -> Result<RunStart, String> {
         Some(other) => return Err(images_error(other)),
     };
 
+    if !images.is_empty() && model.is_some() {
+        return Err("images use the configured vision model".into());
+    }
     Ok(RunStart {
+        desktop: Desktop {
+            action: v2.then_some(action),
+            model,
+        },
         run_id,
         cwd,
         prompt,
@@ -259,6 +315,29 @@ pub fn parse_run_id(params: &Value) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_controls_are_explicit_and_never_replay_prompts() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut params = json!({"runId":"r","cwd":cwd.path(),"model":"m2","prompt":"test"});
+        assert!(parse_run_start(&params).is_err());
+        params["protocolVersion"] = json!(2);
+        assert_eq!(
+            parse_run_start(&params).unwrap().desktop.model.as_deref(),
+            Some("m2")
+        );
+        assert!(parse_action(&params, Action::Resume).is_err());
+        params["model"] = json!("$KEY");
+        assert!(parse_run_start(&params).is_err());
+        params = json!({"runId":"r","cwd":cwd.path(),"protocolVersion":2});
+        assert!(parse_action(&params, Action::Resume).is_err());
+        params["sessionId"] = json!("s");
+        assert!(parse_action(&params, Action::Verify).is_ok());
+        params["prompt"] = json!("must not replay");
+        assert!(parse_action(&params, Action::Resume).is_err());
+        params["protocolVersion"] = json!(3);
+        assert!(parse_run_start(&params).is_err());
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -329,6 +408,7 @@ mod tests {
                 session_id: Some("s_1".into()),
                 extra_roots: vec![dir.path().into()],
                 images: vec![],
+                desktop: Desktop::default(),
             }
         );
         assert_eq!(

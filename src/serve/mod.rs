@@ -15,6 +15,7 @@
 
 pub mod approver;
 pub mod backend;
+mod desktop;
 pub mod events;
 pub mod images;
 pub mod status;
@@ -39,6 +40,12 @@ use wire::{Incoming, Outbox, RunStart, WireError};
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync + 'static {
     fn status(&self) -> status::StatusInfo;
+    fn favorite_models(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn session_library(&self, _cwd: &std::path::Path) -> Option<baiji_app::SessionLibrary> {
+        None
+    }
     /// 只取得会话 ID，不启动运行。供 run/start 已获取消确认的准备阶段使用。
     async fn cancelled_session(&self, _start: &RunStart) -> anyhow::Result<String> {
         anyhow::bail!("cancelled before session creation")
@@ -92,13 +99,13 @@ where
         out,
         approvals: Approvals::new(),
         runs: RunManager::default(),
+        query_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         text_slots: Arc::new(tokio::sync::Semaphore::new(128)),
     });
 
     let mut line = Vec::new();
     let read_result = loop {
-        line.clear();
-        match input.read_until(b'\n', &mut line).await {
+        match read_request(&mut input, &mut line).await {
             Ok(0) => break Ok(()),
             Ok(_) => server.handle_line(&line),
             Err(e) => break Err(e),
@@ -124,6 +131,28 @@ where
         }
     }
     read_result.map_err(|e| anyhow::Error::new(e).context("reading the protocol input failed"))
+}
+
+/// Discard empty lines and leading whitespace directly in the buffered
+/// reader. Reuse allocated space for subsequent requests, including large
+/// prompts, instead of repeatedly dropping and growing a large allocation.
+async fn read_request<R: AsyncBufRead + Unpin>(
+    input: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    line.clear();
+    loop {
+        let bytes = input.fill_buf().await?;
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let skip = bytes.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let found = skip < bytes.len();
+        input.consume(skip);
+        if found {
+            return input.read_until(b'\n', line).await;
+        }
+    }
 }
 
 /// 写任务：逐行写出，每行补换行并 flush。
@@ -171,6 +200,7 @@ struct Server {
     out: Outbox,
     approvals: Arc<Approvals>,
     runs: RunManager,
+    query_slots: Arc<tokio::sync::Semaphore>,
     text_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -208,8 +238,15 @@ impl Server {
 
     fn dispatch(self: &Arc<Self>, id: Value, method: &str, params: &Value) {
         match method {
-            "status" => self.send(wire::response(&id, self.backend.status().to_json())),
-            "run/start" => self.start_run(id, params),
+            "status" => self.send(wire::response(
+                &id,
+                desktop::status(self.backend.as_ref(), params),
+            )),
+            "session/get" | "session/list" => self.sessions(id, params, method == "session/list"),
+            "run/pause" => self.pause(&id, params),
+            "run/start" => self.start_run(id, wire::parse_run_start(params)),
+            "run/resume" => self.start_run(id, wire::parse_action(params, wire::Action::Resume)),
+            "run/verify" => self.start_run(id, wire::parse_action(params, wire::Action::Verify)),
             "run/cancel" => self.cancel_run(&id, params),
             other => self.send(wire::error_response(
                 &id,
@@ -239,8 +276,8 @@ impl Server {
         }
     }
 
-    fn start_run(self: &Arc<Self>, id: Value, params: &Value) {
-        let start = match wire::parse_run_start(params) {
+    fn start_run(self: &Arc<Self>, id: Value, parsed: Result<RunStart, String>) {
+        let start = match parsed {
             Ok(start) => start,
             Err(message) => {
                 self.send(wire::error_response(&id, wire::INVALID_PARAMS, &message));
@@ -340,15 +377,20 @@ impl Server {
         };
         // 转发方写出 tool_started 后登记调用 id，审批人等到登记才发 approval/request
         let started = Arc::new(StartedCalls::default());
-        let approver = Arc::new(OrderedApprover::new(
-            RemoteApprover::new(
-                start.run_id.clone(),
-                self.out.clone(),
-                self.approvals.clone(),
-            ),
-            started.clone(),
-            CALL_WAIT,
-        ));
+        let desktop = start.desktop.action.is_some();
+        let verifying = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let approver = Arc::new(
+            OrderedApprover::new(
+                RemoteApprover::new(
+                    start.run_id.clone(),
+                    self.out.clone(),
+                    self.approvals.clone(),
+                ),
+                started.clone(),
+                CALL_WAIT,
+            )
+            .with_desktop(desktop, verifying.clone()),
+        );
         // 取消直接丢弃发现模型或 MCP 握手的 future，不再等待远端响应。
         let session = tokio::select! {
             biased;
@@ -363,46 +405,106 @@ impl Server {
         if lease.bind_session(&session_id).is_err() {
             return wire::error_response(id, wire::RUN_START_FAILED, "session is busy");
         }
-        self.send(wire::response(id, json!({ "sessionId": session_id })));
-        let terminal = if lease.control().cancel.is_cancelled() {
-            json!({ "type": "cancelled" })
+        let input = if start.desktop.action == Some(wire::Action::Resume) {
+            match session.continue_task().await {
+                Ok(prompt) => prompt.to_owned(),
+                Err(e) => return prepare_error(id, &e),
+            }
         } else {
-            let request = RunRequest {
-                input: images::input_with_placeholders(&start.prompt, &start.images),
-                images,
-                vision: None,
-                references: None,
-            };
-            let run = session.run_streaming(request, lease.control(), |event| async {
-                if let Some(wire_event) = events::run_event(&event) {
-                    let permit = if matches!(event, AgentEvent::TextDelta { .. }) {
-                        self.text_slots.clone().acquire_owned().await.ok()
-                    } else {
-                        None
-                    };
-                    let _ = self.out.send(wire::OutputLine {
-                        text: run_event_line(&start.run_id, wire_event),
-                        permit,
-                    });
-                    // 先入队 tool_started 再通知审批人，保证协议顺序。
-                    match event {
-                        AgentEvent::ToolStarted { id, .. } => started.started(&id),
-                        AgentEvent::ToolFinished { id, .. } => started.finished(&id),
-                        _ => {}
-                    }
-                }
-            });
-            AssertUnwindSafe(run)
-                .catch_unwind()
-                .await
-                .map(|result| {
-                    events::run_event(&RunSummary::terminal(result)).expect("terminal event")
-                })
-                .unwrap_or_else(|_| {
-                    warn!("run {} panicked", start.run_id);
-                    json!({ "type": "failed", "error": INTERNAL_ERROR })
-                })
+            images::input_with_placeholders(&start.prompt, &start.images)
         };
+        self.send(wire::response(id, json!({ "sessionId": session_id })));
+        let execute = async {
+            let terminal = if cancel.is_cancelled() {
+                AgentEvent::Interrupted
+            } else if start.desktop.action == Some(wire::Action::Verify) {
+                AgentEvent::RunCompleted {
+                    answer: String::new(),
+                }
+            } else {
+                let request = RunRequest {
+                    input,
+                    images,
+                    vision: None,
+                    references: None,
+                };
+                let workflow = desktop.then(|| session.workflow_snapshot());
+                let run = session
+                    .run_streaming(request, lease.control(), |event| {
+                        let workflow = &workflow;
+                        let session = &session;
+                        let started = &started;
+                        async move {
+                            if let Some(wire_event) = events::run_event(&event) {
+                                let permit = if matches!(event, AgentEvent::TextDelta { .. }) {
+                                    self.text_slots.clone().acquire_owned().await.ok()
+                                } else {
+                                    None
+                                };
+                                let _ = self.out.send(wire::OutputLine {
+                                    text: run_event_line(&start.run_id, wire_event),
+                                    permit,
+                                });
+                                match &event {
+                                    AgentEvent::ToolStarted { id, .. } => started.started(id),
+                                    AgentEvent::ToolFinished { id, .. } => started.finished(id),
+                                    _ => {}
+                                }
+                            }
+                            if let Some(workflow) = workflow
+                                && matches!(
+                                    event,
+                                    AgentEvent::TurnStarted { .. }
+                                        | AgentEvent::ToolFinished { .. }
+                                        | AgentEvent::TurnFinished { .. }
+                                )
+                            {
+                                if matches!(event, AgentEvent::TurnStarted { .. }) {
+                                    lease.enable_pause();
+                                }
+                                let todos =
+                                    session.todo_store().map(|t| t.items()).unwrap_or_default();
+                                let mut task = workflow.live_progress(
+                                    &todos,
+                                    baiji_app::TaskStatus::Running,
+                                    session.task_usage(),
+                                );
+                                if let AgentEvent::TurnStarted { turn } = event {
+                                    task.turns = turn;
+                                }
+                                self.emit_task(start, session, &task);
+                            }
+                        }
+                    })
+                    .await;
+                match run {
+                    Ok(ref summary)
+                        if desktop && !summary.cancelled && summary.unresolved_edits > 0 =>
+                    {
+                        AgentEvent::RunFailed {
+                            error: format!(
+                                "仍有 {} 个文件修改未完成，请检查变更后继续。",
+                                summary.unresolved_edits
+                            ),
+                        }
+                    }
+                    other => RunSummary::terminal(other),
+                }
+            };
+            if desktop {
+                self.finalize(start, &session, lease, terminal, &verifying)
+                    .await
+            } else {
+                events::run_event(&terminal).expect("terminal event")
+            }
+        };
+        let terminal = AssertUnwindSafe(execute)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                warn!("run {} panicked", start.run_id);
+                json!({ "type": "failed", "error": INTERNAL_ERROR })
+            });
         run_event_line(&start.run_id, terminal)
     }
 }
@@ -924,6 +1026,149 @@ mod tests {
             peer.recv().await,
             json!({"id": 2, "error": {"code": -32601, "message": "unknown method foo/bar"}})
         );
+    }
+
+    #[tokio::test]
+    async fn framing_skips_whitespace_before_buffering_and_keeps_json_and_eof_intact() {
+        let mut data = vec![b' '; 1024 * 1024];
+        data.extend_from_slice(b"\r\n\t {\"id\":1,\"value\":\"  x  \"}\n  second\n   third");
+        let mut input = BufReader::with_capacity(71, data.as_slice());
+        let mut line = Vec::new();
+        for expected in ["{\"id\":1,\"value\":\"  x  \"}\n", "second\n", "third"] {
+            assert_eq!(
+                read_request(&mut input, &mut line).await.unwrap(),
+                expected.len()
+            );
+            assert_eq!(line, expected.as_bytes());
+            assert!(line.capacity() < 1024);
+        }
+        assert_eq!(read_request(&mut input, &mut line).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn desktop_pause_during_approval_then_resume_after_restart() {
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut peer = Peer::start(backend.clone());
+        peer.send(&json!({"id":0,"method":"status","params":{"protocolVersion":2}}))
+            .await;
+        let hello = peer.recv().await;
+        assert_eq!(hello["result"]["protocolVersion"], 2);
+        assert!(
+            hello["result"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("run/resume"))
+        );
+        let mut request = run_start(1, "p1", cwd.path(), "note");
+        request["params"]["protocolVersion"] = json!(2);
+        peer.send(&request).await;
+        let id = peer.recv().await["result"]["sessionId"].clone();
+        assert!(id.is_string());
+        let (approval, seen) = peer.recv_approval("p1").await;
+        assert!(
+            events_of(&seen, "p1")
+                .iter()
+                .any(|e| e["type"] == "progress" && e["task"]["status"] == "running")
+        );
+        peer.send(&json!({"id":2,"method":"run/pause","params":{"runId":"p1"}}))
+            .await;
+        assert_eq!(
+            peer.recv().await,
+            json!({"id":2,"result":{"accepted":true}})
+        );
+        peer.send(&json!({"id":approval["id"],"result":{"decision":"allow_all"}}))
+            .await;
+        let seen = peer.recv_until(|m| is_terminal_of(m, "p1")).await;
+        let events = events_of(&seen, "p1");
+        assert_eq!(events.last().unwrap()["type"], "paused");
+        assert_eq!(events[events.len() - 2]["task"]["canResume"], true);
+        peer.close().await;
+        peer.join().await;
+        let mut peer = Peer::start(backend.clone());
+        let request = json!({"id":3,"method":"run/resume","params":{"runId":"p2","protocolVersion":2,"cwd":cwd.path(),"sessionId":id}});
+        peer.send(&request).await;
+        assert_eq!(peer.recv().await["result"]["sessionId"], id);
+        let seen = peer.recv_until(|m| is_terminal_of(m, "p2")).await;
+        assert_eq!(events_of(&seen, "p2").last().unwrap()["type"], "completed");
+        peer.send(&request).await;
+        assert_eq!(peer.recv().await["error"]["code"], wire::RUN_START_FAILED);
+        peer.close().await;
+        peer.join().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_stop_is_terminal_while_legacy_clients_cannot_pause() {
+        let backend = TestBackend::new(false);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut peer = Peer::start(backend.clone());
+        for desktop in [false, true] {
+            let mut start = run_start(1, "stop", cwd.path(), "note");
+            if desktop {
+                start["params"]["protocolVersion"] = json!(2);
+            }
+            peer.send(&start).await;
+            let id = peer.recv().await["result"]["sessionId"].clone();
+            peer.recv_approval("stop").await;
+            if !desktop {
+                peer.send(&json!({"id":2,"method":"run/pause","params":{"runId":"stop"}}))
+                    .await;
+                assert_eq!(peer.recv().await["result"]["accepted"], false);
+            }
+            peer.send(&json!({"id":3,"method":"run/cancel","params":{"runId":"stop"}}))
+                .await;
+            assert_eq!(peer.recv().await["result"]["cancelled"], true);
+            let seen = peer.recv_until(|m| is_terminal_of(m, "stop")).await;
+            let events = events_of(&seen, "stop");
+            assert_eq!(events.last().unwrap()["type"], "cancelled");
+            if desktop {
+                let task = &events[events.len() - 2]["task"];
+                assert_eq!(task["status"], "cancelled");
+                assert_eq!(task["canResume"], false);
+                peer.send(&json!({"id":4,"method":"run/resume","params":{"protocolVersion":2,"runId":"other","cwd":cwd.path(),"sessionId":id}})).await;
+                assert_eq!(peer.recv().await["error"]["code"], wire::RUN_START_FAILED);
+            }
+        }
+        assert!(backend.notes().is_empty());
+        peer.close().await;
+        peer.join().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_readback_is_project_scoped_and_does_not_require_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let backend = Arc::new(backend::ConfigBackend::new(
+            home.path().into(),
+            home.path().join("missing.json"),
+        ));
+        let key = baiji_harness::JsonlStore::new(home.path().join("sessions"))
+            .empty_session(baiji_harness::project_key(work.path()))
+            .unwrap();
+        let mut peer = Peer::start(backend);
+        for (cwd, owned) in [(work.path(), true), (home.path(), false)] {
+            peer.send(&json!({"id":1,"method":"session/list","params":{"cwd":cwd}}))
+                .await;
+            let list = peer.recv().await;
+            assert_eq!(
+                list["result"]["sessions"].as_array().unwrap().len(),
+                usize::from(owned)
+            );
+            peer.send(&json!({"id":2,"method":"session/get","params":{"cwd":cwd,"sessionId":key}}))
+                .await;
+            let state = peer.recv().await;
+            if owned {
+                assert_eq!(
+                    state["result"],
+                    json!({"sessionId":key,"busy":false,"task":null})
+                );
+            } else {
+                assert_eq!(state["error"]["code"], wire::SESSION_NOT_FOUND);
+            }
+        }
+        assert!(!home.path().join("missing.json").exists());
+        peer.close().await;
+        peer.join().await;
     }
 
     #[tokio::test]

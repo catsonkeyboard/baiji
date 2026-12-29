@@ -267,7 +267,29 @@ fn resolve(name: &str, raw: &Raw, model: Option<&str>) -> Result<Resolved> {
 }
 
 impl Library {
+    /// Only model IDs from the active global profile. No discovery or project reads.
+    pub fn active_favorites(path: &Path) -> Result<Vec<String>> {
+        let mut lib = Self::read_global(path)?;
+        Ok(lib
+            .profiles
+            .favorites
+            .remove(&lib.profiles.active)
+            .unwrap_or_default())
+    }
+
     pub fn open(path: &Path, root: &Path) -> Result<Self> {
+        let mut lib = Self::read_global(path)?;
+        let project = root.join(".baiji/config.json");
+        if project.try_exists().map_err(|_| Error::Read)?
+            && project.canonicalize().map_err(|_| Error::Read)? != lib.target
+        {
+            let p = config_file::read(&project).map_err(|_| Error::Read)?;
+            lib.project_override = p.get("model").is_some() || p.get("vision_model").is_some();
+        }
+        Ok(lib)
+    }
+
+    fn read_global(path: &Path) -> Result<Self> {
         let target = path.canonicalize().map_err(|_| Error::Read)?;
         let original = config_file::read(&target)
             .map_err(|_| Error::Read)?
@@ -293,21 +315,12 @@ impl Library {
         {
             return Err(Error::Invalid);
         }
-        let project = root.join(".baiji/config.json");
-        let project_override = if project.try_exists().map_err(|_| Error::Read)?
-            && project.canonicalize().map_err(|_| Error::Read)? != target
-        {
-            let p = config_file::read(&project).map_err(|_| Error::Read)?;
-            p.get("model").is_some() || p.get("vision_model").is_some()
-        } else {
-            false
-        };
         Ok(Self {
             path: path.into(),
             target,
             original,
             profiles,
-            project_override,
+            project_override: false,
         })
     }
     pub fn active(&self) -> &str {

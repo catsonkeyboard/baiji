@@ -13,6 +13,15 @@ struct Entry {
     session: Option<String>,
     control: Arc<RunControl>,
     task: JoinHandle<()>,
+    phase: Phase,
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Preparing,
+    Active,
+    Pausing,
+    Finishing,
 }
 
 #[derive(Default)]
@@ -63,6 +72,7 @@ impl RunManager {
                 session,
                 control,
                 task,
+                phase: Phase::Preparing,
             },
         );
         Ok(())
@@ -71,15 +81,39 @@ impl RunManager {
     /// 先同步入队取消响应再触发令牌，确保响应不落在终结事件后。回调不得阻塞或重入。
     pub fn cancel(&self, id: &str, acknowledge: impl FnOnce(bool)) {
         let runs = self.runs.lock().unwrap();
-        let live = runs
-            .get(id)
-            .filter(|entry| !entry.control.cancel.is_cancelled());
+        let live = runs.get(id).filter(|entry| {
+            entry.phase != Phase::Finishing && !entry.control.cancel.is_cancelled()
+        });
         // 客户端回调异常不能污染整个登记表。释放锁后再把 panic 交回调用方。
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| acknowledge(live.is_some()))) {
             drop(runs);
             resume_unwind(panic);
         }
         if let Some(entry) = live {
+            entry.control.cancel.cancel();
+        }
+    }
+
+    pub fn session_busy(&self, id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap()
+            .values()
+            .any(|entry| entry.session.as_deref() == Some(id))
+    }
+
+    /// Pause is cooperative. The owner persists the checkpoint before reporting success.
+    pub fn pause(&self, id: &str, acknowledge: impl FnOnce(bool)) {
+        let mut runs = self.runs.lock().unwrap();
+        let live = runs
+            .get_mut(id)
+            .filter(|e| e.phase == Phase::Active && !e.control.cancel.is_cancelled());
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| acknowledge(live.is_some()))) {
+            drop(runs);
+            resume_unwind(panic);
+        }
+        if let Some(entry) = live {
+            entry.phase = Phase::Pausing;
             entry.control.cancel.cancel();
         }
     }
@@ -107,6 +141,38 @@ impl RunManager {
 impl RunLease {
     pub fn control(&self) -> &RunControl {
         &self.control
+    }
+
+    /// Only after the harness has recorded a checkpoint can we accept a pause.
+    pub fn enable_pause(&self) {
+        self.with_entry(|entry| {
+            if entry.phase == Phase::Preparing {
+                entry.phase = Phase::Active;
+            }
+        });
+    }
+
+    /// Stop accepting requests before writing the final checkpoint. EOF drains
+    /// the registry, so a disconnected client never counts as an explicit stop.
+    pub fn finish_intervention(&self) -> Option<crate::Intervention> {
+        self.with_entry(
+            |entry| match std::mem::replace(&mut entry.phase, Phase::Finishing) {
+                Phase::Pausing => Some(crate::Intervention::Pause),
+                Phase::Active if entry.control.cancel.is_cancelled() => {
+                    Some(crate::Intervention::Stop)
+                }
+                _ => None,
+            },
+        )
+        .flatten()
+    }
+
+    fn with_entry<T>(&self, f: impl FnOnce(&mut Entry) -> T) -> Option<T> {
+        let runs = self.runs.upgrade()?;
+        let mut runs = runs.lock().unwrap();
+        runs.get_mut(&self.id)
+            .filter(|e| Arc::ptr_eq(&e.control, &self.control))
+            .map(f)
     }
 
     /// 新建会话在通知客户端前绑定。恢复会话也再检查重放出的真实 id。
