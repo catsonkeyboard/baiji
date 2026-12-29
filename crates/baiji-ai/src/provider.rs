@@ -63,6 +63,12 @@ pub trait Provider: Send + Sync {
     /// 模型名
     fn model(&self) -> &str;
 
+    /// The accepted target of this request chain, or the configured primary
+    /// before any response. No endpoint or credential information.
+    fn serving_model(&self) -> (&str, &str) {
+        (self.provider_name(), self.model())
+    }
+
     /// 展示名（如 "anthropic"、"openai"）
     fn provider_name(&self) -> &str;
 }
@@ -173,26 +179,46 @@ pub fn endpoint(base_url: &str, resource: &str) -> String {
     url.into()
 }
 
+/// Prevent a model value copied from credentials or a gateway URL from
+/// crossing into local accounting and subagent metadata.
+pub fn display_model<'a>(model: &'a str, key: &str) -> &'a str {
+    if (!key.is_empty() && (model == key || (key.len() >= 8 && model.contains(key))))
+        || model.contains("://")
+        || model.contains(['?', '#'])
+        || model.starts_with('/')
+    {
+        "[redacted]"
+    } else {
+        model
+    }
+}
+
 /// 根据配置构建 Provider
 pub fn build_provider(config: ProviderConfig) -> Result<Arc<dyn Provider>> {
+    build_named_provider(config, "")
+}
+
+/// Preserve the actual vendor ID even when several vendors use the same wire format.
+pub fn build_named_provider(config: ProviderConfig, vendor: &str) -> Result<Arc<dyn Provider>> {
+    let vendor = (!vendor.is_empty()).then(|| vendor.to_owned());
     match config.protocol {
-        Protocol::Anthropic => Ok(Arc::new(AnthropicProvider::new(
-            config.base_url,
-            config.api_key,
-            config.model,
-        ))),
-        Protocol::OpenAIChat => Ok(Arc::new(OpenAIProvider::new(
-            ApiType::ChatCompletions,
-            config.base_url,
-            config.api_key,
-            config.model,
-        ))),
-        Protocol::OpenAIResponses => Ok(Arc::new(OpenAIProvider::new(
-            ApiType::Responses,
-            config.base_url,
-            config.api_key,
-            config.model,
-        ))),
+        Protocol::Anthropic => {
+            let mut provider =
+                AnthropicProvider::new(config.base_url, config.api_key, config.model);
+            provider.vendor = vendor;
+            Ok(Arc::new(provider))
+        }
+        protocol => {
+            let api = match protocol {
+                Protocol::OpenAIChat => ApiType::ChatCompletions,
+                Protocol::OpenAIResponses => ApiType::Responses,
+                _ => unreachable!(),
+            };
+            let mut provider =
+                OpenAIProvider::new(api, config.base_url, config.api_key, config.model);
+            provider.vendor = vendor;
+            Ok(Arc::new(provider))
+        }
     }
 }
 

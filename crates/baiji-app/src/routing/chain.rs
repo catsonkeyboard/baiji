@@ -373,6 +373,17 @@ impl Provider for Chain {
     fn model(&self) -> &str {
         &self.targets[0].model.provider_config.model
     }
+    fn serving_model(&self) -> (&str, &str) {
+        let owner = *self.owner.lock().unwrap();
+        let target = owner
+            .and_then(|(key, _)| self.targets.iter().find(|c| c.key == key))
+            .unwrap_or(&self.targets[0]);
+        let cfg = &target.model.provider_config;
+        (
+            target.model.vendor.id,
+            baiji_ai::provider::display_model(&cfg.model, &cfg.api_key),
+        )
+    }
     fn manages_retries(&self) -> bool {
         self.targets.len() > 1
     }

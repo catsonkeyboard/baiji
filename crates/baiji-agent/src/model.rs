@@ -191,9 +191,11 @@ impl ModelHandle {
             )
         };
         let name = config.model.clone();
+        let vendor = parent.provider.serving_model().0.to_owned();
         let provider = cell
             .get_or_try_init(|| async move {
-                tokio::task::spawn_blocking(move || baiji_ai::build_provider(config)).await?
+                tokio::task::spawn_blocking(move || baiji_ai::build_named_provider(config, &vendor))
+                    .await?
             })
             .await;
         let Ok(provider) = provider else {

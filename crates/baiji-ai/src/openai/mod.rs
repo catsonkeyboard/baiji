@@ -52,6 +52,7 @@ pub struct OpenAIProvider {
     base_url: String,
     api_key: String,
     model: String,
+    pub(crate) vendor: Option<String>,
     api_type: ApiType,
 }
 
@@ -62,6 +63,7 @@ impl OpenAIProvider {
             base_url,
             api_key,
             model,
+            vendor: None,
             api_type,
         }
     }
@@ -170,6 +172,14 @@ impl Provider for OpenAIProvider {
         &self.model
     }
 
+    fn serving_model(&self) -> (&str, &str) {
+        (
+            self.vendor
+                .as_deref()
+                .unwrap_or_else(|| self.provider_name()),
+            crate::provider::display_model(&self.model, &self.api_key),
+        )
+    }
     fn provider_name(&self) -> &str {
         "openai"
     }

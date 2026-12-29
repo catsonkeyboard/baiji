@@ -27,6 +27,7 @@ pub struct AnthropicProvider {
     base_url: String,
     api_key: String,
     model: String,
+    pub(crate) vendor: Option<String>,
     /// 显式 prompt caching 断点（cache_control）。默认只对官方 api.anthropic.com 开启：
     /// 官方 API 不加断点就完全不缓存；第三方 Anthropic 兼容端点多为自动前缀缓存，
     /// 且未必接受该字段
@@ -42,6 +43,7 @@ impl AnthropicProvider {
             base_url,
             api_key,
             model,
+            vendor: None,
             prompt_caching,
         }
     }
@@ -339,6 +341,14 @@ impl Provider for AnthropicProvider {
         &self.model
     }
 
+    fn serving_model(&self) -> (&str, &str) {
+        (
+            self.vendor
+                .as_deref()
+                .unwrap_or_else(|| self.provider_name()),
+            crate::provider::display_model(&self.model, &self.api_key),
+        )
+    }
     fn provider_name(&self) -> &str {
         "anthropic"
     }

@@ -210,7 +210,7 @@ pub(crate) fn build_model(
         }
     );
     // clone 留底：子代理角色的 model 字段按此原料构建独立 provider
-    let provider = baiji_ai::build_provider(provider_config.clone())?;
+    let provider = baiji_ai::build_named_provider(provider_config.clone(), vendor.id)?;
     info!("model: {}", provider_config.model);
 
     Ok(ModelSetup {

@@ -46,8 +46,8 @@ impl SessionManager {
                 }
                 let provider =
                     crate::settings::provider_config(&settings).map_err(|_| Error::Provider)?;
-                let client =
-                    baiji_ai::build_provider(provider.clone()).map_err(|_| Error::Provider)?;
+                let client = baiji_ai::build_named_provider(provider.clone(), &settings.vendor)
+                    .map_err(|_| Error::Provider)?;
                 Some((settings, client, provider))
             } else {
                 None

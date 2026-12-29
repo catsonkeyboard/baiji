@@ -24,7 +24,7 @@ pub use error::{
 pub use models::{
     ModelInfo, ModelLimits, discover_models, list_models, model_limits, pick_default_model,
 };
-pub use provider::{Protocol, Provider, ProviderConfig, build_provider};
+pub use provider::{Protocol, Provider, ProviderConfig, build_named_provider, build_provider};
 pub use types::{
     ChatRequest, ChatResponse, ImagePart, Message, ReasoningBlock, Role, StopReason, StreamChunk,
     ThinkingLevel, TokenUsage, ToolCall, ToolDefinition, ToolResult, ToolStatus,
