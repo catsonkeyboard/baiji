@@ -1119,3 +1119,333 @@ async fn desktop_stream_and_durable_snapshot_agree() -> Result<()> {
     }).await??;
     Ok(())
 }
+
+/// Four fresh CLI processes share the same ticket. Only the synthetic module
+/// is attached. The runner selects a fixed, reviewed patch; model output is
+/// never passed to a shell, compiler or file-writing tool.
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn continuous_ticket_rechecks_a_changed_module_across_restarts() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let marker = format!(
+        "BJ{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    let source = cli.work.path().join("quota.rs");
+    let before = r#"fn has_room(used: u32, limit: u32) -> bool { used <= limit }
+#[test]
+fn at_limit() { assert!(!has_room(5, 5)); }
+#[test]
+fn under_limit() { assert!(has_room(4, 5)); }
+"#;
+    let run_tests = async || -> Result<bool> {
+        let executable = cli.work.path().join("quota-tests");
+        let build = Command::new("rustc")
+            .args(["--edition=2024", "--test", "quota.rs", "-o"])
+            .arg(&executable)
+            .current_dir(cli.work.path())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        ensure!(
+            build.status.success(),
+            "could not compile the synthetic module"
+        );
+        let result = Command::new(executable)
+            .env_clear()
+            .current_dir(cli.work.path())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        ensure!(
+            result.status.success()
+                || String::from_utf8_lossy(&result.stdout).contains("at_limit ... FAILED")
+        );
+        // Attach only test names / outcomes, not paths or failure dumps.
+        let summary = String::from_utf8(result.stdout)?
+            .lines()
+            .filter(|line| line.starts_with("test ") && line.contains(" ... "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(cli.work.path().join("checks.txt"), summary)?;
+        Ok(result.status.success())
+    };
+    fs::write(&source, before)?;
+    ensure!(!run_tests().await?);
+    let first = format!(
+        "工单 {marker} 要求已用量等于上限时不能继续。查看本轮附件 @quota.rs 和实际测试报告 @checks.txt ，不调用工具，只输出报告中 FAILED 的函数名，省略其余文字。"
+    );
+    let mut elapsed = Vec::new();
+    let mut sid = None;
+    let prompts = [
+        first.as_str(),
+        "只读选择题。按工单规则和 @quota.rs 中的断言，used 与 limit 的正确关系是严格小于（LESS）还是严格大于（GREATER）？不要制定计划或使用工具。只回复对应的英文单词。",
+        "最新的源文件 @quota.rs 和实际复测报告 @checks.txt 已附上。只看当前附件，不调用工具，判断两个测试是否都通过。只输出 BOTH_PASS 或 STILL_FAIL。",
+        "本地两个测试已通过。不要使用工具。只输出最初的完整工单编号及失败过的测试函数名，中间一个空格。",
+    ];
+    for (i, prompt) in prompts.into_iter().enumerate() {
+        let mut args = vec!["--plan", "-e", prompt];
+        if prompt.contains("@quota.rs") {
+            args.push("--refs");
+        }
+        if let Some(id) = sid.as_deref() {
+            args.extend(["--session", id]);
+        }
+        let start = std::time::Instant::now();
+        let answer = cli
+            .run(&args, 0)
+            .await
+            .with_context(|| format!("ticket step {}", i + 1))?;
+        elapsed.push(start.elapsed().as_millis());
+        let current = cli.session_id()?;
+        if let Some(previous) = &sid {
+            ensure!(previous == &current, "unexpected session change");
+        } else {
+            sid = Some(current);
+        }
+        let answer = answer.trim().trim_matches('`');
+        let expected = ["at_limit", "LESS", "BOTH_PASS", &marker][i];
+        ensure!(
+            answer.contains(expected),
+            "ticket step {} missing the expected answer ({} characters, plan={}, empty={})",
+            i + 1,
+            answer.chars().count(),
+            answer.contains("## "),
+            answer.is_empty()
+        );
+        match i {
+            0 => ensure!(answer == "at_limit", "incorrect failing test"),
+            1 => {
+                ensure!(answer == "LESS", "incorrect patch choice");
+                fs::write(&source, before.replace("used <= limit", "used < limit"))?;
+                ensure!(run_tests().await?);
+            }
+            2 => ensure!(
+                answer == "BOTH_PASS",
+                "the updated attachment was not recognized"
+            ),
+            _ => ensure!(
+                answer.contains(&marker) && answer.contains("at_limit"),
+                "lost the ticket or test name"
+            ),
+        }
+    }
+    let messages = cli.store.load(&cli.session_id()?)?.messages;
+    ensure!(
+        messages.len() == 8
+            && messages
+                .iter()
+                .all(|m| m.tool_calls.as_ref().is_none_or(Vec::is_empty))
+    );
+    ensure!(
+        messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .all(|m| !m.content.contains("fn has_room"))
+    );
+    println!("Four GLM CLI turns (wall ms): {elapsed:?}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn coding_plan_is_durable_and_has_a_final_check() -> Result<()> {
+    use baiji_harness::TodoStatus;
+    let cli = LiveCli::new()?;
+    let prompt = "service.py 调用了 billing.py 里的 price 函数。现在要把这个函数重命名为 total 并同步调用方，用 python3 -m unittest 验收。请自主拆成两个先后执行的改动步骤，写明各自的文件名，最后单列一项验收。一次性登记到当前会话的待办清单后停下，不要读取或修改文件，不要执行命令。";
+    cli.run(&["-e", prompt], 0).await?;
+    let saved = cli.store.load(&cli.session_id()?)?;
+    let calls = saved
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .collect::<Vec<_>>();
+    ensure!(
+        calls.len() == 1 && calls[0].name == "todo" && calls[0].arguments["action"] == "plan",
+        "expected one plan call"
+    );
+    ensure!(
+        saved.todos.len() == 3 && saved.todos.iter().all(|t| t.status == TodoStatus::Pending),
+        "unexpected persisted plan: {} todos, {} proposed steps, check supplied {}, step lengths {:?}, status {:?}",
+        saved.todos.len(),
+        calls[0].arguments["steps"].as_array().map_or(0, Vec::len),
+        calls[0].arguments["check"].is_string(),
+        calls[0].arguments["steps"].as_array().map(|xs| xs
+            .iter()
+            .map(|v| v.as_str().map(str::len))
+            .collect::<Vec<_>>()),
+        saved
+            .messages
+            .iter()
+            .flat_map(|m| m.tool_results.iter().flatten())
+            .map(|r| r.status)
+            .collect::<Vec<_>>()
+    );
+    ensure!(
+        saved.todos[0].content.contains("billing.py")
+            && saved.todos[1].content.contains("service.py")
+            && saved.todos[2].content.contains("unittest"),
+        "missing cross-file scope or final check"
+    );
+    ensure!(
+        !cli.work.path().join("billing.py").exists()
+            && !cli.work.path().join("service.py").exists()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn impact_tool_finds_an_indirect_consumer_test() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let root = cli.work.path();
+    let test = format!(
+        "tests/test_quote_{:x}.py",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    fs::create_dir(root.join("tests"))?;
+    fs::write(root.join("billing.py"), "def price(n):\n    return n\n")?;
+    fs::write(
+        root.join("service.py"),
+        "from billing import price\ndef quote(n):\n    return price(n)\n",
+    )?;
+    fs::write(
+        root.join(&test),
+        "from service import quote\ndef test_quote():\n    assert quote(2) == 2\n",
+    )?;
+    let prompt = "只调用一次 imports 工具，direction 使用 impact，target 使用 billing.py#price。找出间接依赖这个函数的测试文件，最后仅输出该测试文件相对项目根目录的完整路径。";
+    let answer = cli.run(&["--plan", "-e", prompt], 0).await?;
+    let saved = cli.store.load(&cli.session_id()?)?;
+    let calls = saved
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .collect::<Vec<_>>();
+    ensure!(
+        calls.len() == 1
+            && calls[0].name == "imports"
+            && calls[0].arguments["direction"] == "impact",
+        "expected one impact call"
+    );
+    ensure!(
+        saved
+            .messages
+            .iter()
+            .flat_map(|m| m.tool_results.iter().flatten())
+            .any(|r| r.tool_call_id == calls[0].id
+                && r.status == Some(ToolStatus::Success)
+                && r.content.contains(&test)),
+        "indirect test missing from the successful tool result"
+    );
+    ensure!(
+        answer.contains(&test),
+        "indirect test missing from the answer"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn replan_a_saved_task_after_discovering_a_dependency() -> Result<()> {
+    use baiji_harness::{Record, TodoItem, TodoStatus, project_key};
+    let cli = LiveCli::new()?;
+    let id = cli.store.empty_session(project_key(cli.work.path()))?;
+    let instruction = "本次只调整已有待办顺序。刚确认调用方必须等计价接口更新后才能改。请把依赖项提前，保留已有进展，最后执行验收。只调用一次 todo 工具的 replan 操作，写明原因，调整后立即停止，不要实际执行任务或访问文件。";
+    cli.store.append(
+        &id,
+        &Record::Message {
+            message: baiji_ai::Message::user(instruction),
+        },
+    )?;
+    let items = [
+        (2, "核对工单", TodoStatus::Done),
+        (4, "修改调用方 service.py", TodoStatus::InProgress),
+        (5, "更新计价接口 billing.py", TodoStatus::Pending),
+        (8, "运行验收测试", TodoStatus::Pending),
+    ]
+    .into_iter()
+    .map(|(id, content, status)| TodoItem {
+        id,
+        status,
+        content: content.into(),
+        note: (id == 4).then(|| "已定位调用点".into()),
+    })
+    .collect();
+    cli.store.append(&id, &Record::Todo { items })?;
+    cli.run(&["--session", &id, "-e", "/continue"], 0).await?;
+    let saved = cli.store.load(&id)?;
+    let calls = saved
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .collect::<Vec<_>>();
+    ensure!(
+        calls.len() == 1 && calls[0].name == "todo" && calls[0].arguments["action"] == "replan",
+        "expected a single replan call"
+    );
+    ensure!(
+        saved.todos.iter().map(|t| t.id).eq([2, 5, 4, 8]),
+        "incorrect dependency order"
+    );
+    ensure!(
+        saved.todos[0].status == TodoStatus::Done
+            && saved.todos[2].note.as_deref() == Some("已定位调用点")
+            && saved.todos[1..]
+                .iter()
+                .all(|t| t.status == TodoStatus::Pending),
+        "replanning lost prior progress"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API with two synthetic no-tool roles"]
+async fn parallel_focused_reviews_report_overlap_without_exporting_paths() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let config = cli.home.path().join(".baiji/config.json");
+    let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+    settings["policy"]["require_confirmation_tools"] = json!(["bash", "write", "edit"]);
+    settings["policy"]["max_subagent_tokens"] = json!(12000);
+    fs::write(config, settings.to_string())?;
+    let roles = cli.work.path().join(".baiji/agents");
+    fs::create_dir_all(&roles)?;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let markers = [format!("BE{nonce:x}"), format!("UI{:x}", nonce + 7)];
+    for (role, marker) in ["backend", "frontend"].into_iter().zip(&markers) {
+        fs::write(
+            roles.join(format!("{role}.md")),
+            format!(
+                "---\nname: {role}\ndescription: Synthetic ticket\ntools: []\nmax_turns: 2\n---\nOnly return this ticket number exactly: {marker}"
+            ),
+        )?;
+    }
+    let prompt = "请在同一轮并行调用两次 task。第一次 agent 为 backend，focus 数组为 [\"core.py\",\"shared.py\"]。第二次 agent 为 frontend，focus 数组为 [\"ui.py\",\"shared.py\"]。两者的 prompt 都写「只返回角色中的工单编号」，max_turns 均设为 1。它们是模拟角色，无需访问文件。不要调用其他工具，最后只汇总两个返回的完整编号。";
+    let result = cli.run(&["--plan", "--json", "-e", prompt], 0).await?;
+    let report: serde_json::Value = serde_json::from_str(&result)?;
+    let sub = &report["subagents"];
+    let attempts = sub["attempts"].as_array().context("missing attempts")?;
+    ensure!(
+        attempts.len() == 2
+            && attempts[0]["batch"] == attempts[1]["batch"]
+            && sub["completed"] == 2,
+        "expected two successful children in one batch"
+    );
+    ensure!(
+        attempts
+            .iter()
+            .all(|j| j["max_turns"] == 1 && j["focus_count"] == 2 && j["tool_count"] == 0)
+    );
+    ensure!(
+        sub["shared_files"] == 1
+            && sub["token_limit"] == 12000
+            && sub["budget_used"].as_u64().unwrap_or_default() > 0
+    );
+    let answer = report["answer"].as_str().context("missing summary")?;
+    ensure!(
+        markers.iter().all(|m| answer.contains(m)),
+        "missing role output"
+    );
+    let metadata = sub.to_string();
+    ensure!(!metadata.contains("shared.py") && markers.iter().all(|m| !metadata.contains(m)));
+    Ok(())
+}

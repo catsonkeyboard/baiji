@@ -3,10 +3,12 @@
 Run python3 -B scripts/verify_projects.py after building the release binary.
 Maven dependencies and pytest must already be available locally.
 """
+import argparse
 import asyncio
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 
@@ -98,6 +100,35 @@ class CalcTest {
         "class Calc { static int answer() { return 42; } }\n", ["mvn -B -pl"]
 
 
+def gradle(root):
+    # The distribution supplies JUnit 4 and Hamcrest. No repositories,
+    # wrapper download, user init scripts or resident daemon are needed.
+    put(root, "settings.gradle", "include 'modules:core', 'modules:other'\n")
+    put(root, "build.gradle", "")
+    put(root, "modules/other/build.gradle", "plugins { id 'java' }\n")
+    put(root, "modules/other/src/main/java/Other.java", "invalid if selected")
+    put(root, "modules/core/build.gradle", """
+plugins { id 'java' }
+dependencies {
+    testImplementation fileTree(dir: new File(gradle.gradleHomeDir, 'lib'),
+        includes: ['junit-4*.jar', 'hamcrest-core-*.jar'])
+}
+""")
+    put(root, "modules/core/src/test/java/CalcTest.java", """
+import java.nio.file.*;
+import org.junit.Test;
+import static org.junit.Assert.assertEquals;
+public class CalcTest {
+    @Test public void answer() throws Exception {
+        assertEquals(42, Calc.answer());
+        Files.writeString(Path.of("passed"), "ok");
+    }
+}
+""")
+    return ("modules/core/src/main/java/Calc.java",
+            "class Calc { static int answer() { return 42; } }\n", ["./gradlew ':modules:core:test'"])
+
+
 class Project(Fixture):
     async def reply(self, key, reader, writer):
         assert key == "work"
@@ -110,8 +141,12 @@ class Project(Fixture):
         assert message["tool_call_id"] == "write1"
         return response(delta("finished") + b"data: [DONE]\n\n")
 
-    async def check(self, kind):
+    async def check(self, kind, gradle_binary=None):
         path, text, commands = kind(self.work)
+        if kind is gradle:
+            put(self.work, "gradlew", "#!/bin/sh\nexec " + shlex.quote(str(gradle_binary)) +
+                ' --offline --no-daemon --no-watch-fs --max-workers=2 "$@"\n')
+            (self.work / "gradlew").chmod(0o700)
         self.change = dict(path=path, content=text)
         put(self.work, path, "original\n")
         cfg = self.data / "config.json"
@@ -131,6 +166,10 @@ class Project(Fixture):
             subprocess.run(["uv", "--offline", "pip", "install", "--quiet", "--python",
                             str(venv / "bin/python"), "pytest"], check=True)
             env["PATH"] = str(venv / "bin") + os.pathsep + env["PATH"]
+        elif kind is gradle:
+            env["GRADLE_USER_HOME"] = str(self.home / ".gradle")
+            if "JAVA_HOME" in os.environ:
+                env["JAVA_HOME"] = os.environ["JAVA_HOME"]
         elif kind is java:
             put(self.home, "settings.xml", "<settings><offline>true</offline></settings>")
             if "JAVA_HOME" in os.environ:
@@ -149,22 +188,35 @@ class Project(Fixture):
         assert proc.returncode == 0 and b"finished" in out, log[-2400:]
         steps = [s for s in log.splitlines() if s.startswith("[verify]")]
         assert len(steps) == len(commands), steps
+        target = ":modules:core:test" if kind is gradle else "modules/core"
         for expected, step in zip(commands, steps):
-            assert expected in step and "modules/core" in step and "other" not in step, step
+            assert expected in step and target in step and "other" not in step, step
         assert (self.work / "modules/core/passed").read_text() == "ok"
         assert not (self.work / "modules/other/target").exists()
+        assert not (self.work / "modules/other/build").exists()
+        if kind is gradle:
+            assert (self.work / "modules/core/build/test-results/test/TEST-CalcTest.xml").is_file()
         print(kind.__name__, "passed", *steps, sep="\n  ")
 
 
 async def main():
     if not __debug__ or not BINARY.is_file() or os.name != "posix":
         raise SystemExit("Requires unoptimized Python on Unix and a release build")
-    for kind in [rust, node, python, java]:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gradle", type=Path, help="also test with this local Gradle executable (8.13 with JUnit 4)")
+    args = parser.parse_args()
+    kinds = [rust, node, python, java]
+    if args.gradle:
+        args.gradle = args.gradle.resolve()
+        if not args.gradle.is_file() or not os.access(args.gradle, os.X_OK):
+            parser.error("provide a local Gradle executable")
+        kinds.append(gradle)
+    for kind in kinds:
         with tempfile.TemporaryDirectory(prefix="baiji-project-") as folder:
             fx = Project(Path(folder))
             async with await asyncio.start_server(fx.handle, "127.0.0.1", 0) as server:
                 fx.configure(server.sockets[0].getsockname()[1])
-                await fx.check(kind)
+                await fx.check(kind, args.gradle)
 
 
 if __name__ == "__main__":
