@@ -336,3 +336,81 @@ fn environment_override_and_reference_never_write_or_display_expanded_values() {
     assert_eq!(t.disk(Global)["api_key"], "$ZHIPU_API_KEY");
     assert!(!t.disk(Project).to_string().contains("-secret"));
 }
+
+#[test]
+fn usage_settings_are_global_only_and_validated_before_save() {
+    let mut t = Fixture::simple();
+    let before = t.disk(Global);
+    for (key, raw) in [
+        ("usage.currency", "cny"),
+        ("usage.warn_percent", "150"),
+        ("usage.daily_cost", "-1"),
+        (
+            "usage.prices",
+            r#"[{"vendor":"glm","model":"test","input":0.5}]"#,
+        ),
+        ("usage.monthly_cost", "NaN"),
+    ] {
+        assert!(t.save(key, Global, Set(raw)).is_err(), "{key}");
+    }
+    assert_eq!(t.disk(Global), before);
+    assert_eq!(
+        t.save("usage.enabled", Project, Set("false")),
+        Err(Error::Restricted)
+    );
+    t.save(
+        "usage.prices",
+        Global,
+        Set(r#"[{"vendor":"glm","model":"test","input":0.5,"output":2}]"#),
+    )
+    .unwrap();
+    t.save("usage.daily_cost", Global, Set("0.05")).unwrap();
+    t.save("usage.monthly_tokens", Global, Set("300")).unwrap();
+    assert!(t.row("usage.daily_cost").pending);
+    assert_eq!(t.disk(Global)["usage"]["daily_cost"], 0.05);
+    assert_eq!(t.disk(Global)["usage"]["prices"][0]["input"], 0.5);
+}
+
+#[test]
+fn interface_global_controls_ignore_project_overrides_and_reject_bad_maps() {
+    let mut t = Fixture::new(
+        json!({"vendor":"glm","api_key":"test","model":"demo","ui":{"mouse":true,"colors":{"accent":"#0077FF"},"shortcuts":{"chat":"F11"}}}),
+        Some(
+            json!({"ui":{"theme":"ocean","layout":"compact","mouse":false,"colors":{"accent":"#333333"},"shortcuts":{"help":"off"},"clipboard":"terminal","fold_tools":true}}),
+        ),
+    );
+    let ui = t.center.ui();
+    assert!(ui.mouse && !ui.fold_tools);
+    assert_eq!(ui.clipboard, "system");
+    assert_eq!(ui.binding("chat"), "F11");
+    assert_eq!(ui.binding("help"), "f1");
+    assert_eq!(ui.colors["accent"], "#0077FF");
+    assert_eq!(
+        (ui.theme.as_str(), ui.layout.as_str()),
+        ("ocean", "compact")
+    );
+    let before = t.disk(Global);
+    for (key, value) in [
+        ("ui.shortcuts", r#"{"chat":"F1"}"#),
+        ("ui.shortcuts", r#"{"chat":"ctrl+c"}"#),
+        ("ui.shortcuts", r#"{"approve":"F11"}"#),
+        ("ui.shortcuts", r#"{"copy":"enter"}"#),
+        ("ui.shortcuts", r#"{"chat":"F13"}"#),
+        ("ui.colors", r##"{"unknown":"#FFFFFF"}"##),
+        ("ui.colors", r##"{"accent":"#12ZZ34"}"##),
+        ("ui.input_rows", "0"),
+        ("ui.input_rows", "17"),
+    ] {
+        assert!(t.save(key, Global, Set(value)).is_err(), "{key} {value}");
+    }
+    assert_eq!(t.disk(Global), before);
+    t.save(
+        "ui.shortcuts",
+        Global,
+        Set(r#"{"help":"F2","chat":"f1","prompts":"off"}"#),
+    )
+    .unwrap();
+    assert_eq!(t.center.ui().binding("help"), "F2");
+    t.save("ui.input_rows", Project, Set("12")).unwrap();
+    assert_eq!(t.center.ui().input_rows, 12);
+}

@@ -135,6 +135,7 @@ impl Lang {
             "context" => ("Context", "上下文"),
             "retry" => ("Retries", "重试"),
             "skills" => ("Skills", "技能"),
+            "usage" => ("Usage & cost", "使用量与成本"),
             "hooks" => ("Hooks", "钩子"),
             "web" => ("Web", "联网"),
             "env" => ("Environment", "环境变量"),
@@ -199,7 +200,42 @@ impl Lang {
                 "Maximum model turns per run.",
                 "单次运行允许的最大模型轮次。",
             ),
-            "ui.theme" => ("Terminal color scheme.", "终端配色。"),
+            "ui.theme" => (
+                "Palette preset. Custom colors override it.",
+                "配色预设，自定义颜色优先。",
+            ),
+            "ui.layout" => (
+                "Standard, compact without group gaps, or centered focus mode.",
+                "标准、紧凑（去掉分组空行）或专注（居中阅读）。",
+            ),
+            "ui.input_rows" => (
+                "Maximum visible composer rows, 1–16.",
+                "输入框最大可见行数，1～16。",
+            ),
+            "ui.show_todos" => (
+                "Show the floating todo panel outside focus mode.",
+                "在非专注模式下显示悬浮待办。",
+            ),
+            "ui.fold_tools" => (
+                "Collapse tool groups by default. Space toggles a row in /chat.",
+                "默认折叠工具组。在 /chat 中按空格切换。",
+            ),
+            "ui.mouse" => (
+                "Capture mouse clicks and wheel events. Disable for native selection.",
+                "捕获点击和滚轮。关闭后可使用终端原生选择。",
+            ),
+            "ui.clipboard" => (
+                "system uses local utilities. terminal requests OSC 52 after confirmation.",
+                "system 使用本机工具，terminal 在确认后发送 OSC 52 请求。",
+            ),
+            "ui.colors" => (
+                "JSON colors, e.g. {\"accent\":\"#60D9C4\"}. Reset for preset colors.",
+                "JSON 颜色，例如 {\"accent\":\"#60D9C4\"}。重置恢复预设配色。",
+            ),
+            "ui.shortcuts" => (
+                "JSON action bindings, e.g. {\"chat\":\"F11\"}. /keys shows current bindings.",
+                "JSON 快捷键，例如 {\"chat\":\"F11\"}。/keys 查看当前绑定。",
+            ),
             "ui.language" => ("Interface language.", "界面语言。"),
             "policy.require_confirmation_tools" => (
                 "Tools requiring approval, e.g. [\"bash\",\"write\",\"edit\"].",
@@ -282,6 +318,42 @@ impl Lang {
             "retry.max_delay_ms" => (
                 "Maximum retry delay in milliseconds.",
                 "重试等待毫秒数上限。",
+            ),
+            "usage.enabled" => (
+                "Record local usage metadata. BAIJI_USAGE=off overrides this switch.",
+                "记录本地用量元数据。BAIJI_USAGE=off 优先。",
+            ),
+            "usage.currency" => (
+                "Three uppercase letters, e.g. CNY. No conversion.",
+                "三位大写货币代码，如 CNY。不换汇。",
+            ),
+            "usage.prices" => (
+                "JSON array of vendor, model, input, output and optional cache_read, cache_write rates per million tokens.",
+                "JSON 数组，每项填写 vendor、model、input、output，可选 cache_read、cache_write。按每百万 Token 计价。",
+            ),
+            "usage.budget_scope" => (
+                "Apply budgets per project or across all projects.",
+                "对单个项目或全部项目合计设置预算。",
+            ),
+            "usage.warn_percent" => (
+                "Warn at this percentage (1–100). Alerts do not stop tasks.",
+                "预警百分比（1～100）。预算提醒不会中断任务。",
+            ),
+            "usage.daily_tokens" => (
+                "Daily token budget, 0 disables. Dates use UTC.",
+                "每日 Token 预算，0 关闭，按 UTC 统计。",
+            ),
+            "usage.monthly_tokens" => (
+                "Monthly token budget, 0 disables.",
+                "每月 Token 预算，0 关闭。",
+            ),
+            "usage.daily_cost" => (
+                "Daily estimated cost budget, 0 disables.",
+                "每日估算费用预算，0 关闭。",
+            ),
+            "usage.monthly_cost" => (
+                "Monthly estimated cost budget, 0 disables.",
+                "每月估算费用预算，0 关闭。",
             ),
             "skills.enabled" => ("Load skills on startup.", "启动时加载技能。"),
             "skills.disabled" => ("Skill names to exclude.", "按名称禁用的技能。"),

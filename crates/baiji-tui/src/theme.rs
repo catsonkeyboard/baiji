@@ -58,6 +58,33 @@ impl Theme {
     pub fn parse(name: &str) -> Self {
         match name.to_ascii_lowercase().as_str() {
             "light" => Self::light(),
+            "ocean" => Self {
+                accent: Color::Rgb(93, 211, 238),
+                assistant: Color::Rgb(199, 220, 238),
+                system: Color::Rgb(137, 164, 190),
+                highlight: Color::Rgb(24, 52, 75),
+                code: Color::Rgb(168, 219, 255),
+                tool: Color::Rgb(246, 191, 101),
+                ..Self::dark()
+            },
+            "forest" => Self {
+                accent: Color::Rgb(128, 218, 169),
+                assistant: Color::Rgb(211, 229, 206),
+                system: Color::Rgb(143, 173, 154),
+                highlight: Color::Rgb(30, 60, 47),
+                code: Color::Rgb(229, 207, 151),
+                tool: Color::Rgb(166, 207, 241),
+                ..Self::dark()
+            },
+            "plum" => Self {
+                accent: Color::Rgb(220, 166, 255),
+                assistant: Color::Rgb(230, 217, 246),
+                system: Color::Rgb(171, 149, 196),
+                highlight: Color::Rgb(58, 39, 79),
+                code: Color::Rgb(250, 187, 178),
+                tool: Color::Rgb(145, 217, 224),
+                ..Self::dark()
+            },
             _ => Self::dark(),
         }
     }
@@ -66,6 +93,36 @@ impl Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self::dark()
+    }
+}
+
+impl Theme {
+    pub fn from_config(ui: &baiji_app::config::UiConfig) -> Self {
+        let mut theme = Self::parse(&ui.theme);
+        for (key, s) in &ui.colors {
+            let Some(hex) = s
+                .strip_prefix('#')
+                .filter(|v| v.len() == 6)
+                .and_then(|v| u32::from_str_radix(v, 16).ok())
+            else {
+                continue;
+            };
+            let target = match key.as_str() {
+                "user" => &mut theme.user,
+                "assistant" => &mut theme.assistant,
+                "tool" => &mut theme.tool,
+                "system" => &mut theme.system,
+                "accent" => &mut theme.accent,
+                "error" => &mut theme.error,
+                "highlight" => &mut theme.highlight,
+                "code" => &mut theme.code,
+                "diff_add" => &mut theme.diff_add,
+                "diff_del" => &mut theme.diff_del,
+                _ => continue,
+            };
+            *target = Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+        }
+        theme
     }
 }
 

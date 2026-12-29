@@ -149,6 +149,34 @@ fn details(p: &Panel, lang: Lang, t: Theme, width: usize) -> Vec<Line<'static>> 
             Style::default(),
         ));
     }
+    if matches!(f.key, "ui.theme" | "ui.colors") {
+        let mut config = p.center.ui();
+        if let baiji_app::preferences::DisplayValue::Value(candidate) = &row.effective {
+            if f.key == "ui.theme" {
+                config.theme = candidate.clone();
+            } else if let Ok(colors) = serde_json::from_str(candidate) {
+                config.colors = colors;
+            }
+        }
+        let sample = Theme::from_config(&config);
+        let colors = [
+            sample.user,
+            sample.assistant,
+            sample.accent,
+            sample.code,
+            sample.tool,
+            sample.system,
+            sample.diff_add,
+            sample.diff_del,
+            sample.error,
+            sample.highlight,
+        ];
+        let swatches: Vec<_> = colors
+            .into_iter()
+            .map(|c| Span::styled("██ ", Style::default().fg(c)))
+            .collect();
+        lines.push(Line::from(swatches));
+    }
     let description = lang.pref_description(f.key);
     if !description.is_empty() {
         lines.extend(

@@ -231,6 +231,7 @@ impl Center {
         active.ui = Some(config::UiConfig {
             theme: theme.into(),
             language: language.into(),
+            ..active.ui.take().unwrap_or_default()
         });
         active.policy.auto_continue = auto.enabled;
         active.policy.auto_continue_max_turns = auto.max_turns;
@@ -239,6 +240,19 @@ impl Center {
         active.policy.verify_repair_turns = session.verification().repair_turns;
         active.policy.verify_full_workspace = session.verification().full_workspace;
         Live(normalized(&active))
+    }
+
+    pub fn live_ui(
+        &self,
+        session: &SessionManager,
+        settings: &RuntimeSettings,
+        auto: AutoContinueConfig,
+        verify: bool,
+        ui: &config::UiConfig,
+    ) -> Live {
+        let mut live = self.live(session, settings, auto, verify, &ui.theme, &ui.language);
+        live.0["ui"] = json!(ui);
+        live
     }
 
     pub fn rows(&self, live: &Live) -> Vec<Row> {

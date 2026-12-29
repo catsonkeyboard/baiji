@@ -15,6 +15,10 @@ pub enum Kind {
     Url,
     Route,
     Routes,
+    UiMap,
+    Decimal,
+    Currency,
+    Prices,
     Action,
     Environment,
 }
@@ -35,6 +39,14 @@ impl Field {
             self.key,
             "ui.theme"
                 | "ui.language"
+                | "ui.layout"
+                | "ui.input_rows"
+                | "ui.show_todos"
+                | "ui.fold_tools"
+                | "ui.mouse"
+                | "ui.clipboard"
+                | "ui.colors"
+                | "ui.shortcuts"
                 | "thinking"
                 | "model"
                 | "api_key"
@@ -60,7 +72,7 @@ impl Field {
 
 pub const GROUPS: &[&str] = &[
     "model", "routing", "ui", "tools", "verify", "context", "retry", "skills", "hooks", "web",
-    "env", "mcp",
+    "usage", "env", "mcp",
 ];
 const U32: u64 = u32::MAX as u64;
 use Kind::*;
@@ -82,7 +94,14 @@ fields! {
         "routing.cooldown_secs":Number(0,3600),"routing.first_response_timeout_secs":Number(0,600),
         "/route":Action,
     },
-    "ui"=>{"ui.theme":Choice(&["dark","light"]),"ui.language":Choice(&["en","zh"])},
+    "ui"=>{
+        "ui.theme":Choice(&["dark","light","ocean","forest","plum"]),
+        "ui.language":Choice(&["en","zh"]),
+        "ui.layout":Choice(&["standard","compact","focus"]),"ui.input_rows":Number(1,16),
+        "ui.show_todos":Bool,"ui.fold_tools":Bool,"ui.mouse":Bool,
+        "ui.clipboard":Choice(&["system","terminal","disabled"]),
+        "ui.colors":UiMap,"ui.shortcuts":UiMap
+    },
     "tools"=>{
         "policy.require_confirmation_tools":List,"policy.allowed_paths":List,
         "policy.auto_approve_readonly":Bool,"policy.trusted_commands":List,
@@ -90,6 +109,7 @@ fields! {
         "policy.bash_timeout_secs":Number(1,300),"policy.compression_enabled":Bool,
         "policy.verbosity_steer":Bool,"policy.auto_continue":Bool,
         "policy.auto_continue_max_turns":Number(0,U32),"policy.max_task_tokens":Number(0,u64::MAX),
+        "policy.max_subagent_tokens":Number(0,u64::MAX),
         "policy.repeated_tool_limit":Number(0,U32),"policy.no_progress_limit":Number(0,U32),
         "external_agents":Agents,"/permissions":Action,
     },
@@ -103,12 +123,18 @@ fields! {
         "compaction.keep_recent_turns":Number(1,usize::MAX as u64),"llm_compaction":Bool,
     },
     "retry"=>{"retry.max_retries":Number(0,U32),"retry.base_delay_ms":Number(1,u64::MAX),"retry.max_delay_ms":Number(1,u64::MAX)},
+    "usage"=>{
+        "usage.enabled":Bool,"usage.currency":Currency,"usage.prices":Prices,
+        "usage.budget_scope":Choice(&["project","all"]),"usage.warn_percent":Number(1,100),
+        "usage.daily_tokens":Number(0,u64::MAX),"usage.monthly_tokens":Number(0,u64::MAX),
+        "usage.daily_cost":Decimal,"usage.monthly_cost":Decimal,
+    },
     "skills"=>{"skills.enabled":Bool,"skills.disabled":List},
     "hooks"=>{"hooks.run_start":Hooks,"hooks.turn_start":Hooks,"hooks.tool_call":Hooks,"hooks.tool_result":Hooks,"hooks.run_end":Hooks},
     "web"=>{"web.enabled":Bool,"web.search_engines":List,"web.searxng_url":Url},
     "env"=>{
         "api_key":Key,"BAIJI_COMPRESSION":Environment,"BAIJI_VERBOSITY_STEER":Environment,
-        "BAIJI_SKILLS":Environment,"BAIJI_HOOKS":Environment,"BAIJI_WEB":Environment,
+        "BAIJI_SKILLS":Environment,"BAIJI_USAGE":Environment,"BAIJI_HOOKS":Environment,"BAIJI_WEB":Environment,
         "BAIJI_AGENTS_MD":Environment,"BAIJI_TELEMETRY":Environment,
     },
     "mcp"=>{"/permissions mcp":Action},
@@ -171,7 +197,21 @@ pub(crate) fn parse(field: Field, raw: &str) -> Result<Value> {
             }
             Ok(json!(value))
         }
-        Routes => {
+        Currency => Ok(json!(value)),
+        Decimal => value
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.)
+            .map(|n| json!(n))
+            .ok_or(Error::Range),
+        Prices => {
+            let prices: Value = serde_json::from_str(value).map_err(|_| Error::List)?;
+            if !prices.is_array() {
+                return Err(Error::List);
+            }
+            Ok(prices)
+        }
+        UiMap | Routes => {
             let routes: Value = serde_json::from_str(value).map_err(|_| Error::Invalid)?;
             if !routes.is_object() {
                 return Err(Error::Invalid);

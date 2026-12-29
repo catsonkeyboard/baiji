@@ -311,23 +311,8 @@ impl Default for PolicyConfig {
     }
 }
 
-/// UI 配置
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct UiConfig {
-    #[serde(default = "default_theme")]
-    pub theme: String,
-    /// 界面语言："en"（默认）/"zh"
-    #[serde(default = "default_language")]
-    pub language: String,
-}
-
-fn default_theme() -> String {
-    "dark".to_string()
-}
-
-fn default_language() -> String {
-    "en".to_string()
-}
+mod interface;
+pub use interface::{COLORS, SHORTCUTS, UiConfig};
 
 /// 项目级配置可覆盖的顶层字段白名单
 const PROJECT_ALLOWED_TOP: &[&str] = &[
@@ -358,6 +343,11 @@ pub(crate) fn allows_project(key: &str) -> bool {
     let (parent, field) = key.split_once('.').unwrap_or((key, ""));
     PROJECT_ALLOWED_TOP.contains(&parent)
         && (parent != "policy" || PROJECT_ALLOWED_POLICY.contains(&field))
+        && (parent != "ui"
+            || matches!(
+                field,
+                "theme" | "language" | "layout" | "input_rows" | "show_todos"
+            ))
 }
 
 /// 深合并：对象递归合并，数组/标量整体覆盖（overlay 优先）——与 pi 的语义一致
@@ -396,6 +386,32 @@ fn filter_project_scope(
         ));
         return serde_json::Value::Object(serde_json::Map::new());
     };
+    if let Some(ui) = map.get_mut("ui") {
+        if let Some(fields) = ui.as_object_mut() {
+            fields.retain(|k, v| {
+                let allowed = allows_project(&format!("ui.{k}"))
+                    && match k.as_str() {
+                        "layout" => matches!(v.as_str(), Some("standard" | "compact" | "focus")),
+                        "input_rows" => v.as_u64().is_some_and(|n| (1..=16).contains(&n)),
+                        "show_todos" => v.is_boolean(),
+                        _ => v.is_string(),
+                    };
+                if !allowed {
+                    warn(format_args!(
+                        "项目配置 {} 包含不允许的界面设置，已忽略",
+                        path.display()
+                    ));
+                }
+                allowed
+            });
+        } else {
+            warn(format_args!(
+                "项目配置 {} 的 ui 不是对象，已忽略",
+                path.display()
+            ));
+            map.remove("ui");
+        }
+    }
     if map.get("policy").is_some_and(|p| !p.is_object()) {
         warn(format_args!(
             "警告: 项目配置 {} 的 'policy' 不是 JSON 对象，已忽略",
@@ -490,15 +506,6 @@ pub(crate) fn switch_override(name: &str) -> Option<bool> {
         "BAIJI_VERBOSITY_STEER" => Some(matches!(value.as_str(), "on" | "1" | "true" | "yes")),
         "BAIJI_HOOKS" | "BAIJI_WEB" | "BAIJI_USAGE" if off => Some(false),
         _ => None,
-    }
-}
-
-impl Default for UiConfig {
-    fn default() -> Self {
-        Self {
-            theme: default_theme(),
-            language: default_language(),
-        }
     }
 }
 
@@ -662,6 +669,9 @@ impl AppConfig {
 
         let mut config: AppConfig = serde_json::from_value(merged)
             .with_context(|| format!("解析配置失败: {}", global_path.display()))?;
+        if let Some(ui) = &config.ui {
+            ui.validate()?;
+        }
         config.routing = routing;
         config.lsp = lsp;
         config.usage = usage;
@@ -877,7 +887,7 @@ impl AppConfig {
                 "auto_approve_readonly": true,
                 "trusted_commands": []
             },
-            "ui": { "theme": "dark", "language": "en" }
+            "ui": UiConfig::default()
         }))
         .unwrap()
             + "\n"

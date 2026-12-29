@@ -342,7 +342,7 @@ impl<'a> Wizard<'a> {
 
     fn draw(&self, frame: &mut Frame) {
         let ui = self.setup.initial().ui.as_ref();
-        let theme = Theme::parse(ui.map(|u| u.theme.as_str()).unwrap_or_default());
+        let theme = ui.map(Theme::from_config).unwrap_or_default();
         let t = self.lang.setup();
         let strings = Strings::for_lang(self.lang);
         let width = frame.area().width;

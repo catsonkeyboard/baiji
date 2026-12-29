@@ -104,6 +104,14 @@
   },
   "ui": {
     "theme": "dark",
-    "language": "en"
+    "language": "en",
+    "layout": "standard",
+    "input_rows": 8,
+    "show_todos": true,
+    "fold_tools": false,
+    "mouse": false,
+    "clipboard": "system",
+    "colors": {},
+    "shortcuts": {}
   }
 }
