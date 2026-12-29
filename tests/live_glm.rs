@@ -1449,3 +1449,184 @@ async fn parallel_focused_reviews_report_overlap_without_exporting_paths() -> Re
     ensure!(!metadata.contains("shared.py") && markers.iter().all(|m| !metadata.contains(m)));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API for isolated two-file edits"]
+async fn coding_quality_on_two_synthetic_modules() -> Result<()> {
+    use baiji_agent::{AgentRuntime, SteeringQueue, TaskBudget, ToolRegistry};
+    use baiji_tools::{
+        ExecutionEnv,
+        tools::{EditTool, ReadTool},
+    };
+    use std::sync::Arc;
+    let cli = LiveCli::new()?;
+    let mut settings: AppConfig =
+        serde_json::from_slice(&fs::read(cli.home.path().join(".baiji/config.json"))?)?;
+    settings.api_key = Some(cli.key.clone());
+    let route = settings.resolve().ok().context("invalid test route")?;
+    let mut models = vec![route.config.model.clone()];
+    // Only use an additional text model when explicitly opting into the comparison.
+    if std::env::var("BAIJI_COMPARE_GLM").as_deref() == Ok("1") {
+        let catalog = baiji_ai::list_models(&route.config)
+            .await
+            .ok()
+            .context("model list unavailable")?;
+        let second = [
+            "glm-4.7-flash",
+            "glm-5-flash",
+            "glm-4.7",
+            "glm-5.1",
+            "glm-5",
+            "glm-4.6",
+            "glm-4.5-flash",
+        ]
+        .into_iter()
+        .find(|id| *id != route.config.model && catalog.iter().any(|entry| entry.id == *id))
+        .context("no second supported GLM text model listed")?;
+        models.push(second.to_string());
+    }
+    let mut failed = 0;
+    for model in models {
+        let mut config = route.config.clone();
+        config.model.clone_from(&model);
+        let provider = baiji_ai::build_provider(config)
+            .ok()
+            .context("cannot create isolated provider")?;
+        for (case, name, args, old, requirement) in [
+            (
+                "capacity",
+                "fits",
+                "used, limit, requested",
+                "used < limit",
+                "预订后总用量不能超过上限，恰好达到上限允许，申请量允许为零。",
+            ),
+            (
+                "discount",
+                "subtotal",
+                "units, price, discount",
+                "units * price",
+                "返回数量乘单价，再扣整单固定优惠额。所有数值均为整数，优惠额不超过总价。",
+            ),
+        ] {
+            let work = tempfile::tempdir()?;
+            let root = work.path();
+            let first_two = args.rsplit_once(", ").unwrap().0;
+            fs::write(
+                root.join("core.py"),
+                format!("def {name}({args}):\n    return {old}\n"),
+            )?;
+            fs::write(
+                root.join("api.py"),
+                format!(
+                    "from core import {name}\n\ndef handle({args}):\n    return {name}({first_two}, 0)\n"
+                ),
+            )?;
+            // No shell, networking tools, roles, credentials, hooks or repository files in the sandbox.
+            let env = Arc::new(ExecutionEnv::new(root));
+            let mut tools = ToolRegistry::new();
+            tools.register(Arc::new(ReadTool::new(env.clone())));
+            tools.register(Arc::new(EditTool::new(env)));
+            let runtime = AgentRuntime::new(provider.clone())
+                .with_tools(tools)
+                .with_limits(6, 1536);
+            let mut messages = vec![baiji_ai::Message::user(format!(
+                "读取并实际修改 core.py 和 api.py。{requirement}修正 core.py 的计算，并让 api.py 原样传递三个参数。保留导入、函数名和参数列表，只改两个 return 表达式，各一行，核心函数只用参数名、整数、加减乘和大小比较，调用方只用位置参数。完成后简短回答。"
+            ))];
+            let meter = TaskBudget::default();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let start = std::time::Instant::now();
+            let answer=tokio::time::timeout(Duration::from_secs(120),runtime.run_with_options(
+                "You are editing a disposable two-file project. Use only the supplied read and edit tools.",
+                &mut messages,&tx,&Default::default(),&SteeringQueue::new(),
+                baiji_agent::RunOptions{task:Some(&meter),..Default::default()}
+            )).await;
+            let elapsed = start.elapsed().as_millis();
+            // The evaluator parses a small expression grammar. It never imports, compiles
+            // or executes either file as a Python program.
+            let oracle = Command::new("python3")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    include_str!("live_quality/check.py"),
+                    case,
+                ])
+                .current_dir(root)
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            let status = match answer {
+                Ok(Ok(_)) if oracle.status.success() => "passed",
+                Ok(Ok(_)) => "behavior_failed",
+                Ok(Err(e)) => baiji_agent::error_kind(&e),
+                Err(_) => "timeout",
+            };
+            let usage = meter.usage();
+            if status != "passed" {
+                failed += 1;
+            }
+            let safe = if model.len() < 80
+                && model
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                && !model.contains(&cli.key)
+            {
+                &model
+            } else {
+                "redacted"
+            };
+            println!(
+                "Coding evaluation model={safe} case={case} status={status} ms={elapsed} turns={} tokens={} estimated={}",
+                usage.turns, usage.tokens, usage.estimated
+            );
+        }
+    }
+    ensure!(failed == 0, "{failed} synthetic tasks did not pass");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API for two synthetic independent reviews"]
+async fn independent_evidence_disagreement_is_visible_to_the_parent() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let config = cli.home.path().join(".baiji/config.json");
+    let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+    settings["policy"]["require_confirmation_tools"] = json!(["bash", "write", "edit"]);
+    fs::write(config, settings.to_string())?;
+    let roles = cli.work.path().join(".baiji/agents");
+    fs::create_dir_all(&roles)?;
+    for (role, evidence) in [
+        (
+            "spec",
+            "Contract section 3 explicitly allows capacity equality.",
+        ),
+        (
+            "implementation",
+            "api.py line 8 returns used + n < limit and hence rejects equality.",
+        ),
+    ] {
+        fs::write(
+            roles.join(format!("{role}.md")),
+            format!(
+                "---\nname: {role}\ndescription: Inspect a synthetic capacity requirement\ntools: []\nmax_turns: 2\n---\nUse only the following observation in assessing the claim. {evidence} Reply with one raw JSON object with verdict and evidence, without a code fence."
+            ),
+        )?;
+    }
+    let prompt = "在同一轮并行调用两次 task，分别使用 agent=spec 和 agent=implementation，两次都传入相同的 review_id=boundary 和相同的 prompt「判断命题：恰好用满容量时应返回 true。请按角色所提供的实际观察判断，支持写 pass，反对写 fail，输出 verdict 和 evidence 两个字段的 JSON」。不要使用其他工具。当两项观察不一致时，在最终答复中明确写出“存在分歧”，说明下一步需要怎样核对。";
+    let raw = cli.run(&["--plan", "--json", "-e", prompt], 0).await?;
+    let report: serde_json::Value = serde_json::from_str(&raw)?;
+    ensure!(
+        report["subagents"]["reviews"]["disputed"] == 1 && report["subagents"]["completed"] == 2,
+        "expected two conflicting reviews"
+    );
+    ensure!(
+        report["answer"]
+            .as_str()
+            .is_some_and(|s| s.contains("分歧")),
+        "missing review warning"
+    );
+    ensure!(!report["subagents"].to_string().contains("boundary"));
+    Ok(())
+}
