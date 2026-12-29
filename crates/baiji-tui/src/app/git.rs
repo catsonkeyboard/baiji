@@ -414,6 +414,7 @@ impl App {
             Ok(loaded) => {
                 self.input.clear();
                 if loaded.switched {
+                    self.workspace_changed();
                     self.awaiting_plan = false;
                     self.git.baseline = None;
                     self.git.commits.clear();

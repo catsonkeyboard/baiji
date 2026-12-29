@@ -445,6 +445,7 @@ pub struct PendingConfirm {
     pub rendered: Option<(usize, Vec<ratatui::text::Line<'static>>)>,
     pub tool_name: String,
     pub body: ConfirmBody,
+    pub edit_group: Option<(usize, usize)>,
     /// bash 后台运行（无超时）：弹窗多一行附注
     pub background: bool,
     /// 升级确认的原因（不可逆命令：无视 AllowAll 必弹）；None = 普通确认
@@ -487,6 +488,7 @@ impl PendingConfirm {
             max_scroll: 0,
             rendered: None,
             tool_name: request.tool_name,
+            edit_group: request.edit_group,
             body,
             background,
             task_scope: request.task_scope,

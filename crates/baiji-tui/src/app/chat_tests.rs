@@ -679,6 +679,7 @@ async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
     let pending = PendingConfirm::from_dialog(crate::confirm::ConfirmDialog {
         request: ConfirmationRequest {
             tool_name: "edit".to_string(),
+            edit_group: Some((1, 2)),
             args: json!({
                 "path": "src/lib.rs",
                 "old_string": "fn a() {\n    old_call();\n}",
@@ -694,6 +695,7 @@ async fn test_confirm_dialog_shows_diff_and_bash_verbatim() {
     app.pending = Some(pending);
     let rows = draw(&mut app, &mut terminal);
     assert!(rows.iter().any(|r| r.contains("┌─ src/lib.rs")));
+    assert!(rows.iter().any(|r| r.contains("File 1/2")));
     assert!(rows.iter().any(|r| r.contains("│ -     old_call();")));
     assert!(rows.iter().any(|r| r.contains("│ +     new_call();")));
     assert!(rows.iter().any(|r| r.contains("│ +     more();")));

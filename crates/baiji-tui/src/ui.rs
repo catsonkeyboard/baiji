@@ -11,6 +11,7 @@
 mod advice;
 mod commands;
 mod git;
+mod history;
 mod images;
 mod knowledge;
 mod memory;
@@ -161,8 +162,13 @@ fn kind_of(line: &ChatLine) -> u8 {
 #[derive(Default)]
 pub(crate) struct ChatHistory {
     items: Vec<ChatLine>,
+    state: history::State,
     key: Option<(usize, Theme, Lang)>,
     entries: Vec<CachedEntry>,
+    // (entry index, estimated heap bytes) in insertion order. Always keep
+    // row counts, even when the styled spans are no longer resident.
+    cached: std::collections::VecDeque<(usize, usize)>,
+    cached_bytes: usize,
     tail: LiveRows,
 }
 
@@ -170,6 +176,8 @@ struct CachedEntry {
     kind: u8,
     /// 累计行号（不含自身末尾），包含不同消息组之间的空行。
     end: usize,
+    height: usize,
+    offset: usize,
     rows: Vec<Line<'static>>,
 }
 
@@ -190,16 +198,18 @@ impl std::ops::Deref for ChatHistory {
 
 impl ChatHistory {
     pub(crate) fn push(&mut self, line: ChatLine) {
+        self.state.insert(self.items.len(), &line);
         self.items.push(line);
     }
 
     pub(crate) fn insert(&mut self, at: usize, line: ChatLine) {
-        self.entries.truncate(at);
+        self.invalidate_from(at);
+        self.state.insert(at, &line);
         self.items.insert(at, line);
     }
 
     pub(crate) fn get_mut(&mut self, at: usize) -> Option<&mut ChatLine> {
-        self.entries.truncate(at);
+        self.invalidate_from(at);
         self.items.get_mut(at)
     }
 
@@ -217,22 +227,28 @@ impl ChatHistory {
     ) {
         let key = (width, *theme, strings.lang);
         if self.key != Some(key) {
-            self.entries.clear();
+            self.invalidate_from(0);
             self.tail = LiveRows::default();
             self.key = Some(key);
         }
-        for line in &self.items[self.entries.len()..] {
+        for index in self.entries.len()..self.items.len() {
+            let line = &self.items[index];
             let kind = kind_of(line);
-            let rows = entry_rows(line, width, theme, strings);
-            let start = self
-                .entries
-                .last()
-                .map_or(0, |prev| prev.end + usize::from(prev.kind != kind));
+            let rows = self
+                .folded_rows(index, width, theme)
+                .unwrap_or_else(|| entry_rows(line, width, theme, strings));
+            let start = self.entries.last().map_or(0, |prev| {
+                prev.end + usize::from(!self.state.compact && prev.kind != kind)
+            });
+            let height = rows.len();
             self.entries.push(CachedEntry {
                 kind,
-                end: start + rows.len(),
-                rows,
+                end: start + height,
+                height,
+                offset: 0,
+                rows: Vec::new(),
             });
+            self.cache_rows(index, rows, height.saturating_sub(1));
         }
         self.tail
             .sync(!self.items.is_empty(), thinking, streaming, width, theme);
@@ -242,21 +258,113 @@ impl ChatHistory {
         self.entries.last().map_or(0, |entry| entry.end) + self.tail.rows.len()
     }
 
-    /// 二分找到首个可见条目。条目可能是上万行的代码块，内部同样直接按行切片。
-    fn window(&self, top: usize, height: usize) -> Vec<Line<'static>> {
+    fn invalidate_from(&mut self, at: usize) {
+        if at >= self.entries.len() {
+            return;
+        }
+        self.entries.truncate(at);
+        self.cached.retain(|&(i, bytes)| {
+            if i < at {
+                return true;
+            }
+            self.cached_bytes -= bytes;
+            false
+        });
+    }
+
+    fn format_again(&self, index: usize) -> Vec<Line<'static>> {
+        let (width, theme, lang) = self.key.expect("an indexed entry has a layout");
+        self.folded_rows(index, width, &theme).unwrap_or_else(|| {
+            entry_rows(&self.items[index], width, &theme, &Strings::for_lang(lang))
+        })
+    }
+
+    // Cache only the working set. A single very long message keeps a
+    // neighborhood of the viewport, not its entire formatted transcript.
+    const CACHE_BYTES: usize = 8 * 1024 * 1024;
+    fn cache_rows(&mut self, index: usize, mut rows: Vec<Line<'static>>, focus: usize) {
+        fn cost(rows: &Vec<Line<'static>>) -> usize {
+            rows.capacity() * size_of::<Line>()
+                + rows
+                    .iter()
+                    .map(|row| {
+                        row.spans.capacity() * size_of::<Span>()
+                            + row
+                                .spans
+                                .iter()
+                                .map(|s| match &s.content {
+                                    std::borrow::Cow::Owned(text) => text.capacity(),
+                                    _ => 0,
+                                })
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+        }
+        let entry = &mut self.entries[index];
+        if !entry.rows.is_empty() {
+            self.cached.retain(|&(i, bytes)| {
+                if i != index {
+                    return true;
+                }
+                self.cached_bytes -= bytes;
+                false
+            });
+            entry.rows = Vec::new();
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let mut offset = 0;
+        let mut bytes = cost(&rows);
+        if bytes > Self::CACHE_BYTES {
+            offset = focus.saturating_sub(256);
+            rows = rows.into_iter().skip(offset).take(512).collect();
+            rows.shrink_to_fit();
+            bytes = cost(&rows);
+            if bytes > Self::CACHE_BYTES {
+                return;
+            }
+        }
+        while self.cached_bytes + bytes > Self::CACHE_BYTES {
+            let Some((old, weight)) = self.cached.pop_front() else {
+                break;
+            };
+            self.entries[old].rows = Vec::new();
+            self.cached_bytes -= weight;
+        }
+        self.entries[index].rows = rows;
+        self.entries[index].offset = offset;
+        self.cached.push_back((index, bytes));
+        self.cached_bytes += bytes;
+    }
+
+    /// Row offsets do not depend on cache residency. Rebuild only an
+    /// evicted entry intersecting the requested viewport.
+    pub(crate) fn window(&mut self, top: usize, height: usize) -> Vec<Line<'static>> {
         let mut window = Vec::with_capacity(height);
         let first = self.entries.partition_point(|entry| entry.end <= top);
-        for entry in &self.entries[first..] {
+        for index in first..self.entries.len() {
             if window.len() == height {
                 break;
             }
-            let start = entry.end - entry.rows.len();
+            let entry = &self.entries[index];
+            let start = entry.end - entry.height;
             if top + window.len() < start {
                 window.push(Line::default());
             }
             let offset = top.saturating_sub(start);
-            let count = (height - window.len()).min(entry.rows.len() - offset);
-            window.extend_from_slice(&entry.rows[offset..offset + count]);
+            let count = (height - window.len()).min(entry.height - offset);
+            if count == 0 {
+                continue;
+            }
+            if offset >= entry.offset && offset + count <= entry.offset + entry.rows.len() {
+                let begin = offset - entry.offset;
+                window.extend_from_slice(&entry.rows[begin..begin + count]);
+            } else {
+                let rows = self.format_again(index);
+                window.extend_from_slice(&rows[offset..offset + count]);
+                self.cache_rows(index, rows, offset);
+            }
         }
         if window.len() < height {
             let history = self.entries.last().map_or(0, |entry| entry.end);
@@ -462,7 +570,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let visible = inner.height as usize;
     let max_scroll = app.sync_chat(width).saturating_sub(visible);
     let scroll = app.clamp_chat_scroll(max_scroll);
-    let window = app.chat_history().window(scroll, visible);
+    let window = app.chat_window(scroll, visible);
     frame.render_widget(Paragraph::new(Text::from(window)).block(block), area);
 
     if max_scroll > 0 {
@@ -1107,6 +1215,12 @@ fn draw_confirm(frame: &mut Frame, app: &mut App, area: Rect) {
         crate::i18n::fill(strings.confirm_warn_tpl, &[&pending.tool_name]),
         warn,
     )];
+    if let Some((index, total)) = pending.edit_group {
+        lines.push(Line::styled(
+            strings.lang.edit_group(index, total),
+            Style::default().fg(theme.accent),
+        ));
+    }
     if pending.background {
         lines.push(Line::styled(
             format!("↳ {}", strings.confirm_bg_note),
@@ -1572,12 +1686,50 @@ mod tests {
     }
 
     #[test]
+    fn evicted_history_keeps_all_positions_and_repaints_after_changes() {
+        let mut history = ChatHistory::default();
+        let theme = Theme::dark();
+        let strings = Strings::en();
+        let block = "row abcdefghijklmnopqrstuvwxyz\n".repeat(300);
+        for i in 0..300 {
+            history.push(ChatLine::System(format!("item-{i}\n{block}end-{i}")));
+        }
+        history.sync(50, &theme, &strings, "", "");
+        assert!(history.entries[0].rows.is_empty());
+        let last_id = history.group(299);
+        let last = history.row_of(last_id).unwrap();
+        for _ in 0..2 {
+            assert_eq!(history.window(0, 1)[0].to_string(), "item-0");
+            assert_eq!(history.window(last, 1)[0].to_string(), "item-299");
+            assert_eq!(history.group_at(last), Some(last_id));
+            assert!(history.cached_bytes <= ChatHistory::CACHE_BYTES);
+        }
+        history.insert(1, ChatLine::System("inserted".into()));
+        history.sync(50, &theme, &strings, "", "");
+        assert_eq!(history.row_of(last_id), Some(last + 1));
+        assert_eq!(history.window(last + 1, 1)[0].to_string(), "item-299");
+        assert_eq!(
+            history.cached_bytes,
+            history.cached.iter().map(|(_, n)| n).sum::<usize>()
+        );
+        history.toggle(history.group(0));
+        history.sync(50, &theme, &strings, "", "");
+        assert_eq!(history.window(1, 1)[0].to_string(), "inserted");
+        history.clear();
+        assert!(history.cached.is_empty() && history.cached_bytes == 0);
+    }
+
+    #[test]
     fn history_window_uses_full_width_offsets_beyond_u16() {
         let mut history = ChatHistory::default();
         history.push(ChatLine::System(format!("{}last", "x\n".repeat(65_540))));
         history.sync(30, &Theme::dark(), &Strings::en(), "", "");
         assert_eq!(history.total_rows(), 65541);
         assert_eq!(history.window(65540, 3)[0].to_string(), "last");
+        assert!(history.cached_bytes <= ChatHistory::CACHE_BYTES);
+        assert_eq!(history.window(0, 1)[0].to_string(), "x");
+        assert_eq!(history.window(65540, 3)[0].to_string(), "last");
+        assert_eq!(history.cached.len(), 1);
     }
 
     #[test]

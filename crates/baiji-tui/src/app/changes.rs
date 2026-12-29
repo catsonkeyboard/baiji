@@ -366,10 +366,13 @@ impl App {
             {
                 let set = self.changes.take().unwrap().set;
                 let s = self.strings.lang.changes();
-                self.change_message(match set.restore().await {
-                    Ok(n) => fill(s.done, &[&n]),
-                    Err(error) => fill(s.error, &[&format!("{error:#}")]),
-                });
+                match set.restore().await {
+                    Ok(n) => {
+                        self.workspace_changed();
+                        self.change_message(fill(s.done, &[&n]));
+                    }
+                    Err(error) => self.change_message(fill(s.error, &[&format!("{error:#}")])),
+                }
                 self.storage_warning();
                 self.spawn_dirty_refresh();
             }

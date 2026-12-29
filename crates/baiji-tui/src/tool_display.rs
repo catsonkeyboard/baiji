@@ -102,6 +102,11 @@ pub fn tool_summary(name: &str, args: &Value, strings: &Strings) -> String {
             None => action.to_string(),
         }),
         "todo" => s("action").map(|action| {
+            if action == "plan"
+                && let Some(steps) = args["steps"].as_array()
+            {
+                return strings.lang.plan_label(steps.len());
+            }
             if let Some(content) = s("content") {
                 format!("{action} {content}")
             } else if let Some(id) = n("id") {

@@ -1402,6 +1402,8 @@ impl App {
             .flatten();
         let Some(call) = call else {
             self.lines.push(result);
+            let index = self.lines.len() - 1;
+            self.lines.remember_result(index, index, output, is_error);
             return;
         };
         let mut at = call + 1;
@@ -1415,6 +1417,7 @@ impl App {
             at += 1;
         }
         self.lines.insert(at, result);
+        self.lines.remember_result(call, at, output, is_error);
     }
 
     fn finish_run(&mut self) {
@@ -1740,8 +1743,12 @@ impl App {
         self.lines.total_rows()
     }
 
-    pub(crate) fn chat_history(&self) -> &crate::ui::ChatHistory {
-        &self.lines
+    pub(crate) fn chat_window(
+        &mut self,
+        top: usize,
+        height: usize,
+    ) -> Vec<ratatui::text::Line<'static>> {
+        self.lines.window(top, height)
     }
 
     /// 计划模式（展示镜像；门控真相在 AgentRuntime）

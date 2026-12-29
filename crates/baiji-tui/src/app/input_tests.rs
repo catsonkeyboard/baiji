@@ -1213,6 +1213,36 @@ pub(super) async fn changes_app(root: &std::path::Path) -> App {
 }
 
 #[tokio::test]
+async fn undo_and_redo_retire_checks_only_when_the_review_is_confirmed() {
+    use baiji_app::verification::{Report, Status};
+    let root = tempfile::tempdir().unwrap();
+    let mut app = changes_app(root.path()).await;
+    let report = Report::stopped(Status::Passed, 2, "");
+    for (i, command) in ["undo", "redo"].into_iter().enumerate() {
+        app.session.save_verification_summary(&report).unwrap();
+        app.handle_slash(command, "", &tx()).await;
+        press(&mut app, K::Esc, M::NONE).await;
+        assert!(app.session.task_progress().unwrap().verification.is_some());
+        app.handle_slash(command, "", &tx()).await;
+        press(&mut app, K::Char('y'), M::NONE).await;
+        let workflow = app.session.workflow_snapshot();
+        assert_eq!(workflow.verification_history().len(), i + 1);
+        assert!(
+            app.session
+                .task_progress()
+                .is_none_or(|p| p.verification.is_none())
+        );
+        let saved = app
+            .session
+            .session_library()
+            .unwrap()
+            .summary(&app.session.id().await)
+            .unwrap();
+        assert!(saved.task.is_none_or(|p| p.verification.is_none()));
+    }
+}
+
+#[tokio::test]
 async fn changes_panel_review_needs_a_separate_explicit_confirmation() {
     let root = tempfile::tempdir().unwrap();
     let mut app = changes_app(root.path()).await;
