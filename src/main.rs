@@ -16,6 +16,7 @@
 mod cli;
 use baiji_app::{AgentService, AppConfig, AssembleOptions};
 mod doctor;
+mod evaluation;
 mod headless;
 mod projects;
 mod serve;
@@ -125,6 +126,9 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
             .to_owned();
     }
     output.prepare(options.output.as_deref())?;
+    if let Some(eval) = options.evaluation.take() {
+        return evaluation::run(eval, &workdir);
+    }
     if let Some(query) = options.usage.take() {
         return usage::run(&query, options.json, &workdir);
     }

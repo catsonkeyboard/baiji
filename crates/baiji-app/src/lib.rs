@@ -2,6 +2,7 @@
 mod assemble;
 pub mod config;
 mod config_file;
+pub mod evaluation;
 pub mod git;
 pub mod knowledge;
 pub mod memory;

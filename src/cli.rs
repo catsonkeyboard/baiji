@@ -22,6 +22,7 @@ pub enum LspCommand {
 /// 解析后的 CLI 选项
 #[derive(Debug, Default)]
 pub struct CliOptions {
+    pub evaluation: Option<crate::evaluation::Options>,
     pub usage: Option<baiji_app::usage::Query>,
     pub cwd: Option<String>,
     pub extra_dirs: Vec<std::path::PathBuf>,
@@ -80,6 +81,8 @@ baiji — 终端 AI coding agent
   baiji                        交互式 TUI
   baiji -C <目录> [选项]       选择主工作目录，长选项 --cwd，放在子命令前
   baiji --add-dir <目录>       本次会话额外放行工具目录，可重复指定
+  baiji eval <用例>=<结果文件> ... [--json] [--require-behavior]
+                               离线比较执行质量、耗时、用量和费用估算
   baiji usage [summary|session|project|model|vendor|date|source|budget] [--json]
        [--period today|week|month|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
        [--all-projects] [--session ID] [--vendor ID] [--model ID]
@@ -263,6 +266,7 @@ pub fn execution_format(args: &[String]) -> (bool, bool) {
                 | "skills"
                 | "projects"
                 | "usage"
+                | "eval"
         )
     }) {
         return (false, false);
@@ -316,10 +320,13 @@ fn parse_inner(args: &[String]) -> Result<CliOptions, String> {
                 | "skills"
                 | "projects"
                 | "usage"
+                | "eval"
         )
     }) {
         if tail == ["--help"] || tail == ["-h"] {
             opts.help = true;
+        } else if subcommand == "eval" {
+            opts.evaluation = Some(crate::evaluation::parse(tail)?);
         } else if subcommand == "usage" {
             let (q, json) = crate::usage::parse(tail)?;
             opts.usage = Some(q);
