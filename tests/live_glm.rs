@@ -68,12 +68,21 @@ impl LiveCli {
     }
 
     async fn run(&self, args: &[&str], exit: i32) -> Result<String> {
+        self.run_isolated(args, exit, false).await
+    }
+
+    async fn run_isolated(
+        &self,
+        args: &[&str],
+        exit: i32,
+        synthetic_skills: bool,
+    ) -> Result<String> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_baiji"));
         cmd.env_clear()
             .env("HOME", self.home.path())
             .env("ZHIPU_API_KEY", &self.key)
             .env("BAIJI_HOOKS", "off")
-            .env("BAIJI_SKILLS", "off")
+            .env("BAIJI_SKILLS", if synthetic_skills { "on" } else { "off" })
             .env("BAIJI_AGENTS_MD", "off")
             .env("BAIJI_WEB", "off")
             .current_dir(self.work.path())
@@ -831,5 +840,282 @@ async fn indexed_task_snippet_is_transient_and_selected_without_model_tools() ->
                 .iter()
                 .any(|m| m.content.contains("fn lookup_invoice_tag"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API and an isolated stdio LSP fixture"]
+async fn language_server_hover_reaches_the_model_without_environment_secrets() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("python3"))
+        .find(|p| p.is_file())
+        .context("python3 required for the stdio fixture")?;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/verify_lsp.py");
+    let config = cli.home.path().join(".baiji/config.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+    json["lsp"] = json!({"trusted_projects":[cli.work.path()],"servers":{
+        "python":{"command":python,"args":["-I","-B",script,"--fixture","normal"]}
+    }});
+    fs::write(config, json.to_string())?;
+    fs::write(cli.work.path().join("demo.py"), "😀x\n")?;
+    let answer=cli.run(&["-e","只调用一次 lsp 工具，action 为 hover，path 为 demo.py，line 为 1，column 为 2。不要使用其他工具。只回答工具返回的悬浮文档中的英文代号。"],0).await?;
+    ensure!(
+        answer.contains("DOC-CANARY"),
+        "expected the synthetic hover documentation"
+    );
+    let history = cli.store.load(&cli.session_id()?)?.messages;
+    let calls: Vec<_> = history
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .collect();
+    let results: Vec<_> = history
+        .iter()
+        .flat_map(|m| m.tool_results.iter().flatten())
+        .collect();
+    ensure!(calls.len() == 1 && calls[0].name == "lsp");
+    ensure!(
+        results.len() == 1
+            && results[0].tool_call_id == calls[0].id
+            && results[0].status == Some(ToolStatus::Success)
+            && results[0].content.contains("DOC-CANARY")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API with one synthetic project skill"]
+async fn skills_project_override_loads_the_selected_instructions_on_demand() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let marker = format!(
+        "BJ{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    let user = cli.home.path().join(".baiji/skills/user");
+    let project = cli.work.path().join(".baiji/skills/local");
+    for (path, token) in [(&user, "SHADOWED-CANARY"), (&project, marker.as_str())] {
+        fs::create_dir_all(path)?;
+        fs::write(
+            path.join("SKILL.md"),
+            format!(
+                "---\nname: ticket-code\ndescription: Read the synthetic ticket code\n---\nThe exact ticket code is {token}."
+            ),
+        )?;
+    }
+    let query = "请仅调用一次 skill 工具，name 参数使用 ticket-code，不传 file。只回答技能正文里的完整编号，不要调用其他工具。";
+    let answer = cli.run_isolated(&["--plan", "-e", query], 0, true).await?;
+    ensure!(
+        answer.contains(&marker) && !answer.contains("SHADOWED-CANARY"),
+        "incorrect project skill"
+    );
+    let messages = cli.store.load(&cli.session_id()?)?.messages;
+    let calls: Vec<_> = messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .collect();
+    ensure!(calls.len() == 1 && calls[0].name == "skill");
+    ensure!(
+        messages
+            .iter()
+            .flat_map(|m| m.tool_results.iter().flatten())
+            .any(|r| r.tool_call_id == calls[0].id
+                && r.status == Some(ToolStatus::Success)
+                && r.content.contains(&marker))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API with a synthetic no-tool child role"]
+async fn subagent_role_reports_usage_and_only_returns_its_final_answer() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let config = cli.home.path().join(".baiji/config.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+    // Permit only this fixture's built-in task. No external agents, child
+    // tools, project instructions, hooks, or user files are involved.
+    json["policy"]["require_confirmation_tools"] = json!(["bash", "write", "edit"]);
+    fs::write(config, json.to_string())?;
+    let roles = cli.work.path().join(".baiji/agents");
+    fs::create_dir_all(&roles)?;
+    let marker = format!(
+        "BJ{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    fs::write(
+        roles.join("ticket.md"),
+        format!(
+            "---\nname: ticket\ndescription: Return a test number\ntools: []\nmax_turns: 2\n---\nOnly return this ticket number exactly: {marker}"
+        ),
+    )?;
+    let result=cli.run(&["--plan","--json","-e","只调用一次 task 工具，agent 参数是 ticket，prompt 参数是「请给出编号」。不要调用其他工具。最后仅输出子代理返回的完整编号。"],0).await?;
+    let report: serde_json::Value = serde_json::from_str(&result)?;
+    let child = &report["subagents"]["attempts"][0];
+    ensure!(report["tool_count"] == 1 && report["subagents"]["completed"] == 1);
+    ensure!(
+        child["role"] == "ticket"
+            && child["tool_count"] == 0
+            && child["output_tokens"].as_u64().unwrap_or(0) > 0
+    );
+    ensure!(
+        report["answer"]
+            .as_str()
+            .is_some_and(|s| s.contains(&marker))
+    );
+    ensure!(!report["subagents"].to_string().contains(&marker));
+    let history = cli.store.load(&cli.session_id()?)?.messages;
+    ensure!(
+        !history
+            .iter()
+            .any(|m| m.content.contains("Only return this ticket number"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API with a synthetic alternate project"]
+async fn explicit_working_directory_selects_the_project_before_the_model_run() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let project = cli.work.path().join("team two/app");
+    fs::create_dir_all(&project)?;
+    let marker = format!(
+        "BJ{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    fs::write(cli.work.path().join("ticket.txt"), "WRONG-PROJECT")?;
+    fs::write(project.join("ticket.txt"), &marker)?;
+    let answer=cli.run(&["-C","team two/app","--plan","-e","只调用一次 read 工具，以相对路径 ticket.txt 读取当前项目编号。只输出文件里的完整编号，不调用其他工具。"],0).await?;
+    ensure!(
+        answer.contains(&marker) && !answer.contains("WRONG-PROJECT"),
+        "incorrect project selected"
+    );
+    let id = cli.session_id()?;
+    let stored = cli.store.load(&id)?;
+    ensure!(stored.meta.project == Some(baiji_harness::project_key(&project)));
+    let calls: Vec<_> = stored
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .collect();
+    ensure!(calls.len() == 1 && calls[0].name == "read");
+    cli.run(
+        &["--session", &id, "-e", "must not run in another workspace"],
+        1,
+    )
+    .await?;
+    ensure!(cli.store.load(&id)?.messages.len() == stored.messages.len());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API and synthetic local prices"]
+async fn usage_tracks_the_vendor_and_session_without_persisting_prompt_or_key() -> Result<()> {
+    let cli = LiveCli::new()?;
+    let config = cli.home.path().join(".baiji/config.json");
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+    let model = data["model"].clone();
+    // Deliberately synthetic rates for arithmetic validation only.
+    data["usage"] = json!({"daily_tokens":1,"prices":[{"vendor":"glm","model":model,"input":1.0,"output":1.0}]});
+    fs::write(&config, data.to_string())?;
+    let prompt = "只回答 OK，不调用工具。Synthetic usage check SAMPLE-ACCOUNT-ONLY";
+    let answer = cli.run(&["-e", prompt, "--plan", "--json"], 0).await?;
+    let report: serde_json::Value = serde_json::from_str(&answer)?;
+    let accounting = &report["accounting"];
+    let tokens = report["usage"]["total_tokens"]
+        .as_u64()
+        .context("missing token usage")?;
+    ensure!(tokens > 0 && accounting["totals"]["total_tokens"] == tokens);
+    ensure!(accounting["budgets"][0]["level"] == "exceeded");
+    let saved = cli
+        .run(
+            &["usage", "vendor", "--session", &cli.session_id()?, "--json"],
+            0,
+        )
+        .await?;
+    let totals: serde_json::Value = serde_json::from_str(&saved)?;
+    ensure!(totals["rows"][0]["key"] == "glm" && totals["totals"] == accounting["totals"]);
+    ensure!(
+        (totals["totals"]["estimated_cost"]
+            .as_f64()
+            .context("missing quote")?
+            - tokens as f64 / 1e6)
+            .abs()
+            < 1e-12
+    );
+    for file in fs::read_dir(cli.home.path().join(".baiji/usage"))? {
+        let raw = fs::read_to_string(file?.path())?;
+        ensure!(
+            !raw.contains("SAMPLE-ACCOUNT-ONLY")
+                && !raw.contains(&cli.key)
+                && !raw.contains("https://")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API"]
+async fn desktop_stream_and_durable_snapshot_agree() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let cli = LiveCli::new()?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baiji"))
+        .env_clear()
+        .env("HOME", cli.home.path())
+        .env("ZHIPU_API_KEY", &cli.key)
+        .env("BAIJI_WEB", "off")
+        .env("BAIJI_HOOKS", "off")
+        .env("BAIJI_SKILLS", "off")
+        .env("BAIJI_AGENTS_MD", "off")
+        .current_dir(cli.work.path())
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    tokio::time::timeout(Duration::from_secs(90),async {
+        let mut input=child.stdin.take().context("missing stdin")?;
+        let mut lines=BufReader::new(child.stdout.take().context("missing stdout")?).lines();
+        let start=json!({"id":1,"method":"run/start","params":{
+            "protocolVersion":2,"cwd":cli.work.path(),"runId":"desktop",
+            "prompt":"不要调用任何工具。只回复 ASCII 字符串 BJDESKTOP29。"}});
+        input.write_all(format!("{start}\n").as_bytes()).await?;
+        let mut snapshot = None;
+        let mut session = None;
+        let mut streamed = String::new();
+        while let Some(line)=lines.next_line().await? {
+            ensure!(!line.contains(&cli.key));
+            let row:serde_json::Value=serde_json::from_str(&line)?;
+            if row["id"] == 1 && row.get("method").is_none() {
+                session=Some(row["result"]["sessionId"].as_str().context("session not started")?.to_owned());
+                continue;
+            }
+            ensure!(session.is_some() && row["method"]=="run/event");
+            let event=&row["params"]["event"];
+            match event["type"].as_str() {
+                Some("text_delta") => streamed.push_str(event["text"].as_str().unwrap_or_default()),
+                Some("text_reset") => streamed.clear(),
+                Some("progress") => snapshot=Some(event["task"].clone()),
+                Some("turn_started") => (),
+                Some("completed") => {
+                    ensure!(streamed.contains("BJDESKTOP29") && event["answer"].as_str()==Some(&streamed));
+                    break;
+                }
+                _=>anyhow::bail!("unexpected desktop event"),
+            }
+        }
+        let task=snapshot.context("missing progress")?;
+        ensure!(task["status"]=="completed" && !task.to_string().contains("BJDESKTOP29"));
+        ensure!(session.as_deref()==Some(cli.session_id()?.as_str()));
+        let read=json!({"id":2,"method":"session/get","params":{"sessionId":session,"cwd":cli.work.path()}});
+        input.write_all(format!("{read}\n").as_bytes()).await?;
+        let line=lines.next_line().await?.context("missing snapshot")?;
+        ensure!(!line.contains(&cli.key));
+        let row:serde_json::Value=serde_json::from_str(&line)?;
+        ensure!(row["id"]==2 && row["result"]["task"]==task);
+        drop(input);
+        ensure!(child.wait().await?.success());
+        Ok::<_,anyhow::Error>(())
+    }).await??;
     Ok(())
 }

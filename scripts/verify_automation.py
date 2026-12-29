@@ -45,7 +45,7 @@ async def check(fx, prompt, *args, code=0, stream=False):
     return validate(raw, code, stream)
 
 
-def tool(uid, name, **args):
+def tool(uid, name, /, **args):
     item = dict(index=0, id=uid, type="function",
                 function=dict(name=name, arguments=json.dumps(args)))
     return response(frame({"tool_calls": [item]}) + frame({}, "tool_calls") + b"data: [DONE]\n\n")

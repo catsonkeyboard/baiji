@@ -48,7 +48,7 @@ async def main():
             assert len(fx.requests) == 2
             saved = "".join(
                 f.read_text()
-                for f in [*fx.sessions(), fx.data / "prompt-history.jsonl"]
+                for f in [*fx.sessions(), *(fx.data / "prompt-history").glob("*.jsonl")]
                 if f.is_file()
             )
             for marker in (
@@ -69,6 +69,14 @@ async def interact(fx, cfg, restart):
     async def scenario(key, shown, raw):
         esc = "\x1b"
         if not restart:
+            await key("/settings project usage.warn_percent\r\r")
+            shown("Global only")
+            assert not local.exists()
+            await key(esc)
+            await key("/settings usage.daily_cost\r\r\x150.75\ry", 0.55)
+            shown("Saved")
+            assert json.loads(cfg.read_text())["usage"]["daily_cost"] == 0.75
+            await key(esc)
             await key("/settings project api_key\r\r")
             shown("Global only")
             assert not local.exists()

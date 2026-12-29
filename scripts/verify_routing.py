@@ -243,6 +243,32 @@ async def main():
             ]
             assert report["routing"]["requests"] == 3
             assert report["routing"]["by_purpose"] == {"coding": 2, "subagent": 1}
+            children = report["subagents"]
+            assert (
+                children["completed"] == 1
+                and children["attempts"][0]["model"] == "worker"
+            )
+            assert "test-child" not in str(children)
+            rules["subagent"] = {
+                "primary": target("broken"),
+                "fallbacks": [target("worker-backup")],
+            }
+            write()
+            backup = await run()
+            assert backup["subagents"]["attempts"][0]["model"] == "worker-backup"
+            assert backup["model"] == "delegate" and backup["routing"]["requests"] == 4
+            assert backup["accounting"]["totals"]["requests"] == 3
+            async with fx.process(
+                "usage", "model", "--session", backup["session_id"], "--json"
+            ) as proc:
+                out, err = await asyncio.wait_for(proc.communicate(), 10)
+            assert proc.returncode == 0, err[:80]
+            grouped = json.loads(out)
+            assert {r["key"]: r["requests"] for r in grouped["rows"]} == {
+                "openai / delegate": 2,
+                "openai / worker-backup": 1,
+            }
+            rules["subagent"] = {"primary": target("worker")}
             routing["max_requests_per_task"] = 1
             rules["coding"] = {
                 "primary": target("broken"),
@@ -317,6 +343,14 @@ async def main():
                 assert all(key not in raw for key in [first.secret, second.secret])
 
             await terminal(fx, scenario)
+            async with fx.process("usage", "source", "--json") as proc:
+                out, err = await asyncio.wait_for(proc.communicate(), 10)
+            assert proc.returncode == 0, err[:80]
+            sources = {r["key"]: r["requests"] for r in json.loads(out)["rows"]}
+            assert all(
+                sources.get(name, 0) > 0
+                for name in ["main", "side", "review", "summary", "subagent"]
+            ), sources
             assert not first.wrong_key and not second.wrong_key
             print(
                 "Terminal selection, cooldown recovery, summary, side question and staged review passed"

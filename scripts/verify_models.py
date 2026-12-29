@@ -189,7 +189,7 @@ async def main():
             )
             stored = "".join(
                 p.read_text()
-                for p in [*fx.sessions(), fx.data / "prompt-history.jsonl"]
+                for p in [*fx.sessions(), *(fx.data / "prompt-history").glob("*.jsonl")]
                 if p.is_file()
             )
             assert all(
