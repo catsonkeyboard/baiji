@@ -434,6 +434,12 @@ impl baiji_agent::AgentTool for MemoryTool {
         "memory"
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        Some(
+            "Durable project knowledge. Add fact (permanent unless ttl_days), list shared notes by query/kind, forget unpinned shared agent notes matching substring pattern.",
+        )
+    }
+
     fn description(&self) -> &str {
         "Persist and recall durable project knowledge across sessions. \
          Actions: 'add' (fact + optional kind: fact/decision/preference/gotcha, \

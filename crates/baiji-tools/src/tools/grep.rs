@@ -104,6 +104,12 @@ impl AgentTool for GrepTool {
         "grep"
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        Some(
+            "Recursive regex from path (default .), respects .gitignore. Optional glob. Groups by symbol and clips non-code. Set structure=false for every plain row.",
+        )
+    }
+
     fn description(&self) -> &str {
         "Search file contents with a regex, recursively from a path (default '.'). \
          Respects .gitignore. Optional glob filter (e.g. '*.rs', '*.{ts,tsx}', 'src/**/*.rs'). \

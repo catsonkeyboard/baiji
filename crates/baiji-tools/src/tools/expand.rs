@@ -42,6 +42,10 @@ impl AgentTool for ExpandTool {
         true
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        Some("Retrieve stored output by ctx: handle. Offset starts at 1. Limit counts lines.")
+    }
+
     fn description(&self) -> &str {
         "Retrieve the FULL content of a previously truncated tool output by its handle \
          (the `ctx:...` value from a [truncated] marker). Supports offset/limit paging."

@@ -501,6 +501,15 @@ impl AgentTool for RecallTool {
         "recall"
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        if self.scoped {
+            return Some(self.description());
+        }
+        Some(
+            "Search past conversations by query (default project, limit 8 max 30, tool outputs opt-in). Read session ID or current with around (±3) or start/end (max 40 messages).",
+        )
+    }
+
     fn description(&self) -> &str {
         if self.scoped {
             return "Search conversations in this project or read turns from the current session. Use query, or session plus around/start/end.";
