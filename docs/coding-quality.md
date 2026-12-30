@@ -51,6 +51,16 @@ print(json.dumps({"results": [allow(*case) for case in cases]}))
 
 ## 2. 用同一组任务比较模型
 
+用 [`models[].model_timing`](model-reliability.md) 对比各模型的累计等待、推理阶段耗时和最长无进展间隔。`timeout_inputs` 指向原始输入序号，便于定位发生过超时的运行。
+
+对于[重复采样](adaptive-execution.md)，可用 `--min-runs N` 检查每个用例是否有足够的独立记录且全部通过行为验收。`repetitions[].failed_inputs` 给出原始输入的序号。
+
+对于实施过程，使用 `--require-first-pass` 检查本次命令内的行为验证、净变更、编辑失败和验证修复。旧报告仍可使用原有门槛。详见[首次实施验收](coding-efficiency.md)。
+
+对于分阶段交付，使用 `--require-delivery` 同时检查完整阶段、审查文件数和独立项目检查。参见[交付门槛](staged-delivery.md)。
+
+要比较同一模型在历次执行中的变化，使用 `--baseline` 加载历史报告。新报告的 `samples[].plan_id` 可供跨轮次比对。用例一致性、资源阈值和退出码详见[工程任务与历史评测](field-evaluation.md)。
+
 为每个模型准备相同起点的独立工作目录，使用相同的任务描述、测试、权限、轮次和修复预算。保留每次运行的结果文件，包含失败尝试。写入类任务应使用隔离副本和已审查的审批策略。
 
 ```bash
@@ -70,6 +80,7 @@ baiji eval capacity=run-a.json capacity=run-b.json --require-behavior
 | 字段 | 含义 |
 |---|---|
 | `runs`、`verified`、`pass_rate` | 有效样本总数、具备完整通过证据的次数和比例。分母包括失败、拒绝、取消和未验证的有效样本 |
+| `implementation` | 含工具计数的样本数、首次实施通过数、读取和编辑汇总。历史对比按用例列出各轮汇总 |
 | `first_pass`、`repaired` | 首次正式验证即通过的次数和经验证修复后通过的次数。首次通过允许模型在正式验证前自行纠错 |
 | `behavior_verified` | 全部检查通过且至少一项 JSON 行为断言通过的次数 |
 | `review_required` | 有分歧、共同反对、证据不足或子任务记录被淘汰的样本数。独立于自动化验证结果 |

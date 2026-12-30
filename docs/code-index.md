@@ -30,6 +30,7 @@ baiji index task "检查 memory_book 的跨会话读取" --json
 | `baiji index related <目标>` | `/index related <目标>` | 检查导入方、被依赖模块、类型引用、调用者与被调用者 |
 | `baiji index flow <入口>` | `/index flow <入口>` | 从函数、文件或业务入口沿调用边向下追踪 |
 | `baiji index impact [目标]` | `/index impact [目标]` | 按文件或精确声明反查多层调用方和测试。省略目标时读取当前 Git 变更 |
+| `baiji index migration 文件#旧名 新名 [keep]` | `/index migration 文件#旧名 新名 [keep]` | 核对新旧声明、残留使用方和候选测试，命令行可用 `--baseline` 复查原调用方 |
 | `baiji index task <描述>` | `/index task <描述>` | 搜索和推荐本次任务可能需要的代码，最多 8 个文件 |
 
 所有 `baiji index` 命令都可在末尾添加 `--json`。输出含 `action`、`stats`、`hits`、`links`、`flows` 和 `more`。概览还提供 `overview`，包括各语言文件数、声明类型计数、模块、命名入口和调用路径。普通查询只返回位置和结构信息。要查看实际代码内容，请使用引用预览。
@@ -64,7 +65,7 @@ baiji index task "检查 memory_book 的跨会话读取" --json
 
 ## 3. 让任务使用相关代码
 
-任务建议为关联测试和调用方预留位置。组合显式引用、固定项和自动建议时，建议只补充尚未完整覆盖的行，避免前几个长符号耗尽全部正文预算。手选内容仍优先。详见[上下文选择](intelligent-coding.md#上下文如何取舍)。
+任务选码最多展开三个入口，为每条路径上的实现、调用方和测试预留位置。多入口、同名符号与迁移前后对比见[跨模块实战](coding-core.md)。组合显式引用、固定项和自动建议时，建议只补充尚未完整覆盖的行，避免前几个长符号耗尽全部正文预算。手选内容仍优先。详见[上下文选择](intelligent-coding.md#上下文如何取舍)。
 
 ### 交互终端
 

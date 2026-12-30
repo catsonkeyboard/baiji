@@ -63,6 +63,8 @@ baiji index task price --json
 
 `order` 必须覆盖当前全部未完成编号，每项恰好出现一次。`reason` 是 1 到 240 个字符的单行说明。缺项、重复、编号失效或说明无效时整次拒绝，旧顺序不变。应先重新读取清单再决定如何调整。调序不会完成任何步骤，也不增加自动接力预算。暂停、规格流程和只读规划期间禁止模型使用 `replan`。验收项放在最后是模型操作指引，用户仍可明确调整顺序。
 
+若任务需要先完成新发现的前置工作，`replan` 可同时提供 `id` 和 `steps`。`order` 仍只列当前全部未完成 ID。详见[动态调整示例](adaptive-execution.md)。
+
 ## 3. 识别未完成的修改
 
 内置 `edit` 和 `write` 失败或超时时，系统按可识别的目标路径记录未解决项。`billing.py` 和 `./billing.py` 计为同一项。钩子改写参数后按实际传给工具的路径跟踪。拒绝、取消和跳过沿用各自的状态。失败的批量预检可能让同组多个文件都处于未完成状态。
@@ -104,11 +106,11 @@ python3 -B scripts/verify_engineering.py
 
 [专项脚本](../scripts/verify_engineering.py)在临时工作目录和独立 HOME 内使用回环模型、Git、伪终端与真实 Python 单元测试。它验证了三跳调用链、变更范围、模型调序和错误计划拒绝。两个文件预检失败后，只修正一个，写回相同内容，再由模型声称完成，剩余数依次为 `2 → 1 → 1 → 1`。明确继续并修正第二个文件后，剩余数降至 0，实际单元测试通过，评估变为 `verified`。
 
-[真实智谱测试](live-integration.md)需要已配置的 Coding 接口和调用授权。可单独复测本阶段的两个场景。
+[真实订阅测试](chatgpt-subscription.md)需要已登录 ChatGPT 的 Codex CLI，可复测重排场景。
 
 ```bash
-BAIJI_LIVE_GLM=1 cargo test --release --locked --offline -p baiji --test live_glm -- \
-  --ignored --test-threads=1 impact_tool_finds replan_a_saved_task
+BAIJI_LIVE_CHATGPT=1 cargo test --release --locked --offline -p baiji --test live_chatgpt -- \
+  --ignored --test-threads=1 replan_a_saved_task
 ```
 
 影响分析用例验证一次模型工具调用能否找到未知随机文件名的间接测试。计划恢复用例验证模型能否根据新增依赖调整非连续待办编号，保留已完成项和原进展。真实接口只接收合成材料，未向模型提供 Baiji 工作区内容。
