@@ -22,6 +22,12 @@ pub enum LspCommand {
 /// 解析后的 CLI 选项
 #[derive(Debug, Default)]
 pub struct CliOptions {
+    pub spec_check: Option<String>,
+    pub migration_baseline: Option<std::path::PathBuf>,
+    pub design: bool,
+    pub clarify: bool,
+    pub stages: bool,
+    pub approve_spec: Option<String>,
     pub evaluation: Option<crate::evaluation::Options>,
     pub usage: Option<baiji_app::usage::Query>,
     pub cwd: Option<String>,
@@ -41,6 +47,7 @@ pub struct CliOptions {
     pub images: Vec<String>,
     pub verify: bool,
     pub verify_plan: bool,
+    pub changed: Vec<std::path::PathBuf>,
     /// `--session <id>`：TUI 或 headless 恢复指定会话
     pub session: Option<String>,
     pub resume_latest: bool,
@@ -81,8 +88,14 @@ baiji — 终端 AI coding agent
   baiji                        交互式 TUI
   baiji -C <目录> [选项]       选择主工作目录，长选项 --cwd，放在子命令前
   baiji --add-dir <目录>       本次会话额外放行工具目录，可重复指定
-  baiji eval <用例>=<结果文件> ... [--json] [--require-behavior]
-                               离线比较执行质量、耗时、用量和费用估算
+  baiji -e <需求> --design [--stages]                         起草带验收用例的规格
+  baiji --session <id> --clarify -e <回答>             完善有待确认问题的草稿
+  baiji spec check <规格名> [--json]                离线核对需求、任务和用例
+  baiji --session <id> --approve-spec <摘要> -e <实施要求> [--verify]
+  baiji eval <用例>=<结果文件> ... [--json] [--require-behavior] [--require-delivery] [--require-first-pass] [--min-runs N]
+       [--baseline <历史报告> ...] [--fail-on-regression]
+       [--max-token-growth <百分比>] [--max-time-growth <百分比>]
+                               离线比较执行质量、历史趋势、耗时、用量和费用估算
   baiji usage [summary|session|project|model|vendor|date|source|budget] [--json]
        [--period today|week|month|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
        [--all-projects] [--session ID] [--vendor ID] [--model ID]
@@ -107,9 +120,10 @@ baiji — 终端 AI coding agent
   baiji index [status|build|rebuild|overview] [--json]
                                本地代码索引、增量更新和架构概览
   baiji index impact [in:目录 ...] [路径或符号] [--json]
+  baiji index migration <路径#旧名称> <新名称> [keep] [--baseline <原报告>] [--json]
   baiji index <search|related|flow|task> <关键词或符号> [--json]
                                查询定义、跨文件关联、调用链或任务候选
-  baiji --verify-plan          只读列出本项目验证命令，不加载模型
+  baiji --verify-plan [--changed <路径> ...] [--json]   离线列出验证计划
   baiji -e \"<消息>\" --verify   任务结束后执行验证，报告输出至 stderr
   baiji --continue             继续当前项目最近一次有对话的会话（可配合 -e）
   baiji --session <id> -e /continue
@@ -188,7 +202,12 @@ const FLAGS: &[&str] = &[
     "--untrust-mcp",
     "--trust-mcp",
     "--verify",
+    "--design",
+    "--clarify",
+    "--stages",
+    "--approve-spec",
     "--verify-plan",
+    "--changed",
     "--plan",
     "--refs",
     "--auto-refs",
@@ -266,6 +285,7 @@ pub fn execution_format(args: &[String]) -> (bool, bool) {
                 | "skills"
                 | "projects"
                 | "usage"
+                | "spec"
                 | "eval"
         )
     }) {
@@ -320,11 +340,21 @@ fn parse_inner(args: &[String]) -> Result<CliOptions, String> {
                 | "skills"
                 | "projects"
                 | "usage"
+                | "spec"
                 | "eval"
         )
     }) {
         if tail == ["--help"] || tail == ["-h"] {
             opts.help = true;
+        } else if subcommand == "spec" {
+            let args = tail.strip_suffix(&["--json".to_owned()]).unwrap_or(tail);
+            opts.json = args.len() != tail.len();
+            match args {
+                [op, name] if op == "check" && !name.starts_with('-') => {
+                    opts.spec_check = Some(name.clone())
+                }
+                _ => return Err("用法 baiji spec check <规格名> [--json]".into()),
+            }
         } else if subcommand == "eval" {
             opts.evaluation = Some(crate::evaluation::parse(tail)?);
         } else if subcommand == "usage" {
@@ -381,18 +411,33 @@ fn parse_inner(args: &[String]) -> Result<CliOptions, String> {
             let (args, json) = tail
                 .strip_suffix(&["--json".to_owned()])
                 .map_or((tail, false), |rest| (rest, true));
+            let args = match args {
+                [start @ .., flag, file]
+                    if flag == "--baseline"
+                        && start.first().is_some_and(|s| s == "migration")
+                        && !file.trim().is_empty()
+                        && !file.starts_with('-') =>
+                {
+                    opts.migration_baseline = Some(file.into());
+                    start
+                }
+                _ => args,
+            };
             if args
                 .iter()
                 .any(|s| s.starts_with('-') || s.trim().is_empty())
             {
-                return Err("index 只接受操作、查询及末尾的 --json".into());
+                return Err(
+                    "index 只接受操作、查询和末尾的 --json。migration 允许 --baseline <原报告>。"
+                        .into(),
+                );
             }
             let raw = if args.is_empty() {
                 "status".into()
             } else {
                 args.join(" ")
             };
-            let usage = "用法 baiji index [status|build|refresh|rebuild|overview|search|related|impact|flow|task] [in:目录 ...] [关键词] [--json]";
+            let usage = "用法 baiji index [status|build|refresh|rebuild|overview|search|related|impact|migration|flow|task] [in:目录 ...] [关键词] [--json]";
             opts.index = Some(baiji_app::knowledge::Request::parse(&raw).map_err(|_| usage)?);
             opts.json = json;
         } else if subcommand == "session" {
@@ -418,7 +463,7 @@ fn parse_inner(args: &[String]) -> Result<CliOptions, String> {
             "--list-sessions" => "--sessions",
             other => other,
         };
-        if !seen.insert(name) && !matches!(name, "--image" | "--add-dir") {
+        if !seen.insert(name) && !matches!(name, "--image" | "--add-dir" | "--changed") {
             return Err(format!("重复指定 {name}"));
         }
         let mut value = || {
@@ -443,7 +488,31 @@ fn parse_inner(args: &[String]) -> Result<CliOptions, String> {
             "--yes" => opts.yes = true,
             "--plan" => opts.plan = true,
             "--verify" => opts.verify = true,
+            "--design" => opts.design = true,
+            "--clarify" => opts.clarify = true,
+            "--stages" => opts.stages = true,
+            "--approve-spec" => {
+                let digest = value()?;
+                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("--approve-spec 需要 spec check 返回的完整摘要".into());
+                }
+                opts.approve_spec = Some(digest.to_ascii_lowercase());
+            }
             "--verify-plan" => opts.verify_plan = true,
+            "--changed" => {
+                let path = value()?;
+                if opts.changed.len() >= 128
+                    || path.len() > 1024
+                    || path.contains('\\')
+                    || path.chars().any(char::is_control)
+                    || !std::path::Path::new(&path)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err("--changed 需要工作区内的相对路径，最多 128 个".into());
+                }
+                opts.changed.push(path.into());
+            }
             "--image" => {
                 if opts.images.len() >= baiji_app::vision::MAX_IMAGES {
                     return Err("每次请求最多附加 8 张图片".into());
@@ -497,7 +566,7 @@ fn parse_inner(args: &[String]) -> Result<CliOptions, String> {
         ("--version", &[]),
         ("--untrust-mcp", &[]),
         ("--trust-mcp", &[]),
-        ("--verify-plan", &[]),
+        ("--verify-plan", &["--changed", "--json"]),
         ("--doctor", &["--json"]),
         (
             "--sessions",
@@ -527,9 +596,47 @@ fn parse_inner(args: &[String]) -> Result<CliOptions, String> {
             }
         }
     }
+    if opts.stages && !opts.design {
+        return Err("--stages 需要搭配 --design".into());
+    }
+    if opts.clarify
+        && (opts.design
+            || opts.approve_spec.is_some()
+            || opts.session.is_none()
+            || opts.verify
+            || opts.continue_until_done
+            || opts.resume_latest)
+    {
+        return Err("--clarify 仅用于 --session 指定的待澄清草稿，不能同时实施或验证".into());
+    }
+    if opts.design || opts.clarify || opts.approve_spec.is_some() {
+        if opts
+            .exec
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty() || s.trim() == "/continue")
+            || opts.plan
+        {
+            return Err("规格操作需要 -e 和非只读模式".into());
+        }
+        if opts.design
+            && (opts.verify
+                || opts.continue_until_done
+                || opts.approve_spec.is_some()
+                || opts.session.is_some()
+                || opts.resume_latest)
+        {
+            return Err("--design 仅用于新会话起草，审阅后单独批准实施".into());
+        }
+        if opts.approve_spec.is_some() && opts.session.is_none() {
+            return Err("--approve-spec 必须明确指定 --session".into());
+        }
+    }
+    if !opts.verify_plan && !opts.changed.is_empty() {
+        return Err("--changed 需要配合 --verify-plan".into());
+    }
     if opts.doctor.is_some() {
         opts.doctor = Some(opts.json);
-    } else if opts.json && !opts.list_sessions && opts.exec.is_none() {
+    } else if opts.json && !opts.list_sessions && !opts.verify_plan && opts.exec.is_none() {
         return Err("--json 需要搭配 -e、--doctor、--sessions 或 session summary".into());
     }
     if opts.json && opts.stream_json {

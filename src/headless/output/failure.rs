@@ -19,6 +19,13 @@ pub(super) fn failure(code: &str, stage: &str, reason: Option<&anyhow::Error>) -
         "session" => "Session unavailable or outside the current project.",
         "session_busy" => "Another writer is using this session.",
         "session_changed" => "The session changed. Resume before retrying.",
+        "clarification" => {
+            "Open design questions. Run baiji spec check, then answer with --session and --clarify."
+        }
+        "design" => "No valid design was saved. Inspect the draft with baiji spec check.",
+        "spec_approval" => {
+            "Design missing, already approved or changed. Review the file and use its current digest."
+        }
         "resume" => "The task is not ready to continue.",
         "prepare" => "Cannot prepare the model or runtime.",
         "unresolved_edits" => {
@@ -91,6 +98,7 @@ impl Output {
         }
         match self.exit {
             0 => Value::Null,
+            2 if self.stage == "design" => failure("clarification", "design", None),
             2 if self.denied > 0 => failure("denied", "runtime", None),
             2 if self.unresolved_edits > 0 => failure("unresolved_edits", "runtime", None),
             2 => failure("verification_blocked", "verification", None),

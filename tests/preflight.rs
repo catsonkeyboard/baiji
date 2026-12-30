@@ -251,6 +251,24 @@ fn verification_plan_is_offline_and_never_executes_project_commands() {
     fs::create_dir(root.join(".baiji")).unwrap();
     let file = root.join(".baiji/verify.json");
     fs::write(&file, r#"{"commands":["printf synthetic > executed"]}"#).unwrap();
+    let output = env.run(
+        &[
+            "--verify-plan",
+            "--changed",
+            "src/lib.rs",
+            "--changed",
+            "api.rs",
+            "--json",
+        ],
+        0,
+    );
+    let scoped: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(scoped["custom"], true);
+    assert!(scoped["checks"][0]["command"].is_null());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("synthetic"));
+    env.run(&["--changed", "src/lib.rs"], 1);
+    env.run(&["--verify-plan", "--changed", "../outside.rs"], 1);
+    env.run(&["--verify-plan", "--changed", "/absolute.rs"], 1);
     let custom = env.run(&["--verify-plan"], 0);
     assert!(String::from_utf8_lossy(&custom.stdout).contains("printf synthetic"));
     fs::write(&file, r#"{"commands":[]}"#).unwrap();
@@ -805,4 +823,62 @@ fn usage_reports_are_offline_validated_and_do_not_require_a_model() {
     for name in ["usage", "sessions", "logs", "projects.json"] {
         assert!(!s.root().join(name).exists());
     }
+}
+
+#[test]
+fn design_review_is_offline_and_rejects_incomplete_or_mixed_requests() {
+    let env = Sandbox::new();
+    let dir = env.work.path().join(".baiji/specs");
+    fs::create_dir_all(&dir).unwrap();
+    let doc = r#"## Requirements
+- [R1] Deliver the operation
+## Design
+Use module A and its public caller.
+## Tasks
+- [ ] [R1] Cover module A
+## Acceptance
+```baiji-cases
+[{"name":"example","requirement":"R1","input":"private-case","expected":"private-result"}]
+```
+"#;
+    fs::write(dir.join("demo.md"), doc).unwrap();
+    fs::write(
+        env.work.path().join(".baiji/verify.json"),
+        r#"{"spec_runner":"printf bad > ran"}"#,
+    )
+    .unwrap();
+    let result = env.run(&["spec", "check", "demo", "--json"], 0);
+    let summary: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(summary["cases"], 1);
+    assert_eq!(summary["runner_configured"], true);
+    assert_eq!(summary["digest"].as_str().unwrap().len(), 64);
+    assert!(!summary.to_string().contains("private-") && !summary.to_string().contains("printf"));
+    for args in [
+        &["spec", "check", "../demo"][..],
+        &["spec", "check", "missing", "--json"],
+        &["--stages", "-e", "demo"],
+        &["--clarify", "-e", "reply"],
+        &["--session", "s", "--clarify", "--verify", "-e", "reply"],
+        &["--session", "s", "--clarify", "--design", "-e", "reply"],
+        &["--stages", "--design", "--plan", "-e", "demo"],
+        &["--design", "--verify", "-e", "demo"],
+        &["--design", "--plan", "-e", "demo"],
+        &["--approve-spec", "not-a-digest", "-e", "demo"],
+        &[
+            "--approve-spec",
+            summary["digest"].as_str().unwrap(),
+            "-e",
+            "run",
+        ],
+        &["--design", "--session", "old", "-e", "demo"],
+    ] {
+        env.run(args, 1);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("demo.md"), dir.join("link.md")).unwrap();
+        env.run(&["spec", "check", "link"], 1);
+    }
+    assert!(!env.root().exists());
+    assert!(!env.work.path().join("ran").exists());
 }

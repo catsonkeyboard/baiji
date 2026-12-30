@@ -126,6 +126,66 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
             .to_owned();
     }
     output.prepare(options.output.as_deref())?;
+    if let Some(name) = options.spec_check.take() {
+        let runner = baiji_app::verification::Settings::load(&workdir, &Default::default())
+            .has_spec_runner();
+        match baiji_app::design::check(&workdir, &name) {
+            Ok(report) if options.json => {
+                let mut summary = serde_json::to_value(&report)?;
+                summary["runner_configured"] = runner.into();
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            }
+            Ok(report) => {
+                println!(
+                    "{} 项需求 · {} 项任务 · {} 个验收用例",
+                    report.coverage.len(),
+                    report.tasks,
+                    report.cases
+                );
+                for row in report.coverage {
+                    println!("  {} · {} 项任务 · {} 个用例", row.id, row.tasks, row.cases);
+                }
+                for stage in &report.stages {
+                    println!(
+                        "  {} · 前置 [{}] · {}",
+                        stage.id,
+                        stage.depends_on.join(", "),
+                        stage.files.join(", ")
+                    );
+                }
+                if !runner {
+                    println!("未发现有效的 spec_runner，验收用例暂时无法执行。");
+                }
+                println!("SHA-256  {}", report.digest);
+            }
+            Err(e) if e.is::<baiji_app::design::PendingQuestions>() => {
+                let questions = &e
+                    .downcast_ref::<baiji_app::design::PendingQuestions>()
+                    .unwrap()
+                    .0;
+                if options.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"needs_clarification","questions":questions})
+                    );
+                } else {
+                    println!(
+                        "请先确认以下问题，再用 --session <id> --clarify -e <回答> 更新草稿。"
+                    );
+                    for (i, question) in questions.iter().enumerate() {
+                        println!("  {}. {question}", i + 1);
+                    }
+                }
+                return Ok(ExitCode::from(2));
+            }
+            Err(e) if options.json => {
+                println!("{}", serde_json::json!({"error":e.to_string()}));
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(e) => return Err(e),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Some(eval) = options.evaluation.take() {
         return evaluation::run(eval, &workdir);
     }
@@ -157,24 +217,65 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
             )
         })
         .await??;
+        let comparison = options
+            .migration_baseline
+            .as_ref()
+            .map(|file| baiji_app::knowledge::compare_migration(&workdir.join(file), &report))
+            .transpose()?;
         if options.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            let mut data = serde_json::to_value(&report)?;
+            if let Some(check) = &comparison {
+                data["comparison"] = serde_json::to_value(check)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&data)?);
         } else {
             println!("{}", report.render());
+            if let Some(check) = &comparison {
+                println!(
+                    "原调用方迁移 {}/{} · {}",
+                    check.migrated, check.expected, check.status
+                );
+                for caller in &check.missing {
+                    println!("  待复查  {caller}");
+                }
+            }
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(if comparison.is_some_and(|c| !c.passed) {
+            ExitCode::from(3)
+        } else {
+            ExitCode::SUCCESS
+        });
     }
     if options.verify_plan {
         let root = workdir.clone();
-        let plan =
-            baiji_app::verification::Settings::load(&root, &Default::default()).plan(&root, &[])?;
-        if plan.commands.is_empty() {
+        let plan = baiji_app::verification::Settings::load(&root, &Default::default())
+            .plan(&root, &options.changed)?;
+        if options.json {
+            let commands=plan.commands.iter().enumerate().map(|(i,command)|serde_json::json!({
+                "index":i+1,"command":(!plan.is_custom()).then_some(command),"expects_json":plan.expects_json(i)
+            })).collect::<Vec<_>>();
+            println!(
+                "{}",
+                serde_json::json!({"project":plan.project,"custom":plan.is_custom(),"coverage":plan.coverage,"checks":commands})
+            );
+        } else if plan.commands.is_empty() {
             println!("未找到适用的验证命令。可配置 .baiji/verify.json。");
         } else {
             println!("{} · {} 项检查", plan.project, plan.commands.len());
             for (i, command) in plan.commands.iter().enumerate() {
                 let prefix = if plan.expects_json(i) { "[JSON] " } else { "" };
                 println!("  {prefix}{command}");
+            }
+        }
+        if let Some(scope) = plan.coverage {
+            if !options.json {
+                println!(
+                    "路径规则覆盖 {}/{} 个文件 · 直接匹配 {} 条 · 下游 {} 条",
+                    scope.matched, scope.changed, scope.direct_rules, scope.downstream_rules
+                );
+            }
+            if scope.blocked() {
+                return Ok(ExitCode::from(2));
             }
         }
         return Ok(ExitCode::SUCCESS);
@@ -451,7 +552,26 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
         session.set_route(options.route)?;
         output.bind(&session, &assembled.settings, !images.is_empty());
         output.stage = "resume";
-        let input = if continue_task {
+        if options.design {
+            output.stage = "design";
+            let slug = if options.stages {
+                session.draft_stages(&input).await?
+            } else {
+                session.draft_design(&input).await?
+            };
+            if output.diagnostics() {
+                eprintln!("[design] .baiji/specs/{slug}.md");
+            }
+        }
+        if let Some(digest) = options.approve_spec.as_deref() {
+            output.stage = "spec_approval";
+            session.approve_design(digest).await?;
+        }
+        let resuming_draft = continue_task && session.workflow_snapshot().structured_draft();
+        let input = if options.clarify {
+            output.stage = "design";
+            session.clarify_spec(&input).await?
+        } else if continue_task {
             session.continue_task().await?.to_owned()
         } else {
             input
@@ -481,6 +601,29 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
         }
         output.collect(&session);
         output.exit = result?;
+        if (options.design || options.clarify || resuming_draft) && output.exit == 0 {
+            output.stage = "design";
+            let review = match session.review_spec().await {
+                Ok(review) => review,
+                Err(err) if err.is::<baiji_app::design::PendingQuestions>() => {
+                    if output.diagnostics() {
+                        eprintln!("草稿仍有待确认的问题。使用 baiji spec check <规格名> 查看。");
+                    }
+                    output.exit = 2;
+                    return Ok(ExitCode::from(2));
+                }
+                Err(err) => return Err(err),
+            };
+            if output.diagnostics() {
+                eprintln!(
+                    "[design] {} requirements · {} steps · {} cases · SHA-256 {}",
+                    review.coverage.len(),
+                    review.tasks,
+                    review.cases,
+                    review.digest
+                );
+            }
+        }
         info!("headless run completed (exit code {})", output.exit);
         return Ok(ExitCode::from(output.exit as u8));
     }

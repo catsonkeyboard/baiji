@@ -34,6 +34,7 @@ pub(super) fn status(backend: &dyn super::Backend, params: &Value) -> Value {
 
 fn verification(v: &VerificationSummary) -> Value {
     json!({"status": v.status, "passed": v.passed, "planned": v.planned, "files": v.files,
+        "casesPassed":v.cases_passed,"casesPlanned":v.cases_planned,
         "behaviorPassed":v.behavior_passed, "behaviorPlanned":v.behavior_planned,
         "lines": v.lines, "failure": v.failure, "durationMs": v.duration_ms})
 }
@@ -42,7 +43,8 @@ fn progress(p: &TaskProgress) -> Value {
     let restart_checks = p.blocker == Some(baiji_app::TaskBlock::Verification)
         && matches!(p.status, TaskStatus::Paused | TaskStatus::Interrupted);
     let (quality, next_action) = p.assessment();
-    json!({"quality":quality,"nextAction":next_action,"unresolvedEdits":p.unresolved_edits,"status":p.status, "turns":p.turns, "tokens":p.tokens, "estimated":p.estimated,
+    let delivery=p.delivery.as_ref().map(|d|json!({"current":d.current,"ready":d.ready,"completed":d.completed,"total":d.total,"reviewedFiles":d.reviewed_files,"plannedFiles":d.planned_files}));
+    json!({"delivery":delivery,"openQuestions":p.open_questions,"nextId":p.next_id,"nextParentId":p.next_parent_id,"quality":quality,"nextAction":next_action,"unresolvedEdits":p.unresolved_edits,"status":p.status, "turns":p.turns, "tokens":p.tokens, "estimated":p.estimated,
         "done":p.done, "total":p.total, "blocker":p.blocker,
         "canResume":p.can_continue && !restart_checks, "restartChecks":restart_checks,
         "verification":p.verification.as_ref().map(verification)})
@@ -151,9 +153,16 @@ impl Server {
         let model = route
             .as_ref()
             .map_or_else(|| base.model(), |d| d.model.as_str());
+        let timing = session.task_usage().timing;
+        let effort = session.effort();
         self.send(run_event_line(
             &start.run_id,
-            json!({"type":"progress","task":progress(task),"model":model}),
+            json!({"type":"progress","task":progress(task),"model":model,
+                "effort":{"minimal":effort.minimal,"low":effort.low,"medium":effort.medium,"high":effort.high,"lastReason":effort.last_reason},
+                "modelTiming":{"attempts":timing.attempts,"waitMs":timing.wait_ms,"firstMs":timing.first_ms,
+                    "reasoningMs":timing.reasoning_ms,"textMs":timing.text_ms,"toolInputMs":timing.tool_input_ms,
+                    "finishMs":timing.finish_ms,"maxGapMs":timing.max_gap_ms,"toolBatchesMs":timing.tool_batches_ms,
+                    "timeouts":timing.timeouts,"lastTimeout":timing.last_timeout,"timeoutPhase":timing.timeout_phase}}),
         ));
     }
 
@@ -191,6 +200,12 @@ impl Server {
             checked = true;
             let mut event = verification(&report.summary());
             event["type"] = json!("verification");
+            event["mutantsPlanned"] = json!(report.plan.mutant_count());
+            event["mutantsDetected"] = json!(report.mutants_detected());
+            if let Some(c) = report.plan.coverage {
+                event["ruleCoverage"] = json!({"required":c.required,"matched":c.matched,"changed":c.changed,
+                    "directRules":c.direct_rules,"downstreamRules":c.downstream_rules});
+            }
             notify(event);
             if report.status == baiji_app::verification::Status::Interrupted {
                 terminal = AgentEvent::Interrupted;

@@ -289,6 +289,42 @@
         "conflict": { "type": "boolean" }
       }
     },
+    "modelTiming": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attempts","wait_ms","first_ms","reasoning_ms","text_ms","tool_input_ms","finish_ms","max_gap_ms","tool_batches_ms","timeouts","last_timeout","timeout_phase"],
+      "properties": {
+        "attempts": { "$ref": "#/$defs/count" },
+        "wait_ms": { "$ref": "#/$defs/count" },
+        "first_ms": { "$ref": "#/$defs/count" },
+        "reasoning_ms": { "$ref": "#/$defs/count" },
+        "text_ms": { "$ref": "#/$defs/count" },
+        "tool_input_ms": { "$ref": "#/$defs/count" },
+        "finish_ms": { "$ref": "#/$defs/count" },
+        "max_gap_ms": { "$ref": "#/$defs/count" },
+        "tool_batches_ms": { "$ref": "#/$defs/count" },
+        "timeouts": { "$ref": "#/$defs/count" },
+        "last_timeout": { "enum": [null,"idle","response","provider"] },
+        "timeout_phase": { "enum": [null,"first","reasoning","text","tool_input","finish"] }
+      }
+    },
+    "coding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reads", "repeated_reads", "read_tokens_saved", "successful_edits", "edit_failures"],
+      "properties": {
+        "reads": { "$ref": "#/$defs/count" },
+        "repeated_reads": { "$ref": "#/$defs/count" },
+        "read_tokens_saved": { "$ref": "#/$defs/count" },
+        "successful_edits": { "$ref": "#/$defs/count" },
+        "edit_failures": {
+          "type": "object",
+          "required": ["arguments", "not_found", "ambiguous", "conflict", "review", "group_aborted", "denied", "interrupted", "other"],
+          "propertyNames": { "enum": ["arguments", "not_found", "ambiguous", "conflict", "review", "group_aborted", "denied", "interrupted", "other"] },
+          "additionalProperties": { "$ref": "#/$defs/count" }
+        }
+      }
+    },
     "usage": {
       "type": "object",
       "required": [ "input_tokens", "output_tokens", "total_tokens", "estimated", "cache_read_tokens", "cache_write_tokens" ],
@@ -298,7 +334,20 @@
         "total_tokens": { "$ref": "#/$defs/count" },
         "estimated": { "type": "boolean" },
         "cache_read_tokens": { "$ref": "#/$defs/count" },
-        "cache_write_tokens": { "$ref": "#/$defs/count" }
+        "cache_write_tokens": { "$ref": "#/$defs/count" },
+        "effort": {
+          "type": "object", "additionalProperties": false,
+          "required": ["minimal","low","medium","high","last_reason"],
+          "properties": {
+            "minimal": { "$ref": "#/$defs/count" },
+            "low": { "$ref": "#/$defs/count" },
+            "medium": { "$ref": "#/$defs/count" },
+            "high": { "$ref": "#/$defs/count" },
+            "last_reason": { "enum": [null,"draft_override","fixed","edit_failure","stage","cross_module","multiple_files","implementation","draft","inspection"] }
+          }
+        },
+        "model_timing": { "$ref": "#/$defs/modelTiming" },
+        "coding": { "$ref": "#/$defs/coding" }
       }
     },
     "task": {
@@ -311,8 +360,26 @@
         },
         "done": { "$ref": "#/$defs/count" },
         "total": { "$ref": "#/$defs/count" },
+        "next_id": { "type": ["integer", "null"], "minimum": 1 },
+        "delivery": {
+          "type": ["object", "null"],
+          "required": ["current","ready","completed","total","reviewed_files","planned_files"],
+          "properties": {
+            "current": { "type": ["string","null"] },
+            "ready": { "type":"array", "items":{"type":"string"}, "maxItems":12 },
+            "completed":{"$ref":"#/$defs/count"},
+            "total":{"type":"integer","minimum":2,"maximum":12},
+            "reviewed_files":{"$ref":"#/$defs/count"},
+            "planned_files":{"type":"integer","minimum":1,"maximum":64}
+          },
+          "additionalProperties":false
+        },
+        "spec_slug": { "type": ["string", "null"] },
+        "spec_phase": { "enum": ["draft", "implement", null] },
+        "next_parent_id": { "type": ["integer", "null"], "minimum": 1 },
         "quality": { "enum": [ "idle", "in_progress", "awaiting_approval", "incomplete", "blocked", "cancelled", "unverified", "verified" ] },
-        "next_action": { "enum": [ "none", "wait", "review", "review_spec", "review_permissions", "inspect_edits", "verify", "replan", "review_budget", "inspect_checkpoint", "continue" ] },
+        "next_action": { "enum": [ "none", "wait", "review", "review_spec", "repair_draft", "answer_questions", "review_permissions", "inspect_edits", "verify", "replan", "review_budget", "inspect_checkpoint", "continue" ] },
+        "open_questions": { "$ref": "#/$defs/count" },
         "unresolved_edits": { "$ref": "#/$defs/count" },
         "can_continue": { "type": "boolean" }
       }
@@ -323,6 +390,18 @@
       "properties": {
         "index": { "$ref": "#/$defs/number" },
         "expects_json": { "type": "boolean" },
+        "spec_runner": { "type": "boolean" },
+        "spec_mutant": { "type": "boolean" },
+        "location": {
+          "type": ["object", "null"],
+          "required": ["path", "line", "column"],
+          "properties": {
+            "path": {"type": "string"},
+            "line": {"type": "integer", "minimum": 1},
+            "column": {"type": ["integer", "null"], "minimum": 1}
+          },
+          "additionalProperties": false
+        },
         "command": {
           "type": [ "string", "null" ]
         },
@@ -341,6 +420,10 @@
         "project": { "type": "string" },
         "custom": { "type": "boolean" },
         "plan_id": { "type": ["string","null"], "pattern": "^[0-9a-f]{16}$" },
+        "mutants_planned": { "$ref": "#/$defs/count" },
+        "mutants_detected": { "$ref": "#/$defs/count" },
+        "cases_planned": { "$ref": "#/$defs/count" },
+        "cases_passed": { "$ref": "#/$defs/count" },
         "behavior_planned": { "$ref": "#/$defs/count" },
         "behavior_passed": { "$ref": "#/$defs/count" },
         "planned": { "$ref": "#/$defs/count" },
@@ -359,6 +442,19 @@
             { "type": "null" }
           ]
         },
+        "coverage": {
+          "type": ["object", "null"],
+          "required": ["required", "changed", "matched", "direct_rules", "downstream_rules"],
+          "additionalProperties": false,
+          "properties": {
+            "required": { "type": "boolean" },
+            "changed": { "$ref": "#/$defs/count" },
+            "matched": { "$ref": "#/$defs/count" },
+            "direct_rules": { "$ref": "#/$defs/count" },
+            "downstream_rules": { "$ref": "#/$defs/count" }
+          }
+        },
+        "strategy": { "enum": [null, "compile", "boundary", "reproduce", "trace", "lint", "inspect", "reconsider", "regression"] },
         "failure_kind": {
           "type": [ "string", "null" ]
         },

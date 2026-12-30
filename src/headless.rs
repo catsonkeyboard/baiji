@@ -263,7 +263,7 @@ pub async fn verify(
             let report =
                 baiji_app::verification::Report::stopped(Status::Interrupted, changed_files(), "");
             session.save_verification_summary(&report)?;
-            output.verified(&report);
+            output.verified(&report, previous.as_ref());
             return Ok(130);
         }
         if outcome.denied_tools > 0 || outcome.unresolved_edits > 0 {
@@ -273,7 +273,7 @@ pub async fn verify(
             let report =
                 baiji_app::verification::Report::stopped(Status::Blocked, changed_files(), "");
             session.save_verification_summary(&report)?;
-            output.verified(&report);
+            output.verified(&report, previous.as_ref());
             return Ok(2);
         }
         output.stage = "verification";
@@ -293,7 +293,7 @@ pub async fn verify(
                 },
             )
             .await;
-        output.verified(&report);
+        output.verified(&report, previous.as_ref());
         if output.diagnostics() {
             for check in &report.checks {
                 eprintln!(
@@ -302,9 +302,26 @@ pub async fn verify(
                     check.duration_ms,
                     check.command
                 );
+                if let Some(location) = &check.location {
+                    eprintln!("→ {location}");
+                }
                 if !check.detail.is_empty() {
                     eprintln!("{}", check.detail);
                 }
+            }
+            if report.plan.case_count() > 0 {
+                eprintln!(
+                    "[design] {}/{} cases",
+                    report.cases_passed(),
+                    report.plan.case_count()
+                );
+            }
+            if report.plan.mutant_count() > 0 {
+                eprintln!(
+                    "[design] {}/{} faulty implementations detected",
+                    report.mutants_detected(),
+                    report.plan.mutant_count()
+                );
             }
             let state = report.status.label();
             if let Some((added, removed)) = report.lines {
@@ -321,6 +338,9 @@ pub async fn verify(
             );
             if let Some(class) = report.failure() {
                 eprintln!("[verification] category {}", class.label());
+                if let Some(strategy) = report.strategy(previous.as_ref()) {
+                    eprintln!("[verification] investigation {}", strategy.label());
+                }
             }
         }
         if cancel.is_cancelled() {
@@ -376,6 +396,16 @@ pub fn manage_session(library: &SessionLibrary, command: crate::cli::SessionComm
                 );
                 if let Some(task) = &summary.task {
                     println!("任务 {:?} · {}/{}", task.status, task.done, task.total);
+                    if let Some(d) = &task.delivery {
+                        println!(
+                            "交付阶段 {}/{} · 当前 {} · 已审查文件 {}/{}",
+                            d.completed,
+                            d.total,
+                            d.current.as_deref().unwrap_or("完成"),
+                            d.reviewed_files,
+                            d.planned_files
+                        );
+                    }
                     let (quality, next) = task.assessment();
                     println!(
                         "评估 {quality} · 下一步 {next} · 未修正文件 {}",

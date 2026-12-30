@@ -60,6 +60,7 @@ pub struct Output {
     pub(super) unresolved_edits: usize,
     failed: usize,
     usage: TaskUsage,
+    effort: baiji_agent::runtime::EffortUsage,
     subagents: Option<Value>,
     accounting: Option<Value>,
     changes: Vec<Value>,
@@ -112,6 +113,7 @@ impl Output {
             unresolved_edits: 0,
             failed: 0,
             usage: TaskUsage::default(),
+            effort: Default::default(),
             subagents: None,
             accounting: None,
             changes: vec![],
@@ -309,20 +311,25 @@ impl Output {
         );
     }
 
-    pub fn verified(&mut self, report: &Report) {
+    pub fn verified(&mut self, report: &Report, previous: Option<&Report>) {
         if !self.structured() {
             return;
         }
         let state = report.status.label();
         let checks:Vec<_>=report.checks.iter().enumerate().map(|(i,c)|json!({
-            "index":i+1,"expects_json":report.plan.expects_json(i),"command":(!report.plan.is_custom()).then(||self.secret.clean(&c.command)),
+            "location":c.location.as_ref().map(|l|json!({"path":self.secret.clean(&l.path),"line":l.line,"column":l.column})),
+            "index":i+1,"spec_runner":report.plan.runs_cases(i),"spec_mutant":report.plan.runs_mutant(i),"expects_json":report.plan.expects_json(i),"command":(!report.plan.is_custom()).then(||self.secret.clean(&c.command)),
             "status":c.status.as_str(),"duration_ms":c.duration_ms,
         })).collect();
         let item = json!({"attempt":self.repairs+1,"status":state,"project":self.secret.clean(&report.plan.project),
             "plan_id":report.summary().plan_id.map(|n|format!("{n:016x}")),
+            "mutants_planned":report.plan.mutant_count(),"mutants_detected":report.mutants_detected(),
+            "cases_planned":report.plan.case_count(),"cases_passed":report.cases_passed(),
             "behavior_planned":report.plan.behavior_checks(),"behavior_passed":report.behavior_passed(),
             "custom":report.plan.is_custom(),"planned":report.plan.commands.len(),"passed":report.passed(),
             "files":report.files,"lines":report.lines.map(|(a,d)| json!({"added":a,"deleted":d})),
+            "coverage":report.plan.coverage,
+            "strategy":report.strategy(previous).map(|s|s.label()),
             "failure_kind":report.failure().map(|kind|kind.label()),"checks":checks});
         self.emit("verification_finished", json!({"verification":item}));
         self.checks.push(item);
@@ -366,6 +373,7 @@ impl Output {
             self.vendor = Some(actual.vendor.clone());
         }
         self.usage = session.task_usage();
+        self.effort = session.effort();
         if let Some(runs) = session.subagent_runs() {
             let jobs = runs.snapshot();
             if !jobs.is_empty() {
@@ -397,6 +405,9 @@ impl Output {
         if let Some(progress) = session.task_progress() {
             let (quality, next_action) = progress.assessment();
             self.workflow = json!({"status":progress.status,"blocker":progress.blocker,
+                "next_id":progress.next_id,"next_parent_id":progress.next_parent_id,
+                "delivery":progress.delivery,"open_questions":progress.open_questions,
+                "spec_slug":progress.spec.as_deref().map(|s|self.secret.clean(s)),"spec_phase":progress.phase,
                 "quality":quality,"next_action":next_action,"unresolved_edits":progress.unresolved_edits,
                 "done":progress.done,"total":progress.total,"can_continue":progress.can_continue});
         }
@@ -443,7 +454,7 @@ impl Output {
             "status":status,"exit_code":self.exit,"error":error,
             "model":self.model,"vendor":self.vendor,"answer":self.answer,"task":self.workflow,
             "runs":self.runs,"turns":self.turns,"retries":self.retries,"stream_resets":self.resets,"repairs":self.repairs,
-            "usage":{"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens,
+            "usage":{"effort":self.effort,"model_timing":usage.timing,"coding":usage.coding,"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens,
                 "total_tokens":usage.tokens,"estimated":usage.estimated,
                 "cache_read_tokens":usage.cache_read_tokens,"cache_write_tokens":usage.cache_write_tokens},
             "tools":self.tools,"tool_count":self.tool_count,"tools_truncated":self.tool_count>self.tools.len(),
