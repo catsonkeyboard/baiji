@@ -44,6 +44,7 @@ thiserror = "2"
 async-trait = "0.1"
 tokio-util = "0.7"
 regex = "1"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 sha2 = "0.10"
 tree-sitter = "0.25"
 tree-sitter-rust = "0.23"
