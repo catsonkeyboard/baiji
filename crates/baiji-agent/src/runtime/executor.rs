@@ -32,7 +32,13 @@ impl RunContext<'_> {
                 args: call.arguments.clone(),
             })
             .await;
-        let output = ToolOutput::err(message);
+        let output = ToolOutput::err(message).with_issue(crate::EditIssue::Arguments);
+        if let Ok(name) = resolve_tool_name(&call.name, &runtime.tools)
+            && matches!(name.as_str(), "edit" | "write")
+            && let Some(task) = self.task
+        {
+            task.observe_edit(output.status, output.edit_issue);
+        }
         runtime.account_tool(self, &call.name, &output);
         self.emit_result(call, &call.name, &output, 0).await;
         output
@@ -107,7 +113,8 @@ impl AgentRuntime {
             arguments,
         };
         let run = RunContext {
-            expected_json: None,
+            task: None,
+            constraint: None,
             events: &crate::event::DiscardEvents,
             cancel,
             steering: &crate::SteeringQueue::new(),
@@ -141,17 +148,66 @@ impl AgentRuntime {
         expected_json: Option<&serde_json::Value>,
         cancel: &CancellationToken,
     ) -> ToolOutput {
+        self.verify_check(command, custom, expected_json, None, cancel)
+            .await
+    }
+
+    /// A fixed, separately approved command receives only the serialized inputs.
+    pub async fn verify_check(
+        &self,
+        command: &str,
+        custom: bool,
+        expected_json: Option<&serde_json::Value>,
+        stdin: Option<&[u8]>,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        if stdin.is_some() && expected_json.is_none() {
+            return ToolOutput::policy_denied("Missing case expectations");
+        }
+        self.checked_command(
+            command,
+            custom,
+            expected_json.map(|value| super::Constraint::Json(value, stdin)),
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn verify_mutant(
+        &self,
+        command: &str,
+        expected: &serde_json::Value,
+        input: &[u8],
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        self.checked_command(
+            command,
+            true,
+            Some(super::Constraint::Mutant(expected, input)),
+            cancel,
+        )
+        .await
+    }
+
+    async fn checked_command(
+        &self,
+        command: &str,
+        custom: bool,
+        constraint: Option<super::Constraint<'_>>,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
         if self.tools.get("bash").is_none() {
             return ToolOutput::policy_denied("bash is not registered");
         }
         let run = RunContext {
-            expected_json,
+            task: None,
+            constraint,
             events: &crate::event::DiscardEvents,
             cancel,
             steering: &crate::SteeringQueue::new(),
             confirmation: self
                 .confirmation
-                .for_verification(custom || expected_json.is_some()),
+                .for_verification(custom || constraint.is_some()),
             max_turns: 0,
         };
         let call = ToolCall {
@@ -182,7 +238,8 @@ impl AgentRuntime {
             "external agent is not registered"
         );
         let run = RunContext {
-            expected_json: None,
+            task: None,
+            constraint: None,
             events,
             cancel,
             steering: &crate::SteeringQueue::new(),
@@ -221,9 +278,19 @@ impl AgentRuntime {
             info!("tool name '{}' resolved to '{name}'", tool_call.name);
         }
         let (call_args, trace) = self.start_tool(tool_call, name, run).await;
-        let allowed = self.tool_allowed(name);
+        let draft_blocked =
+            matches!(run.constraint, Some(super::Constraint::Draft(_))) && !self.draft_tool(name);
+        let stage_blocked =
+            matches!(run.constraint, Some(super::Constraint::Stage(_))) && !self.stage_tool(name);
+        let allowed = self.tool_allowed(name) && !draft_blocked && !stage_blocked;
         // 计划模式在钩子之前检查；工具实际开始前还要复核审批期间的模式切换。
-        let output = if !allowed {
+        let output = if draft_blocked {
+            ToolOutput::policy_denied(
+                "Design drafting allows local inspection and edits to the draft only",
+            )
+        } else if stage_blocked {
+            ToolOutput::policy_denied("This tool is unavailable during a staged implementation")
+        } else if !allowed {
             trace
                 .span
                 .set_attribute("denied", AttrValue::from("plan_mode"));
@@ -286,6 +353,7 @@ impl AgentRuntime {
             started,
             span: tool_span,
         } = trace;
+        let issue = output.edit_issue;
         let output = if !run_hooks {
             output
         } else {
@@ -305,6 +373,11 @@ impl AgentRuntime {
                 }
             }
         };
+        if matches!(name, "edit" | "write")
+            && let Some(task) = run.task
+        {
+            task.observe_edit(output.status, issue);
+        }
         let duration_ms = started.elapsed().as_millis() as u64;
         tool_span.set_attribute("duration_ms", AttrValue::Uint(duration_ms));
         tool_span.set_attribute("is_error", AttrValue::Bool(output.is_error));
@@ -344,6 +417,18 @@ impl AgentRuntime {
             Ok(args) => args,
             Err(output) => return output,
         };
+        let draft = match run.constraint {
+            Some(super::Constraint::Draft(path)) if matches!(name, "edit" | "write") => Some(path),
+            _ => None,
+        };
+        if let Some(path) = draft {
+            let requested = std::path::Path::new(args["path"].as_str().unwrap_or(""));
+            let relative =
+                std::path::Path::new(".baiji/specs").join(path.file_name().unwrap_or_default());
+            if requested != path && requested != relative {
+                return ToolOutput::policy_denied("Only the current design draft may be modified");
+            }
+        }
         let mut prepared = None;
         if run.confirmation.needs(name) {
             if run.confirmation.wants_file_preview()
@@ -370,6 +455,39 @@ impl AgentRuntime {
         }
         if !self.tool_allowed(name) {
             return plan_denial(name);
+        }
+        let staged_change = matches!(run.constraint, Some(super::Constraint::Stage(_)))
+            && matches!(name, "edit" | "write");
+        if draft.is_some() || staged_change {
+            if prepared.is_none()
+                && let Some(tool) = self.tools.get(name)
+            {
+                prepared = tokio::select! {
+                    biased;
+                    _=run.cancel.cancelled()=>return ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
+                    change=tool.prepare_file_change(&args)=>match change{Ok(c)=>c, Err(e)=>return e}
+                };
+            }
+            let Some(change) = prepared.as_ref() else {
+                return ToolOutput::policy_denied(
+                    "A prepared change is required for this operation",
+                );
+            };
+            if draft.is_some_and(|path| change.target != path) {
+                return ToolOutput::policy_denied("Design draft target changed");
+            }
+            if let Some(super::Constraint::Stage(policy)) = run.constraint {
+                if let Err(reason) = policy.review(change) {
+                    return reason;
+                }
+                if let Some(tool) = self.tools.get(name)
+                    && let Err(reason) = tool
+                        .review_syntax(&change.target, change.preview.clone())
+                        .await
+                {
+                    return reason;
+                }
+            }
         }
         if let Some(change) = prepared {
             let path = change.preview.path.clone();
@@ -434,6 +552,9 @@ impl AgentRuntime {
         if !self.tool_allowed(name) {
             return Err(plan_denial(name));
         }
+        if let Some(super::Constraint::Stage(policy)) = run.constraint {
+            policy.validate(name, &args)?;
+        }
         Ok(args)
     }
 
@@ -482,6 +603,8 @@ impl AgentRuntime {
         };
         if output.is_error {
             run.confirmation.revoke(name);
+        } else if let Some(super::Constraint::Stage(policy)) = run.constraint {
+            policy.applied(&change.target, &change.preview);
         }
         output
     }
@@ -528,8 +651,14 @@ impl AgentRuntime {
             biased;
             _ = run.cancel.cancelled() => ToolOutput::err(CANCELLED_BY_USER).with_status(ToolStatus::Cancelled),
             result = async {
-                if let Some(expected) = run.expected_json {
-                    return tool.execute_json_check(args, expected).await;
+                if let Some(super::Constraint::Mutant(expected,input))=run.constraint {
+                    return tool.execute_mutant_check(args,expected,input).await;
+                }
+                if let Some(super::Constraint::Json(expected,input))=run.constraint {
+                    return match input {
+                        Some(input)=>tool.execute_case_check(args,expected,input).await,
+                        None=>tool.execute_json_check(args,expected).await,
+                    }
                 }
                 if let (Some(child),Some((job,replayable)))=(tool.as_subagent(),tracked){
                     return Box::pin(child.tracked(args,permit,job,replayable)).await;

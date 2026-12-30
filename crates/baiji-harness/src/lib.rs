@@ -1318,6 +1318,8 @@ mod tests {
                     &cancel,
                     &steering,
                     baiji_agent::RunOptions {
+                        draft_file: None,
+                        stage: None,
                         task: None,
                         permissions: None,
                         input_context: "\nONLY_THIS_REQUEST",

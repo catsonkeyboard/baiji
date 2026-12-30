@@ -360,6 +360,12 @@ impl AgentTool for SubagentTool {
         Self::name_static()
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        Some(
+            "Read-only subagent, final summary only. Give a self-contained prompt. Optional named role overrides tools. Batch independent investigations with relative focus paths, reconcile overlaps. Use the same review_id on independent checks of one claim for verdicts and evidence.",
+        )
+    }
+
     fn description(&self) -> &str {
         "Run a subagent with its OWN context on a research subtask (e.g. 'find all callers \
          of X and summarize'). The subagent has read-only tools, its own turn budget, and \

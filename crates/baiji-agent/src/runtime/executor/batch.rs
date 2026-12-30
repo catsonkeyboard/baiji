@@ -58,6 +58,14 @@ impl AgentRuntime {
                 _ = run.cancel.cancelled() => return Err((i, ToolOutput::err(super::CANCELLED_BY_USER).with_status(ToolStatus::Cancelled))),
                 edit = editor.stage(&item.args) => edit.map_err(|e| (i,e))?,
             };
+            if let Some(super::super::Constraint::Stage(policy)) = run.constraint {
+                policy.review(&edit.change).map_err(|reason| (i, reason))?;
+                if let Some(tool) = self.tools.get("edit") {
+                    tool.review_syntax(&edit.change.target, edit.change.preview.clone())
+                        .await
+                        .map_err(|reason| (i, reason))?;
+                }
+            }
             if !targets.insert(edit.target.clone()) {
                 return Err((
                     i,
@@ -127,7 +135,8 @@ impl AgentRuntime {
         let preflight = match calls.iter().position(|c| invalid.contains(&c.id)) {
             Some(i) => Err((
                 i,
-                ToolOutput::err(invalid_args_message("edit", stop, self.max_tokens())),
+                ToolOutput::err(invalid_args_message("edit", stop, self.max_tokens()))
+                    .with_issue(crate::EditIssue::Arguments),
             )),
             None => self.prepare_group(calls, &mut pending, editor, run).await,
         };
@@ -147,7 +156,7 @@ impl AgentRuntime {
                     {
                         output.with_status(ToolStatus::Skipped)
                     } else {
-                        output
+                        output.with_issue(crate::EditIssue::GroupAborted)
                     }
                 };
                 outputs.push(output);

@@ -30,8 +30,8 @@ pub use hooks::{Hook, HookDecision, HookRegistry};
 pub use model::{AuxiliaryRouting, ModelHandle, ModelOverride, RoleModel};
 pub use queue::SteeringQueue;
 pub use runtime::{
-    AgentRuntime, PLAN_MODE_ALLOWED_TOOLS, RunError, RunOptions, TaskBudget, TaskLimits, TaskUsage,
-    error_kind,
+    AgentRuntime, CodingStats, EditIssue, PLAN_MODE_ALLOWED_TOOLS, RunError, RunOptions,
+    TaskBudget, TaskLimits, TaskUsage, error_kind,
 };
 pub use subagent::{
     AgentRole, SUBAGENT_ALLOWED_TOOLS, SubagentRegistry, SubagentTool, load_agent_roles,

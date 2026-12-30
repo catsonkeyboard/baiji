@@ -96,9 +96,9 @@ impl AgentRuntime {
         &self,
         request: impl Fn() -> ChatRequest,
         confirmed: &str,
-        events: &dyn EventSink,
-        cancel: &CancellationToken,
+        run: &super::RunContext<'_>,
     ) -> Result<Option<TurnResponse>> {
+        let (events, cancel) = (run.events, run.cancel);
         let mut attempt: u32 = 0;
         loop {
             let mut streamed = false;
@@ -107,10 +107,15 @@ impl AgentRuntime {
             });
             let outgoing = request();
             let has_images = outgoing.messages.iter().any(|m| !m.images.is_empty());
-            match self
-                .stream_llm_response(outgoing, events, cancel, &mut streamed, &span)
-                .await
-            {
+            let mut clock = super::timing::Clock::new(run.task, self.policy.timeouts);
+            let result = self
+                .stream_llm_response(outgoing, events, cancel, &mut streamed, &span, &mut clock)
+                .await;
+            if result.as_ref().is_err_and(|e| error_kind(e) == "timeout") {
+                clock.provider_timeout();
+            }
+            drop(clock);
+            match result {
                 Ok(response) => {
                     span.finish(if response.is_some() {
                         "completed"
@@ -126,7 +131,10 @@ impl AgentRuntime {
                     if let Some(status) = failure.http_status {
                         span.set_attribute("http_status", u64::from(status).into());
                     }
-                    if self.provider().manages_retries()
+                    if matches!(
+                        e.downcast_ref::<RunError>(),
+                        Some(RunError::ModelTimeout(..))
+                    ) || self.provider().manages_retries()
                         || !failure.retryable()
                         || attempt >= self.policy.max_retries
                     {
@@ -190,13 +198,14 @@ impl AgentRuntime {
         cancel: &CancellationToken,
         streamed: &mut bool,
         span: &TraceSpan,
+        clock: &mut super::timing::Clock<'_>,
     ) -> Result<Option<TurnResponse>> {
         let provider = self.provider();
         let started = std::time::Instant::now();
         let mut stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(None),
-            stream = provider.chat_stream(request) => stream?,
+            stream = clock.poll(provider.chat_stream(request)) => stream??,
         };
         let mut text = String::new();
         let mut pending = PendingCalls::default();
@@ -211,7 +220,9 @@ impl AgentRuntime {
                 _ = cancel.cancelled() => {
                     return Ok(None);
                 }
-                chunk = stream.next() => {
+                chunk = clock.poll(stream.next()) => {
+                    let chunk=chunk?;
+                    if let Some(Ok(item))=&chunk {clock.observe(item);}
                     match chunk {
                         // 文本增量始终是文本（工具参数走 ToolCallArguments）
                         Some(Ok(StreamChunk::Content(t))) => {

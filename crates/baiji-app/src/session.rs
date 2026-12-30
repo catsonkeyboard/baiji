@@ -121,6 +121,15 @@ impl SessionManager {
     pub fn task_limits(&self) -> baiji_agent::TaskLimits {
         self.budget.limits()
     }
+    pub fn model_activity(
+        &self,
+    ) -> Option<(baiji_agent::runtime::ModelPhase, std::time::Duration)> {
+        self.budget.model_activity()
+    }
+
+    pub fn effort(&self) -> baiji_agent::runtime::EffortUsage {
+        self.budget.effort()
+    }
     pub fn task_usage(&self) -> baiji_agent::TaskUsage {
         self.budget.usage()
     }

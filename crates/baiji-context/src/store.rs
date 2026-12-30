@@ -7,9 +7,19 @@ use std::time::{Duration, SystemTime};
 /// 同时保证 ctx-store 不会只增不减。
 pub const DEFAULT_CTX_STORE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
+const HANDLE_LEN: usize = 16;
+
+/// Detect a stored-output reference without mistaking e.g. Rust's
+/// `fn work(ctx: &Context)` for a handle. This does not authorize a read.
+pub fn contains_handle(text: &str) -> bool {
+    text.split("ctx:")
+        .skip(1)
+        .any(|tail| tail.get(..HANDLE_LEN).is_some_and(is_valid_handle))
+}
+
 /// 合法句柄：16 位小写十六进制
 fn is_valid_handle(handle: &str) -> bool {
-    handle.len() == 16
+    handle.len() == HANDLE_LEN
         && handle
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -43,7 +53,11 @@ pub fn prune_ctx_store(dir: &Path, ttl: Duration) -> usize {
 }
 
 fn handle_from_digest(digest: &[u8]) -> String {
-    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    digest
+        .iter()
+        .take(HANDLE_LEN / 2)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// 大输出边读边写，同一套摘要和发布规则保证分块方式不会改变句柄。
@@ -131,6 +145,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handle = spill_to_store(dir.path(), "abc").unwrap();
         assert_eq!(handle, "ba7816bf8f01cfea");
+        assert!(contains_handle(&format!("ctx: &Context, [ctx:{handle}]")));
+        assert!(!contains_handle(
+            "fn work(ctx: &Context) {} ctx:这里没有引用"
+        ));
         assert_eq!(retrieve(dir.path(), &handle).unwrap(), "abc");
         assert!(retrieve(dir.path(), "../ba7816bf8f01cfea").is_err());
     }

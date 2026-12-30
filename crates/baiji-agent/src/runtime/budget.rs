@@ -28,6 +28,8 @@ impl Default for TaskLimits {
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct TaskUsage {
+    pub timing: super::ModelTiming,
+    pub coding: super::CodingStats,
     pub turns: u32,
     pub tokens: u64,
     pub estimated: bool,
@@ -84,7 +86,10 @@ impl TaskUsage {
 #[derive(Default, Debug)]
 struct State {
     usage: TaskUsage,
+    effort: super::EffortUsage,
+    active: Option<(super::ModelPhase, std::time::Instant)>,
     recent: VecDeque<u64>,
+    reads: VecDeque<u64>,
     repeated: u32,
     stagnant: u32,
 }
@@ -117,6 +122,34 @@ impl TaskBudget {
     pub fn limits(&self) -> TaskLimits {
         self.limits
     }
+    /// Live phase age for the foreground UI. It is not persisted.
+    pub fn model_activity(&self) -> Option<(super::ModelPhase, std::time::Duration)> {
+        self.state
+            .lock()
+            .unwrap()
+            .active
+            .map(|(phase, start)| (phase, start.elapsed()))
+    }
+
+    pub(super) fn set_activity(&self, phase: Option<super::ModelPhase>) {
+        self.state.lock().unwrap().active = phase.map(|p| (p, std::time::Instant::now()));
+    }
+
+    pub(super) fn repeat_warning(&self) -> bool {
+        self.limits.repeated_batches > 2
+            && self.state.lock().unwrap().repeated == self.limits.repeated_batches - 1
+    }
+
+    pub(super) fn update_timing(&self, update: impl FnOnce(&mut super::ModelTiming)) {
+        update(&mut self.state.lock().unwrap().usage.timing);
+    }
+
+    pub(super) fn record_effort(&self, level: baiji_ai::ThinkingLevel, reason: &'static str) {
+        self.state.lock().unwrap().effort.record(level, reason);
+    }
+    pub fn effort(&self) -> super::EffortUsage {
+        self.state.lock().unwrap().effort
+    }
     pub fn usage(&self) -> TaskUsage {
         self.state.lock().unwrap().usage
     }
@@ -134,6 +167,7 @@ impl TaskBudget {
     pub(super) fn redirected(&self) {
         let mut s = self.state.lock().unwrap();
         s.recent.clear();
+        s.reads.clear();
         s.repeated = 0;
         s.stagnant = 0;
         s.usage.stagnant_runs = 0;
@@ -202,9 +236,45 @@ impl TaskBudget {
         Ok(())
     }
 
+    pub(super) fn observe_edit(&self, status: ToolStatus, issue: Option<super::EditIssue>) {
+        self.state.lock().unwrap().usage.coding.edit(status, issue);
+    }
+
+    pub(super) fn saved_reads(&self, saved: usize) {
+        let mut state = self.state.lock().unwrap();
+        let n = &mut state.usage.coding.read_tokens_saved;
+        *n = n.saturating_add(saved as u64);
+    }
+
+    // Fingerprints are for counts only. Never use them to serve file data.
+    fn observe_reads(&self, calls: &[ToolCall], results: &[ToolResult]) {
+        for (call, result) in calls.iter().zip(results) {
+            if call.name != "read"
+                || call.id != result.tool_call_id
+                || result.status != Some(ToolStatus::Success)
+            {
+                continue;
+            }
+            let mut h = DefaultHasher::new();
+            call.arguments.hash(&mut h);
+            result.content.hash(&mut h);
+            let key = h.finish();
+            let mut s = self.state.lock().unwrap();
+            let repeated = s.reads.contains(&key);
+            if s.reads.len() >= 64 {
+                s.reads.pop_front();
+            }
+            s.reads.push_back(key);
+            let c = &mut s.usage.coding;
+            c.reads = c.reads.saturating_add(1);
+            c.repeated_reads = c.repeated_reads.saturating_add(u32::from(repeated));
+        }
+    }
+
     // Decide only after a whole batch. The caller commits both matching
     // messages before returning the error, even on a loop guard trip.
     pub(super) fn tools(&self, calls: &[ToolCall], results: &[ToolResult]) -> Result<(), RunError> {
+        self.observe_reads(calls, results);
         if results.iter().any(|r| {
             r.status.is_some_and(|s| {
                 s.is_denied() || matches!(s, ToolStatus::Cancelled | ToolStatus::Skipped)
@@ -274,8 +344,11 @@ mod tests {
     fn ids_do_not_obscure_loops_but_new_results_and_user_input_reset_them() {
         let m = TaskBudget::default();
         observe(&m, "a", "a.rs", "one").unwrap();
+        assert!(!m.repeat_warning());
         observe(&m, "b", "a.rs", "one").unwrap();
+        assert!(m.repeat_warning());
         observe(&m, "c", "a.rs", "new").unwrap();
+        assert!(!m.repeat_warning());
         observe(&m, "d", "a.rs", "new").unwrap();
         assert!(matches!(
             observe(&m, "e", "a.rs", "new"),
@@ -283,6 +356,16 @@ mod tests {
         ));
         m.redirected();
         observe(&m, "f", "a.rs", "new").unwrap();
+        assert_eq!(
+            (m.usage().coding.reads, m.usage().coding.repeated_reads),
+            (6, 3)
+        );
+        m.reset();
+        observe(&m, "a", "a.rs", "new").unwrap();
+        assert_eq!(
+            (m.usage().coding.reads, m.usage().coding.repeated_reads),
+            (1, 0)
+        );
     }
 
     #[test]

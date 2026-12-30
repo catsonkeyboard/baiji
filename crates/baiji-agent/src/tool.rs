@@ -23,6 +23,8 @@ pub trait BatchEditor: Send + Sync {
 /// 工具执行结果
 #[derive(Debug, Clone)]
 pub struct ToolOutput {
+    /// Fixed category for edit metrics, independent of diagnostics and redaction.
+    pub edit_issue: Option<crate::EditIssue>,
     pub status: ToolStatus,
     /// 返回给 LLM 的文本内容
     pub content: String,
@@ -44,6 +46,7 @@ impl ToolOutput {
             content: content.into(),
             status: ToolStatus::Success,
             is_error: false,
+            edit_issue: None,
             original_bytes: None,
             original_tokens: None,
         }
@@ -54,9 +57,15 @@ impl ToolOutput {
             content: content.into(),
             status: ToolStatus::Failed,
             is_error: true,
+            edit_issue: None,
             original_bytes: None,
             original_tokens: None,
         }
+    }
+
+    pub fn with_issue(mut self, issue: crate::EditIssue) -> Self {
+        self.edit_issue = Some(issue);
+        self
     }
 
     pub fn with_status(mut self, status: ToolStatus) -> Self {
@@ -134,6 +143,11 @@ pub trait AgentTool: Send + Sync {
         true
     }
     fn description(&self) -> &str;
+    /// Opt in only when this summary also covers parameter semantics. The
+    /// compact view retains the schema's validation keywords and all enums.
+    fn concise_description(&self) -> Option<&str> {
+        None
+    }
     /// JSON Schema（object 类型）
     fn parameters(&self) -> Value;
 
@@ -145,6 +159,39 @@ pub trait AgentTool: Send + Sync {
         Ok(ToolOutput::policy_denied(
             "Raw JSON verification is unavailable",
         ))
+    }
+
+    /// Approved specification inputs are delivered on stdin, never as shell arguments.
+    async fn execute_case_check(
+        &self,
+        _args: Value,
+        _expected: &Value,
+        _input: &[u8],
+    ) -> Result<ToolOutput> {
+        Ok(ToolOutput::policy_denied(
+            "Case verification is unavailable",
+        ))
+    }
+
+    /// A known faulty runner must return a valid batch distinguishable from
+    /// the approved outputs. A crashed runner never counts as a detection.
+    async fn execute_mutant_check(
+        &self,
+        _args: Value,
+        _expected: &Value,
+        _input: &[u8],
+    ) -> Result<ToolOutput> {
+        Ok(ToolOutput::policy_denied("Mutation checks unavailable"))
+    }
+
+    /// Optional offline syntax check for staged implementations. The preview
+    /// has already passed the stage's target and change policy.
+    async fn review_syntax(
+        &self,
+        _target: &std::path::Path,
+        _change: Arc<crate::FileChange>,
+    ) -> Result<(), ToolOutput> {
+        Ok(())
     }
 
     /// 成功写盘后才运行。取消复查时保留已经完成的写入结果。
@@ -204,6 +251,31 @@ pub trait AgentTool: Send + Sync {
             parameters: self.parameters(),
         }
     }
+}
+
+/// Only visit schema nodes. A property named "description" and literal data
+/// inside default/enum are part of the contract and must not be removed.
+pub(crate) fn concise_definition(tool: &dyn AgentTool) -> ToolDefinition {
+    fn strip(schema: &mut Value) {
+        let Some(node) = schema.as_object_mut() else {
+            return;
+        };
+        node.remove("description");
+        if let Some(props) = node.get_mut("properties").and_then(Value::as_object_mut) {
+            for child in props.values_mut() {
+                strip(child);
+            }
+        }
+        if let Some(items) = node.get_mut("items") {
+            strip(items);
+        }
+    }
+    let mut def = tool.definition();
+    if let Some(summary) = tool.concise_description() {
+        def.description = summary.to_owned();
+        strip(&mut def.parameters);
+    }
+    def
 }
 
 /// 工具注册表

@@ -2353,7 +2353,8 @@ async fn parallel_limit_preserves_pairing_and_does_not_start_cancelled_queue() {
         .collect();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2441,7 +2442,8 @@ async fn mixed_batches_parallelize_runs_without_crossing_serial_or_approval_step
         .with_parallel_limit(2);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2502,7 +2504,8 @@ async fn saturated_subagents_do_not_block_independent_work_or_ignore_steering() 
         .with_parallel_limit(2);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2553,7 +2556,8 @@ async fn steering_before_the_first_serial_call_prevents_its_execution() {
     let runtime = AgentRuntime::new(Arc::new(SeqProvider::new(vec![]))).with_tools(append_tools());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2597,7 +2601,8 @@ async fn cancellation_releases_the_shared_slot_to_another_parent() {
     let b = task_runtime(second.clone(), slots.clone(), 0);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run_a = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2605,7 +2610,8 @@ async fn cancellation_releases_the_shared_slot_to_another_parent() {
         max_turns: 1,
     };
     let run_b = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2651,7 +2657,8 @@ async fn subagent_failure_respects_parent_retry_policy_and_releases_its_permit()
     let runtime = task_runtime(provider.clone(), slots.clone(), 0);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2683,7 +2690,8 @@ async fn single_slot_runtime_observes_steering_while_waiting_for_quota() {
     let runtime = task_runtime(provider.clone(), slots.clone(), 0).with_parallel_limit(1);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let run = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &tx,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -2953,7 +2961,8 @@ async fn subagent_cancel_queued_and_running_preserves_order_and_sibling() {
     let runtime = task_runtime(provider.clone(), slots.clone(), 1);
     let jobs = runtime.subagent_tool().unwrap().runs();
     let ctx = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &crate::event::DiscardEvents,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),
@@ -3070,7 +3079,8 @@ async fn subagent_limit_leaves_spare_capacity_and_parent_drop_stops_the_queue() 
     let jobs = runtime.subagent_tool().unwrap().runs();
     jobs.set_limit(Some(1));
     let ctx = RunContext {
-        expected_json: None,
+        task: None,
+        constraint: None,
         events: &crate::event::DiscardEvents,
         cancel: &CancellationToken::new(),
         steering: &SteeringQueue::new(),

@@ -38,6 +38,8 @@ impl std::fmt::Debug for FileChange {
 
 /// 审批后的执行与预览共享同一份快照。拒绝或取消时丢弃未轮询的写入操作。
 pub struct PreparedFileChange {
+    /// Effective target captured with the exact before-image.
+    pub target: PathBuf,
     pub directory: PathBuf,
     pub preview: Arc<FileChange>,
     pub apply: futures::future::BoxFuture<'static, crate::ToolOutput>,

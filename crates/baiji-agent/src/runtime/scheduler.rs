@@ -69,7 +69,8 @@ impl AgentRuntime {
             next += 1;
             let invalid = invalid_args.contains(&call.id);
             let resolved = resolve_tool_name(&call.name, &self.tools).ok();
-            if next > single_file_until
+            if !matches!(run.constraint, Some(super::Constraint::Draft(_)))
+                && next > single_file_until
                 && resolved.as_deref() == Some("edit")
                 && let Some(editor) = self.tools.get("edit").and_then(|t| t.batch_editor())
             {

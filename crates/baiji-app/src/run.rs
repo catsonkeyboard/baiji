@@ -210,6 +210,8 @@ impl SessionManager {
                         &control.cancel,
                         &control.steering,
                         baiji_agent::RunOptions {
+                            draft_file: None,
+                            stage: None,
                             turn_limit: control.turn_limit,
                             task: Some(&self.budget),
                             permissions: control.permissions.as_ref(),

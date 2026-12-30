@@ -7,7 +7,8 @@ pub use budget::{
     estimate_tokens, in_run_budget,
 };
 pub use store::{
-    DEFAULT_CTX_STORE_TTL, SpillWriter, open_stored, prune_ctx_store, retrieve, spill_to_store,
+    DEFAULT_CTX_STORE_TTL, SpillWriter, contains_handle, open_stored, prune_ctx_store, retrieve,
+    spill_to_store,
 };
 
 /// 每条 User 消息开启新轮次，前置的 System 摘要单独成轮。

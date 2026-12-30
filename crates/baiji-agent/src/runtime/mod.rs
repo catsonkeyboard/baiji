@@ -32,15 +32,22 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 mod budget;
+mod coding;
+mod effort;
+pub use coding::{CodingStats, EditFailures, EditIssue};
+pub use effort::EffortUsage;
 pub(crate) mod pool;
 pub use budget::{TaskBudget, TaskLimits, TaskUsage};
 mod executor;
 mod helpers;
 mod markup;
+mod read_pages;
 mod repair;
 mod request_view;
 mod scheduler;
 mod streaming;
+mod timing;
+pub use timing::{ModelTiming, Phase as ModelPhase, Timeout as ModelTimeout};
 
 /// 连续空响应最多重试次数（之后报错）
 const MAX_EMPTY_RETRIES: u32 = 3;
@@ -72,6 +79,7 @@ pub enum RunError {
     EmptyResponse,
     Hook(anyhow::Error),
     InvalidStream(&'static str),
+    ModelTimeout(ModelTimeout, ModelPhase),
 }
 
 impl std::fmt::Display for RunError {
@@ -91,6 +99,10 @@ impl std::fmt::Display for RunError {
             Self::NoBudget => f.write_str("turn budget exhausted"),
             Self::EmptyResponse => f.write_str("LLM 返回了空响应"),
             Self::Hook(err) => std::fmt::Display::fmt(err, f),
+            Self::ModelTimeout(kind, phase) => write!(
+                f,
+                "Model wait limit reached ({kind:?}, {phase:?}). Inspect saved progress before continuing."
+            ),
             Self::InvalidStream(msg) => f.write_str(msg),
         }
     }
@@ -112,8 +124,24 @@ pub fn error_kind(error: &anyhow::Error) -> &'static str {
         Some(RunError::NoProgress(_)) => "no_progress",
         Some(RunError::EmptyResponse) => "empty_response",
         Some(RunError::Hook(_)) => "hook",
+        Some(RunError::ModelTimeout(..)) => "timeout",
         Some(RunError::InvalidStream(_)) => "protocol",
         None => baiji_ai::classify_error(error).kind.as_str(),
+    }
+}
+
+/// A staged implementation validates both model requests and the resolved,
+/// prepared changes. A callback is only issued for successful writes.
+pub trait StagePolicy: Send + Sync {
+    fn validate(&self, name: &str, args: &serde_json::Value) -> Result<(), crate::ToolOutput>;
+    fn review(&self, change: &crate::PreparedFileChange) -> Result<(), crate::ToolOutput>;
+    fn applied(&self, target: &std::path::Path, change: &crate::FileChange);
+    /// Narrow the advertised schemas for this turn. Never replaces validation.
+    fn guide_tools(&self, _tools: &mut Vec<baiji_ai::ToolDefinition>) {}
+    /// Return a host checkpoint label for a finished intermediate stage only.
+    /// The harness still decides whether another run is permitted.
+    fn handoff(&self) -> Option<String> {
+        None
     }
 }
 
@@ -121,14 +149,26 @@ pub fn error_kind(error: &anyhow::Error) -> &'static str {
 #[derive(Clone, Copy, Default)]
 pub struct RunOptions<'a> {
     pub turn_limit: Option<u32>,
+    /// Structured drafting permits local inspection and changes to this file only.
+    pub draft_file: Option<&'a std::path::Path>,
+    pub stage: Option<&'a dyn StagePolicy>,
     pub input_context: &'a str,
     pub task: Option<&'a TaskBudget>,
     pub permissions: Option<&'a crate::permissions::TaskPermissions>,
 }
 
+#[derive(Clone, Copy)]
+enum Constraint<'a> {
+    Draft(&'a std::path::Path),
+    Stage(&'a dyn StagePolicy),
+    Json(&'a serde_json::Value, Option<&'a [u8]>),
+    Mutant(&'a serde_json::Value, &'a [u8]),
+}
+
 /// 每次 run 独享的执行上下文；同一运行的多轮工具调用共享审批记录。
 struct RunContext<'a> {
-    expected_json: Option<&'a serde_json::Value>,
+    task: Option<&'a TaskBudget>,
+    constraint: Option<Constraint<'a>>,
     events: &'a dyn EventSink,
     cancel: &'a CancellationToken,
     steering: &'a SteeringQueue,
@@ -143,6 +183,10 @@ pub(crate) struct ExecutionPolicy {
     pub(crate) source: crate::usage::Source,
     parallel_limit: usize,
     compact_reads: bool,
+    window_reads: bool,
+    timeouts: timing::Limits,
+    draft_thinking: Option<baiji_ai::ThinkingLevel>,
+    adaptive_thinking: bool,
     max_retries: u32,
     retry_base_delay: Duration,
     retry_max_delay: Duration,
@@ -156,6 +200,10 @@ impl Default for ExecutionPolicy {
             source: Default::default(),
             parallel_limit: 8,
             compact_reads: true,
+            window_reads: true,
+            timeouts: Default::default(),
+            draft_thinking: None,
+            adaptive_thinking: false,
             max_retries: 2,
             retry_base_delay: Duration::from_millis(500),
             retry_max_delay: Duration::from_millis(30_000),
@@ -273,6 +321,23 @@ impl AgentRuntime {
         self
     }
 
+    pub fn with_adaptive_thinking(mut self, enabled: bool) -> Self {
+        self.policy.adaptive_thinking = enabled;
+        self
+    }
+
+    /// Optional draft-only override. Do not mutate the interactive thinking setting.
+    pub fn with_draft_thinking(mut self, level: Option<baiji_ai::ThinkingLevel>) -> Self {
+        self.policy.draft_thinking = level;
+        self
+    }
+
+    /// Independent per-attempt provider wait limits. Zero disables each one.
+    pub fn with_model_timeouts(mut self, idle: Duration, response: Duration) -> Self {
+        self.policy.timeouts = timing::Limits { idle, response };
+        self
+    }
+
     pub fn with_telemetry(mut self, telemetry: Arc<dyn Telemetry>) -> Self {
         self.telemetry = telemetry;
         self
@@ -288,6 +353,12 @@ impl AgentRuntime {
     /// large reads twice in one active tool loop.
     pub fn with_read_deduplication(mut self, enabled: bool) -> Self {
         self.policy.compact_reads = enabled;
+        self
+    }
+
+    /// Allow reversible, request-only reduction of older subscription lookups.
+    pub fn with_subscription_read_window(mut self, enabled: bool) -> Self {
+        self.policy.window_reads = enabled;
         self
     }
 
@@ -341,22 +412,46 @@ impl AgentRuntime {
                     .is_some_and(|tool| !tool.is_external_agent()))
     }
 
+    fn draft_tool(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "read" | "search" | "grep" | "find" | "ls" | "imports" | "write" | "edit"
+        ) && self.tools.get(name).is_some_and(|t| !t.is_external_agent())
+    }
+
+    fn stage_tool(&self, name: &str) -> bool {
+        self.draft_tool(name)
+            || (name == "todo" && self.tools.get(name).is_some_and(|t| !t.is_external_agent()))
+            || (name == "task" && self.subagent_tool().is_some())
+    }
+
     /// Estimate only schemas actually exposed by the current tool policy.
     pub fn tool_schema_tokens(&self) -> usize {
-        let definitions = self.request_tool_definitions();
+        Self::schema_tokens(&self.request_tool_definitions())
+    }
+
+    fn schema_tokens(definitions: &[baiji_ai::ToolDefinition]) -> usize {
         if definitions.is_empty() {
             return 0;
         }
-        let json = serde_json::to_string(&definitions).expect("serializable tool schemas");
+        let json = serde_json::to_string(definitions).expect("serializable tool schemas");
         baiji_context::estimate_text_tokens(&json)
     }
 
     fn request_tool_definitions(&self) -> Vec<baiji_ai::ToolDefinition> {
+        let concise =
+            self.policy.compact_reads && self.provider().protocol() == baiji_ai::Protocol::ChatGPT;
         self.tools
             .tools()
             .iter()
             .filter(|tool| tool.available() && self.tool_allowed(tool.name()))
-            .map(|tool| tool.definition())
+            .map(|tool| {
+                if concise {
+                    crate::tool::concise_definition(tool.as_ref())
+                } else {
+                    tool.definition()
+                }
+            })
             .collect()
     }
 
@@ -499,7 +594,11 @@ impl AgentRuntime {
 
         let mut final_answer = String::new();
         let run = RunContext {
-            expected_json: None,
+            task: options.task,
+            constraint: options
+                .draft_file
+                .map(Constraint::Draft)
+                .or_else(|| options.stage.map(Constraint::Stage)),
             events,
             cancel,
             steering,
@@ -509,10 +608,8 @@ impl AgentRuntime {
         // 所有正常返回路径都只在这里提交一次终结事件，包含生命周期钩子失败。
         let result = run_span
             .scope(async {
-                self.hooks
-                    .run_start(&user_input_of(messages))
-                    .await
-                    .map_err(RunError::Hook)?;
+                let input = user_input_of(messages);
+                self.hooks.run_start(&input).await.map_err(RunError::Hook)?;
                 let outcome = {
                     let mut history = WorkingHistory::new(system_prompt, messages);
                     // Only mutate an existing user message in the working copy. Its original
@@ -527,7 +624,7 @@ impl AgentRuntime {
                             })?;
                         user.content.push_str(options.input_context);
                     }
-                    self.run_loop(&mut history.convo, &run, &mut final_answer, options.task)
+                    self.run_loop(&mut history.convo, &run, &mut final_answer, &input)
                         .await
                 };
                 let cleanup = self.hooks.run_end(&final_answer).await;
@@ -567,8 +664,13 @@ impl AgentRuntime {
         convo: &mut Vec<Message>,
         run: &RunContext<'_>,
         final_answer: &mut String,
-        task: Option<&TaskBudget>,
+        input: &str,
     ) -> Result<LoopEnd> {
+        let mut effort = self
+            .policy
+            .adaptive_thinking
+            .then(|| effort::Effort::from_input(input));
+        let task = run.task;
         let (events, cancel, steering) = (run.events, run.cancel, run.steering);
         let mut turn: u32 = 0;
         let mut estimate = baiji_context::TokenEstimate::default();
@@ -576,6 +678,7 @@ impl AgentRuntime {
         // 补救用的请求后缀（仅进入下一次请求副本，不进历史）：空响应/信封解析失败提醒、
         // 截断续写的"半截回答 + 继续"
         let mut request_suffix: Vec<Message> = Vec::new();
+        let mut draft_advised = false;
         let mut empty_retries: u32 = 0;
         let mut markup_retries: u32 = 0;
         let mut continuations: u32 = 0;
@@ -598,6 +701,9 @@ impl AgentRuntime {
             for msg in steering.drain() {
                 if let Some(meter) = task {
                     meter.redirected();
+                }
+                if let Some(state) = &mut effort {
+                    *state = effort::Effort::from_input(&msg);
                 }
                 info!("Steering message received ({} bytes)", msg.len());
                 commit(convo, events, Message::user(msg)).await;
@@ -628,9 +734,44 @@ impl AgentRuntime {
                 ));
             }
             let suffix = std::mem::take(&mut request_suffix);
-            let tools = self.request_tool_definitions();
-            let view =
+            let mut tools = self.request_tool_definitions();
+            if let Some(Constraint::Draft(path)) = run.constraint {
+                tools.retain(|tool| self.draft_tool(&tool.name));
+                // Advertise only the exact relative filename. Final authorization
+                // still validates both the post-hook arguments and prepared target.
+                if let Some(file) = path.file_name().and_then(|s| s.to_str()) {
+                    let target = format!(".baiji/specs/{file}");
+                    for tool in &mut tools {
+                        if matches!(tool.name.as_str(), "write" | "edit")
+                            && let Some(schema) = tool.parameters.pointer_mut("/properties/path")
+                            && schema.is_object()
+                        {
+                            schema["enum"] = serde_json::json!([target]);
+                        }
+                    }
+                }
+            } else if let Some(Constraint::Stage(stage)) = run.constraint {
+                tools.retain(|tool| self.stage_tool(&tool.name));
+                stage.guide_tools(&mut tools);
+            }
+            let mut view =
                 request_view::RequestView::inspect(convo, request_start, self.policy.compact_reads);
+            let subscription = self.provider().protocol() == baiji_ai::Protocol::ChatGPT;
+            if subscription
+                && self.policy.compact_reads
+                && self.policy.window_reads
+                && let Some(spill) = &self.policy.spill
+                && tools.iter().any(|t| t.name == "expand")
+                && self
+                    .tools
+                    .get("expand")
+                    .is_some_and(|tool| !tool.is_external_agent())
+            {
+                view.window_reads(convo, spill);
+            }
+            if convo.len() > request_start && task.is_some_and(TaskBudget::repeat_warning) {
+                view.warn_repeated_reads(convo);
+            }
             let input = if task.is_some() || self.usage_sink().is_some() {
                 view.estimate(estimate.extend(convo))
                     .saturating_add(baiji_context::estimate_tokens(&suffix))
@@ -641,10 +782,12 @@ impl AgentRuntime {
                 Some(meter) => meter.begin(input, self.max_tokens())?,
                 None => self.max_tokens(),
             };
-            let reservation = if let Some(pool) = task.and_then(|m| m.pool.as_ref()) {
+            let pool = task.and_then(|m| m.pool.as_ref());
+            let schema_tokens = pool.map_or(0, |_| Self::schema_tokens(&tools));
+            let reservation = if let Some(pool) = pool {
                 Some(
                     pool.reserve(
-                        input.saturating_add(self.tool_schema_tokens()) as u64,
+                        input.saturating_add(schema_tokens) as u64,
                         max_tokens.max(1),
                     )
                     .await?,
@@ -655,13 +798,29 @@ impl AgentRuntime {
             let max_tokens = reservation.as_ref().map_or(max_tokens, |r| r.output);
             if view.saved > 0 {
                 self.context_saved(view.saved);
+                if let Some(meter) = task {
+                    meter.saved_reads(view.saved);
+                }
             }
-            let thinking = self.thinking();
+            let draft = matches!(run.constraint, Some(Constraint::Draft(_)));
+            let staged = matches!(run.constraint, Some(Constraint::Stage(_)));
+            let choice = match (
+                draft,
+                self.policy.draft_thinking,
+                effort.as_ref(),
+                self.thinking(),
+            ) {
+                (true, Some(level), _, _) => Some((level, "draft_override")),
+                (_, _, Some(state), Some(cap)) => Some(state.select(cap, staged, draft)),
+                (_, _, _, fixed) => fixed.map(|level| (level, "fixed")),
+            };
+            if let (Some(task), Some((level, reason))) = (task, choice) {
+                task.record_effort(level, reason);
+            }
+            let thinking = choice.map(|(level, _)| level);
             // 按实际请求次数才构造消息副本。重试复用同一轮的后缀和参数。
             let request = || {
-                let mut messages = Vec::with_capacity(convo.len() + suffix.len());
-                messages.extend_from_slice(convo);
-                view.apply(&mut messages);
+                let mut messages = view.project(convo, suffix.len());
                 if self.verbosity_steer {
                     steer_last_user(&mut messages);
                 }
@@ -672,7 +831,7 @@ impl AgentRuntime {
                     .with_thinking(thinking)
             };
             let mut response = match turn_span
-                .scope(self.stream_with_retry(request, &partial_answer, events, cancel))
+                .scope(self.stream_with_retry(request, &partial_answer, run))
                 .await
             {
                 Ok(Some(response)) => response,
@@ -711,7 +870,7 @@ impl AgentRuntime {
                 }
                 if let Some(hold) = reservation {
                     let schema = if usage.estimated {
-                        self.tool_schema_tokens() as u64
+                        schema_tokens as u64
                     } else {
                         0
                     };
@@ -723,7 +882,12 @@ impl AgentRuntime {
 
             // 正文泄漏的工具调用信封（DSML invoke/parameter、to=functions.X {json}）：
             // 只在没有结构化调用时扫描，且只认已注册工具
-            if response.tool_calls.as_ref().is_none_or(|c| c.is_empty()) {
+            // Subscription answers are explicit data. Only the validated calls
+            // array can authorize a proposal, even if an answer quotes markup.
+            if !subscription
+                && self.provider().serving_model().0 != "chatgpt"
+                && response.tool_calls.as_ref().is_none_or(|c| c.is_empty())
+            {
                 match repair::recover_text_tool_calls(&response.content, &self.tools) {
                     repair::TextToolRecovery::Recovered { calls, sanitized } => {
                         warn!(
@@ -779,6 +943,7 @@ impl AgentRuntime {
                     if let Some(meter) = task {
                         meter.check_tools_allowed()?;
                     }
+                    let batch_start = std::time::Instant::now();
                     let tool_results = turn_span
                         .scope(self.schedule_tools(
                             &tool_calls,
@@ -787,6 +952,13 @@ impl AgentRuntime {
                             run,
                         ))
                         .await;
+                    if let Some(task) = task {
+                        task.update_timing(|t| {
+                            t.tool_batches_ms = t
+                                .tool_batches_ms
+                                .saturating_add(batch_start.elapsed().as_millis() as u64)
+                        });
+                    }
                     turn_span.set_attribute("tool_calls", (tool_results.len() as u64).into());
                     turn_span.set_attribute(
                         "tool_errors",
@@ -805,6 +977,14 @@ impl AgentRuntime {
                             .into(),
                     );
 
+                    if let Some(state) = &mut effort {
+                        state.observe(&tool_calls, &tool_results);
+                    }
+                    let final_write = matches!(run.constraint, Some(Constraint::Draft(_)))
+                        && tool_calls.last().is_some_and(|c| c.name == "write");
+                    let clean_batch = tool_results
+                        .iter()
+                        .all(|r| r.status == Some(crate::ToolStatus::Success));
                     let guard = task
                         .map(|meter| meter.tools(&tool_calls, &tool_results))
                         .transpose();
@@ -837,6 +1017,51 @@ impl AgentRuntime {
                     )
                     .await;
 
+                    // All tool IDs and their results have been checkpointed. Avoid asking
+                    // the model to advance under a now-closed file scope.
+                    let handoff = if clean_batch
+                        && guard.is_ok()
+                        && !cancel.is_cancelled()
+                        && steering.is_empty()
+                    {
+                        match run.constraint {
+                            Some(Constraint::Stage(stage)) => stage.handoff(),
+                            Some(Constraint::Draft(path)) if final_write => {
+                                match events.draft_checkpoint(path) {
+                                    Some(Ok(label)) => Some(label),
+                                    Some(Err(hint)) if !draft_advised && remaining > 1 => {
+                                        draft_advised = true;
+                                        request_suffix.push(Message::user(format!("[Draft review] {hint} Fix only the draft. Approval is still required.")));
+                                        None
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(label) = handoff
+                        && !cancel.is_cancelled()
+                        && steering.is_empty()
+                    {
+                        *final_answer = label.clone();
+                        events
+                            .emit(AgentEvent::TextDelta {
+                                text: label.clone(),
+                            })
+                            .await;
+                        commit(convo, events, Message::assistant(label)).await;
+                        events.emit(AgentEvent::TurnFinished { turn }).await;
+                        turn_span.finish(if final_write {
+                            "draft_handoff"
+                        } else {
+                            "stage_handoff"
+                        });
+                        return Ok(LoopEnd::Completed);
+                    }
+
                     // 单个长轮次内上下文逼近窗口：就地精简旧的工具结果。
                     // （轮次之间的压缩由 Harness 负责，但它只在 run 开始前执行）
                     let budget = self
@@ -846,16 +1071,24 @@ impl AgentRuntime {
                         // usage 覆盖至 assistant 调用为止，本轮刚产生的工具结果必须另计。
                         let prefix = estimate.extend(&convo[..convo.len() - 1]);
                         let before = estimate.extend(convo);
-                        let observed = before.saturating_add(
-                            response
-                                .usage
-                                .map(|u| {
-                                    (u.input_tokens as usize)
-                                        .saturating_add(u.output_tokens as usize)
-                                })
-                                .unwrap_or_default()
-                                .saturating_sub(prefix),
-                        );
+                        // A subscription replays the projected history. Counting
+                        // already omitted results again would trigger emergency
+                        // elision of unrelated evidence far below the ceiling.
+                        // The actual provider count remains a lower bound.
+                        let projected = if subscription {
+                            view.estimate(prefix)
+                        } else {
+                            prefix
+                        };
+                        let reported = response
+                            .usage
+                            .map(|u| {
+                                (u.input_tokens as usize).saturating_add(u.output_tokens as usize)
+                            })
+                            .unwrap_or_default();
+                        let observed = projected
+                            .max(reported)
+                            .saturating_add(before.saturating_sub(prefix));
                         if observed > budget {
                             let freed = elide_old_tool_results(convo, self.policy.spill.as_ref());
                             if freed > 0 {

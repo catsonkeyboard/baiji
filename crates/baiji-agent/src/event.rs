@@ -13,6 +13,12 @@ pub trait EventSink: Send + Sync {
 
     /// Internal bookkeeping only. Never expose hook-rewritten paths in public events.
     fn file_target(&self, _call_id: &str, _path: Option<&str>) {}
+
+    /// Invoked only after a complete draft write and its tool result are committed.
+    /// Return a content-free checkpoint or brief correction advice.
+    fn draft_checkpoint(&self, _path: &std::path::Path) -> Option<Result<String, &'static str>> {
+        None
+    }
 }
 
 #[async_trait::async_trait]

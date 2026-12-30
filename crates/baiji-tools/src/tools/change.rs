@@ -117,6 +117,7 @@ impl Snapshot {
             .ok_or_else(|| ToolOutput::policy_denied("Missing parent directory"))?
             .to_owned();
         let change = preview.clone();
+        let destination = target.clone();
         let apply = Box::pin(async move {
             match commit(&env, &target, change).await {
                 Ok(()) => ToolOutput::ok(success),
@@ -124,6 +125,7 @@ impl Snapshot {
             }
         });
         Ok(Some(PreparedFileChange {
+            target: destination,
             preview,
             apply,
             directory,
