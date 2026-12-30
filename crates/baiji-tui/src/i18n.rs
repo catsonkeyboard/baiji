@@ -169,10 +169,22 @@ impl Lang {
                         "连续多步没有实质进展",
                     ),
                     B::TurnLimit => text("Turn budget exhausted", "已用完轮次预算"),
+                    B::InvalidDraft => text(
+                        "Incomplete draft. Use /continue to repair it.",
+                        "草稿不完整，用 /continue 修订。",
+                    ),
+                    B::ModelTimeout => text(
+                        "Model timed out. Check saved progress before continuing.",
+                        "模型响应超时，请先核对已保存进度再继续。",
+                    ),
                     B::RunError => text("The last run failed", "上次运行失败"),
                     B::SpecChanged => text(
                         "Spec missing or changed. Review with /spec show before /spec approve.",
                         "规格文件缺失或变化，请先用 /spec show 复核，再用 /spec approve 批准。",
+                    ),
+                    B::OutputChanged => text(
+                        "Reviewed files changed. Inspect the workspace before continuing.",
+                        "已审查的文件发生变化，请核对工作区后再继续。",
                     ),
                     B::MissingTodo => text("Spec task IDs are missing", "规格关联的待办已缺失"),
                     B::UnresolvedEdits => {

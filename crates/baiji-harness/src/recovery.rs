@@ -32,7 +32,10 @@ pub enum TaskBlock {
     RepeatedTools,
     NoProgress,
     RunError,
+    ModelTimeout,
+    InvalidDraft,
     SpecChanged,
+    OutputChanged,
     MissingTodo,
     UnresolvedEdits,
     Verification,
@@ -61,6 +64,7 @@ pub enum FailureKind {
     Interrupted,
     Configuration,
     Behavior,
+    Runtime,
     Command,
 }
 
@@ -76,6 +80,7 @@ impl FailureKind {
             Self::Interrupted => "interrupted",
             Self::Configuration => "configuration",
             Self::Behavior => "behavior",
+            Self::Runtime => "runtime",
             Self::Command => "command",
         }
     }
@@ -108,6 +113,7 @@ pub struct TaskProgress {
     pub estimated: bool,
     pub stagnant_runs: u32,
     pub unresolved_edits: usize,
+    pub open_questions: usize,
     pub blocker: Option<TaskBlock>,
     pub goal: Option<String>,
     pub spec: Option<String>,
@@ -118,6 +124,10 @@ pub struct TaskProgress {
     /// Stable Todo ID, even when the approved task list is a subset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_id: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::delivery::Progress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_parent_id: Option<usize>,
     pub next: Option<String>,
     pub next_note: Option<String>,
     pub verification: Option<VerificationSummary>,
@@ -126,6 +136,32 @@ pub struct TaskProgress {
 }
 
 impl TaskProgress {
+    /// A file may be present after interruption without being reviewable.
+    /// Derive the next action from the current draft, never from a stale digest.
+    pub(crate) fn assess_draft(&mut self, review: Result<crate::design::Review>, staged: bool) {
+        let ready = review
+            .as_ref()
+            .is_ok_and(|r| !staged || !r.stages.is_empty());
+        self.open_questions = crate::design::question_count(review);
+        if ready || self.open_questions > 0 {
+            self.can_continue = false;
+            if matches!(
+                self.status,
+                TaskStatus::Pending | TaskStatus::Interrupted | TaskStatus::Failed
+            ) && self.unresolved_edits == 0
+            {
+                self.status = TaskStatus::AwaitingApproval;
+            }
+        } else if matches!(
+            self.status,
+            TaskStatus::AwaitingApproval | TaskStatus::Pending
+        ) {
+            self.status = TaskStatus::Blocked;
+            self.blocker = Some(TaskBlock::InvalidDraft);
+            self.can_continue = true;
+        }
+    }
+
     /// Evidence-based outcome, separate from the transport's completion.
     /// Deliberately derived at read time so replay and live overlays agree.
     pub fn assessment(&self) -> (&'static str, &'static str) {
@@ -135,6 +171,9 @@ impl TaskProgress {
         match self.status {
             S::Cancelled => ("cancelled", "none"),
             S::Running | S::Verifying => ("in_progress", "wait"),
+            S::AwaitingApproval if self.open_questions > 0 => {
+                ("awaiting_approval", "answer_questions")
+            }
             S::AwaitingApproval => ("awaiting_approval", "review"),
             _ if matches!(self.blocker, Some(B::MissingTodo | B::SpecChanged)) => {
                 ("blocked", "review_spec")
@@ -142,7 +181,9 @@ impl TaskProgress {
             _ if matches!(self.blocker, Some(B::Denied | B::Policy | B::Hook)) => {
                 ("blocked", "review_permissions")
             }
+            _ if self.blocker == Some(B::OutputChanged) => ("blocked", "inspect_edits"),
             _ if self.unresolved_edits > 0 => ("incomplete", "inspect_edits"),
+            _ if self.blocker == Some(B::InvalidDraft) => ("incomplete", "repair_draft"),
             _ if self.blocker == Some(B::Verification) => ("incomplete", "verify"),
             _ if matches!(self.blocker, Some(B::RepeatedTools | B::NoProgress)) => {
                 ("blocked", "replan")
@@ -155,6 +196,9 @@ impl TaskProgress {
             S::Pending => ("incomplete", "continue"),
             S::Completed
                 if self.done == self.total
+                    && self.delivery.as_ref().is_none_or(|d| {
+                        d.completed == d.total && d.planned_files == d.reviewed_files
+                    })
                     && self.verification.as_ref().is_some_and(|v| {
                         v.status == V::Passed
                             && v.planned > 0
@@ -240,9 +284,24 @@ impl Workflow {
     }
 
     pub(crate) fn next_open<'a>(&self, todos: &'a [TodoItem]) -> Option<&'a TodoItem> {
+        let stage = self
+            .spec
+            .as_ref()
+            .and_then(|s| s.delivery.as_ref())
+            .map(|d| d.active_ids(todos));
+        let waiting = todos
+            .iter()
+            .filter(|t| t.status != TodoStatus::Done)
+            .filter_map(|t| t.parent_id)
+            .collect::<std::collections::HashSet<_>>();
         todos
             .iter()
-            .filter(|t| self.tracks_todo(t.id) && t.status != TodoStatus::Done)
+            .filter(|t| {
+                self.tracks_todo(t.id)
+                    && stage.is_none_or(|ids| ids.contains(&t.id))
+                    && t.status != TodoStatus::Done
+                    && !waiting.contains(&t.id)
+            })
             .min_by_key(|t| t.status != TodoStatus::InProgress)
     }
 
@@ -292,6 +351,7 @@ impl Workflow {
             estimated: self.estimated,
             stagnant_runs: self.stagnant_runs,
             unresolved_edits: self.unresolved_edits.len(),
+            open_questions: 0,
             blocker,
             goal: self.goal.clone(),
             spec: self.spec.as_ref().map(|s| s.slug.clone()),
@@ -300,6 +360,12 @@ impl Workflow {
             done,
             total,
             next_id: next.map(|t| t.id),
+            delivery: self
+                .spec
+                .as_ref()
+                .and_then(|s| s.delivery.as_ref())
+                .map(|d| d.progress(todos)),
+            next_parent_id: next.and_then(|t| t.parent_id),
             next: next.map(|t| t.content.clone()),
             next_note: next.and_then(|t| t.note.clone()),
             verification,
@@ -393,15 +459,29 @@ impl AgentHarness {
             info.status = TaskStatus::Blocked;
             info.blocker = Some(TaskBlock::SpecChanged);
             info.can_continue = false;
-        } else if info.phase == Some(SpecPhase::Draft) && self.spec_content().is_ok() {
-            info.can_continue = false;
-            if info.status == TaskStatus::Pending {
-                info.status = TaskStatus::AwaitingApproval;
+        } else if let Some(spec) = self.spec_active().filter(|s| s.phase == SpecPhase::Draft) {
+            if spec.structured {
+                info.assess_draft(
+                    self.spec_content()
+                        .and_then(|text| crate::design::parse(&text, true).map(|d| d.review)),
+                    spec.staged,
+                );
+            } else if self.spec_content().is_ok() {
+                info.can_continue = false;
+                if info.status == TaskStatus::Pending {
+                    info.status = TaskStatus::AwaitingApproval;
+                }
             }
         }
         if info.phase == Some(SpecPhase::Implement) && self.checked_spec().is_err() {
             info.status = TaskStatus::Blocked;
             info.blocker = Some(TaskBlock::SpecChanged);
+            info.can_continue = false;
+        }
+        if info.delivery.is_some() && info.blocker.is_none() && self.delivery_files(false).is_err()
+        {
+            info.status = TaskStatus::Blocked;
+            info.blocker = Some(TaskBlock::OutputChanged);
             info.can_continue = false;
         }
         Some(info)
@@ -548,6 +628,9 @@ impl AgentHarness {
                 && info.blocker == Some(TaskBlock::Verification)),
             "use /verify to restart checks"
         );
+        if info.delivery.is_some() {
+            self.delivery_files(false)?;
+        }
         ensure!(info.can_continue, "no unfinished task");
         let _lock = self
             .store
@@ -556,6 +639,16 @@ impl AgentHarness {
         self.workflow.resuming = true;
         self.workflow.status = TaskStatus::Pending;
         self.workflow.blocker = None;
+        if info.blocker == Some(TaskBlock::InvalidDraft) {
+            return Ok(
+                "Repair only the current incomplete design draft. Inspect the existing draft if present. Preserve user decisions, fix missing sections and case data, and write the corrected draft. Do not implement or approve it.",
+            );
+        }
+        if info.blocker == Some(TaskBlock::ModelTimeout) {
+            return Ok(
+                "Continue the saved task after a model timeout. Inspect the last completed tool results and the actual files first. A partial model response was discarded. Never assume a pending change landed. Resolve remaining edits with fresh approvals and avoid repeating completed steps.",
+            );
+        }
         if info.unresolved_edits > 0 {
             return Ok(
                 "Continue the saved task from the last durable progress. Some requested file edits failed. Inspect the failed targets and actual files before correcting only the remaining changes. Preserve unrelated edits, request fresh approvals and verify the result. Never replay the whole batch blindly.",
@@ -597,9 +690,13 @@ impl AgentHarness {
                 Some(baiji_agent::RunError::TokenLimit(_)) => TaskBlock::TokenLimit,
                 Some(baiji_agent::RunError::RepeatedTools(_)) => TaskBlock::RepeatedTools,
                 Some(baiji_agent::RunError::NoProgress(_)) => TaskBlock::NoProgress,
+                _ if baiji_agent::error_kind(err) == "timeout" => TaskBlock::ModelTimeout,
                 _ => TaskBlock::RunError,
             });
-            if next.blocker == Some(TaskBlock::RunError) {
+            if matches!(
+                next.blocker,
+                Some(TaskBlock::RunError | TaskBlock::ModelTimeout)
+            ) {
                 TaskStatus::Failed
             } else {
                 TaskStatus::Blocked
@@ -712,6 +809,7 @@ mod tests {
         workflow.verification = Some(check(VerificationStatus::Passed));
         assert_eq!(assess(&workflow), ("verified", "none"));
         let open = TodoItem {
+            parent_id: None,
             id: 2,
             content: "Review tests".into(),
             status: TodoStatus::Pending,

@@ -855,7 +855,9 @@ fn todo_panel_lines(
             ),
             TodoStatus::Done => ("✓", dim, dim.add_modifier(Modifier::CROSSED_OUT)),
         };
-        let wrapped = wrap_by_width_indented(&item.content, text_budget, "  ");
+        let child = item.parent_id.map(|p| format!("↳ #{p} {}", item.content));
+        let wrapped =
+            wrap_by_width_indented(child.as_deref().unwrap_or(&item.content), text_budget, "  ");
         let need = wrapped.len();
         // 后面还有条目时预留 1 行给溢出提示
         let reserve = usize::from(i + 1 < items.len());
@@ -1919,6 +1921,7 @@ mod tests {
     fn test_todo_panel_lines_wrap_and_budget() {
         let strings = Strings::en();
         let item = |content: &str, status: TodoStatus| baiji_harness::TodoItem {
+            parent_id: None,
             id: 0,
             content: content.to_string(),
             status,

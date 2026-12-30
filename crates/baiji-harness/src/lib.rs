@@ -9,6 +9,8 @@
 
 pub mod compaction;
 mod context;
+pub mod delivery;
+pub mod design;
 pub use context::ContextReport;
 pub mod instructions;
 mod library;
@@ -139,6 +141,8 @@ then read the exact range with offset/limit. Use mode=map for directory overview
 Avoid mode=full on large files. If output was truncated, use the expand tool with the ctx: handle.
 - Finding code: use search (BM25 keywords, no exact pattern needed) to locate relevant symbols, \
 imports (direction=incoming) to see who depends on a file before changing it; grep for exact patterns.
+- Trace changed values from each entry point through the shared implementation. Before reporting success, check the actual diff against a boundary example and a normal example. Preserve unrelated behavior, avoid unrequested validation and confirm every affected caller uses the intended contract.
+- When a task omits file names, use search mode=task to locate its implementation, consumers and tests. Verify their behavior in source before editing. For an API rename use imports direction=migration with target 'path#oldName newName' before and after editing. Include ' keep' for compatibility, inspect every stale candidate and check the old and new contracts.
 - Before changing a shared contract, use imports with direction=impact and an exact symbol or file to check callers and candidate tests. Revisit the plan when new dependencies emerge.
 - For large repositories prefix structural queries with in:relative/dir. Include dependent modules in scope. When delegation is appropriate, split independent investigations into parallel task calls with focus files, short summaries and a turn cap. Reconcile shared findings before editing. For independent checks of a disputed claim use the same review_id on multiple task calls, investigate contradictions against primary evidence and report remaining gaps. The parent owns changes and checks.
 - Prefer precise edits (edit tool) over rewriting whole files. For coordinated refactors, read mode=versioned, pass expected_revision on each edit, and verify each changed module and its consumers before marking the final check done.
@@ -517,7 +521,11 @@ impl AgentHarness {
     }
 
     pub fn session_library(&self) -> SessionLibrary {
-        SessionLibrary::new(self.store.dir.clone(), self.workspace_project.clone())
+        let library = SessionLibrary::new(self.store.dir.clone(), self.workspace_project.clone());
+        match self.workdir() {
+            Some(root) => library.with_workspace(root),
+            None => library,
+        }
     }
 
     pub fn edit_session(&mut self, id: &str, edit: SessionEdit) -> Result<SessionLabels> {
@@ -748,7 +756,13 @@ impl AgentHarness {
 
     fn system_prompt(&self) -> String {
         // 基础 prompt（内置或用户的 system.md）是模板：{{cwd}} {{date}} {{os}} {{model}}
-        let mut prompt = templates::render(&self.base_prompt, &self.template_vars());
+        let drafting = !self.workflow.paused && self.workflow.structured_draft();
+        let base = if drafting && self.base_prompt == DEFAULT_PROMPT {
+            design::DRAFT_PROMPT
+        } else {
+            &self.base_prompt
+        };
+        let mut prompt = templates::render(base, &self.template_vars());
         // 项目说明紧跟基础提示：内容稳定，利于 provider 前缀缓存
         if !self.additional_roots.is_empty() {
             prompt.push_str(
@@ -795,7 +809,7 @@ impl AgentHarness {
                         focus.id
                     ));
                     if self.workflow.stagnant_runs > 0 {
-                        prompt.push_str("\nThe last continuation did not advance the task. Check the last result and change approach. If a new dependency is blocking an ordinary task, use todo action=replan with all open IDs and the reason. Do not repeat unchanged actions or claim progress without evidence.");
+                        prompt.push_str("\nThe last continuation did not advance the task. Check the last result and change approach. If an ordinary step is too broad, split it into 2-8 concrete steps with todo action=split and its ID. Do not split an existing child or repeat a split. If a new dependency is blocking an ordinary task, use todo action=replan with all open IDs and the reason. Do not repeat unchanged actions or claim progress without evidence.");
                     }
                 }
             }
@@ -2747,6 +2761,7 @@ mod tests {
         let old_id = harness.session().meta.id.clone();
         let todos = Arc::new(TodoStore::new());
         todos.replace(vec![TodoItem {
+            parent_id: None,
             id: 1,
             content: "遗留任务".to_string(),
             status: TodoStatus::Pending,

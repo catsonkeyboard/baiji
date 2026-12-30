@@ -249,6 +249,7 @@ async fn explicitly_continue_an_interrupted_goal_and_finish_its_saved_todo() -> 
         &id,
         &Record::Todo {
             items: vec![TodoItem {
+                parent_id: None,
                 id: 1,
                 content:
                     "只调用一次 todo 工具，用 action=update 将本项 id=1 标为 done，不使用其他工具。"
@@ -1365,6 +1366,7 @@ async fn replan_a_saved_task_after_discovering_a_dependency() -> Result<()> {
     ]
     .into_iter()
     .map(|(id, content, status)| TodoItem {
+        parent_id: None,
         id,
         status,
         content: content.into(),

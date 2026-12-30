@@ -69,6 +69,7 @@ pub struct SessionSummary {
 
 #[derive(Clone)]
 pub struct SessionLibrary {
+    workspace: Option<PathBuf>,
     store: JsonlStore,
     project: Option<String>,
 }
@@ -91,9 +92,17 @@ impl SessionLibrary {
     /// 构造只读入口时不创建目录，以便未配置的 CLI 也能查看会话。
     pub fn new(dir: PathBuf, project: Option<String>) -> Self {
         Self {
+            workspace: None,
             store: JsonlStore { dir },
             project,
         }
+    }
+
+    pub fn with_workspace(mut self, root: &Path) -> Self {
+        if self.project.as_ref() == Some(&crate::project_key(root)) {
+            self.workspace = Some(root.to_owned());
+        }
+        self
     }
 
     pub fn project(&self) -> Option<&str> {
@@ -283,6 +292,34 @@ impl SessionLibrary {
             workflow.on_replay(&todos);
         }
         result.task = workflow.progress(&todos);
+        if let Some(info) = result.task.as_mut()
+            && info.phase == Some(crate::SpecPhase::Draft)
+            && !matches!(
+                info.status,
+                crate::TaskStatus::Cancelled
+                    | crate::TaskStatus::Running
+                    | crate::TaskStatus::Verifying
+            )
+            && let Some(root) = &self.workspace
+            && let Some(spec) = workflow.spec.as_ref().filter(|s| s.structured)
+        {
+            info.assess_draft(crate::design::check(root, &spec.slug), spec.staged);
+        }
+        if let Some(info) = result.task.as_mut()
+            && info.delivery.is_some()
+            && !matches!(
+                info.status,
+                crate::TaskStatus::Cancelled
+                    | crate::TaskStatus::Running
+                    | crate::TaskStatus::Verifying
+            )
+            && let Some(root) = &self.workspace
+            && workflow.delivery_files(root, &todos, false).is_err()
+        {
+            info.status = crate::TaskStatus::Blocked;
+            info.blocker = Some(crate::TaskBlock::OutputChanged);
+            info.can_continue = false;
+        }
         Ok(result)
     }
 

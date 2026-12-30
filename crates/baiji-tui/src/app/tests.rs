@@ -382,18 +382,21 @@ async fn test_render_all_layouts_no_panic() {
     // 右上角悬浮 todo 面板：有清单才出现
     todo_store.replace(vec![
         baiji_harness::TodoItem {
+            parent_id: None,
             id: 1,
             content: "分析依赖".to_string(),
             status: baiji_harness::TodoStatus::Done,
             note: None,
         },
         baiji_harness::TodoItem {
+            parent_id: None,
             id: 2,
             content: "实现悬浮面板".to_string(),
             status: baiji_harness::TodoStatus::InProgress,
             note: None,
         },
         baiji_harness::TodoItem {
+            parent_id: None,
             id: 3,
             content: "补测试".to_string(),
             status: baiji_harness::TodoStatus::Pending,
@@ -669,6 +672,7 @@ async fn test_render_all_layouts_no_panic() {
     // /todos 与 /quit 命令分发（Enter 路径）
     let ui_tx = tokio::sync::mpsc::channel(UI_EVENT_CAPACITY).0;
     todo_store.replace(vec![baiji_harness::TodoItem {
+        parent_id: None,
         id: 1,
         content: "分析依赖".to_string(),
         status: baiji_harness::TodoStatus::Done,

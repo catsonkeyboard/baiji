@@ -46,6 +46,15 @@ pub struct ActiveSpec {
     pub path: PathBuf,
     pub description: String,
     #[serde(default)]
+    pub structured: bool,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delivery: Option<crate::delivery::Delivery>,
+    /// Last reviewed bytes in the current interactive session only.
+    #[serde(skip)]
+    reviewed: Option<String>,
+    #[serde(default)]
     digest: Option<String>,
 }
 
@@ -96,7 +105,7 @@ fn spec_slug(description: &str) -> String {
     name
 }
 
-fn valid_slug(slug: &str) -> bool {
+pub(crate) fn valid_slug(slug: &str) -> bool {
     !slug.trim().is_empty()
         && !matches!(slug, "." | "..")
         && !slug.contains(['/', '\\', ':'])
@@ -104,8 +113,47 @@ fn valid_slug(slug: &str) -> bool {
         && slug.len() <= 252
 }
 
-fn digest(content: &str) -> String {
+impl ActiveSpec {
+    pub(crate) fn approved_document(
+        &self,
+        root: &std::path::Path,
+    ) -> Result<crate::design::Document> {
+        anyhow::ensure!(
+            valid_slug(&self.slug)
+                && self.phase == SpecPhase::Implement
+                && self.structured
+                && self.staged,
+            "invalid delivery specification"
+        );
+        let path = root.join(".baiji/specs").join(format!("{}.md", self.slug));
+        anyhow::ensure!(path.canonicalize()? == path, "linked design");
+        let content = read_spec(&path)?;
+        anyhow::ensure!(
+            self.digest.as_ref() == Some(&digest(&content)),
+            "approved design changed"
+        );
+        crate::design::parse(&content, true)
+    }
+}
+
+pub(crate) fn digest(content: &str) -> String {
     format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
+pub(crate) fn read_spec(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)?;
+    const LIMIT: u64 = 1024 * 1024;
+    anyhow::ensure!(meta.is_file() && meta.len() <= LIMIT, "invalid spec file");
+    let mut content = String::new();
+    std::fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_string(&mut content)?;
+    anyhow::ensure!(
+        content.len() as u64 <= LIMIT && !content.contains('\0'),
+        "invalid spec content"
+    );
+    Ok(content)
 }
 
 impl AgentHarness {
@@ -128,7 +176,6 @@ impl AgentHarness {
     }
 
     pub fn spec_content(&self) -> Result<String> {
-        use std::io::Read;
         let spec = self
             .workflow
             .spec
@@ -138,23 +185,92 @@ impl AgentHarness {
         let dir = self.spec_directory()?;
         let path = dir.join(format!("{}.md", spec.slug));
         if let Some(workdir) = self.workdir() {
+            let root = workdir.canonicalize()?;
+            let actual = dir.canonicalize()?;
             anyhow::ensure!(
-                dir.canonicalize()?.starts_with(workdir.canonicalize()?),
-                "spec directory outside workspace"
+                actual.starts_with(&root)
+                    && (!spec.structured || actual == root.join(".baiji/specs")),
+                "invalid workspace spec directory"
             );
         }
-        let meta = std::fs::symlink_metadata(&path)?;
-        const LIMIT: u64 = 1024 * 1024;
-        anyhow::ensure!(meta.is_file() && meta.len() <= LIMIT, "invalid spec file");
-        let mut content = String::new();
-        std::fs::File::open(path)?
-            .take(LIMIT + 1)
-            .read_to_string(&mut content)?;
-        anyhow::ensure!(
-            content.len() as u64 <= LIMIT && !content.contains('\0'),
-            "invalid spec content"
-        );
+        read_spec(&path)
+    }
+
+    pub fn preview_spec(&mut self) -> Result<String> {
+        let content = self.spec_content()?;
+        if let Some(spec) = self.workflow.spec.as_mut().filter(|s| s.structured) {
+            spec.reviewed = Some(digest(&content));
+        }
         Ok(content)
+    }
+
+    /// Explicitly resume only a structured draft that still needs a decision.
+    pub fn clarify_spec(&mut self, answer: &str) -> Result<String> {
+        self.ensure_writable()?;
+        self.session
+            .meta
+            .check_project(self.workspace_project.as_deref())?;
+        anyhow::ensure!(
+            !self.plan_mode()
+                && !answer.trim().is_empty()
+                && self.workflow.status != TaskStatus::Cancelled
+                && self
+                    .spec_active()
+                    .is_some_and(|s| s.structured && s.phase == SpecPhase::Draft),
+            "choose an open structured draft and provide an answer"
+        );
+        let text = self.spec_content()?;
+        anyhow::ensure!(
+            crate::design::parse(&text, true)
+                .is_err_and(|e| e.is::<crate::design::PendingQuestions>()),
+            "no open design questions"
+        );
+        let _lock = self
+            .store
+            .lock(&self.session.meta.id, Some(self.log_revision))?;
+        let spec = self.workflow.spec.as_mut().unwrap();
+        spec.reviewed = None;
+        let slug = &spec.slug;
+        self.workflow.paused = false;
+        self.workflow.status = TaskStatus::Pending;
+        self.workflow.blocker = None;
+        Ok(format!(
+            "Revise only the existing design draft. Read and update the relative path .baiji/specs/{slug}.md. Use available context first and inspect only what remains necessary. User clarification:\n{}",
+            answer.trim()
+        ))
+    }
+
+    pub fn review_spec(&mut self) -> Result<crate::design::Review> {
+        let content = self.spec_content()?;
+        let spec = self
+            .workflow
+            .spec
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("no active spec"))?;
+        let review = crate::design::parse(&content, spec.structured)?.review;
+        anyhow::ensure!(
+            !spec.staged || !review.stages.is_empty(),
+            "missing required Stages section"
+        );
+        if spec.structured {
+            spec.reviewed = Some(review.digest.clone());
+        }
+        Ok(review)
+    }
+
+    pub fn workflow_paused(&self) -> bool {
+        self.workflow.paused
+    }
+
+    /// Only the digest-checked implementation can supply test inputs.
+    pub fn approved_cases(&self) -> Result<Vec<crate::design::Case>> {
+        if !self
+            .spec_active()
+            .is_some_and(|s| s.structured && s.phase == SpecPhase::Implement)
+        {
+            return Ok(Vec::new());
+        }
+        Ok(crate::design::parse(&self.checked_spec()?, true)?.cases)
     }
 
     pub(crate) fn checked_spec(&self) -> Result<String> {
@@ -186,6 +302,39 @@ impl AgentHarness {
 
     /// 开始 spec 草稿阶段：`<slug>.md` 由模型起草（软约束：只写这个文件）
     pub fn spec_start(&mut self, slug: &str, description: &str) -> Result<PathBuf> {
+        self.start_spec_mode(slug, description, false, false)
+    }
+
+    pub fn draft_design(&mut self, description: &str) -> Result<String> {
+        self.draft_delivery(description, false)
+    }
+
+    pub fn draft_delivery(&mut self, description: &str, staged: bool) -> Result<String> {
+        anyhow::ensure!(!description.trim().is_empty(), "missing design description");
+        let base = spec_slug(description);
+        let mut slug = base.clone();
+        let dir = self.spec_directory()?;
+        for n in 2..=1000 {
+            if !dir.join(format!("{slug}.md")).try_exists()? {
+                break;
+            }
+            slug = format!("{base}-{n}");
+        }
+        anyhow::ensure!(
+            !dir.join(format!("{slug}.md")).try_exists()?,
+            "design name already taken"
+        );
+        self.start_spec_mode(&slug, description, true, staged)?;
+        Ok(slug)
+    }
+
+    fn start_spec_mode(
+        &mut self,
+        slug: &str,
+        description: &str,
+        structured: bool,
+        staged: bool,
+    ) -> Result<PathBuf> {
         self.ensure_writable()?;
         anyhow::ensure!(valid_slug(slug), "invalid spec name");
         let dir = self.spec_directory()?;
@@ -201,8 +350,23 @@ impl AgentHarness {
                 "spec directory outside workspace"
             );
         }
+        if structured && let Some(root) = self.workdir() {
+            anyhow::ensure!(
+                !root.join(".baiji").is_symlink() && !dir.is_symlink(),
+                "linked design directory"
+            );
+        }
         std::fs::create_dir_all(&dir)?;
+        if structured && let Some(root) = self.workdir() {
+            anyhow::ensure!(
+                dir.canonicalize()? == root.canonicalize()?.join(".baiji/specs"),
+                "structured designs require the workspace spec directory"
+            );
+        }
         let path = dir.join(format!("{slug}.md"));
+        if structured {
+            anyhow::ensure!(!path.is_symlink(), "linked design draft");
+        }
         let mut next = self.workflow.clone();
         next.spec_tasks.clear();
         if next.status == TaskStatus::Cancelled {
@@ -214,6 +378,10 @@ impl AgentHarness {
             phase: SpecPhase::Draft,
             path: path.clone(),
             description: description.into(),
+            structured,
+            staged,
+            delivery: None,
+            reviewed: None,
             digest: None,
         });
         next.status = TaskStatus::Pending;
@@ -235,7 +403,15 @@ impl AgentHarness {
 
     /// 只允许草稿进入实施阶段。重复批准不能重建待办，也不能重复触发实施。
     pub fn spec_approval(&mut self) -> Result<SpecApproval> {
+        self.approve_checked(None)
+    }
+
+    pub fn approve_checked(&mut self, reviewed: Option<&str>) -> Result<SpecApproval> {
         self.ensure_writable()?;
+        anyhow::ensure!(
+            !self.plan_mode(),
+            "cannot approve a specification in read-only mode"
+        );
         anyhow::ensure!(
             self.workflow.status != TaskStatus::Cancelled,
             "task cancelled; start a new specification"
@@ -255,6 +431,12 @@ impl AgentHarness {
             Err(err) => return Err(err),
         };
         let hash = digest(&content);
+        if let Some(expected) = reviewed.or(spec.reviewed.as_deref()) {
+            anyhow::ensure!(
+                spec.structured && hash == expected,
+                "design changed or not structured; review the current file again"
+            );
+        }
         if spec.phase == SpecPhase::Implement && spec.digest.as_ref() == Some(&hash) {
             return Ok(SpecApproval::AlreadyApproved);
         }
@@ -275,20 +457,26 @@ impl AgentHarness {
             .max()
             .unwrap_or(0)
             .max(self.workflow.last_todo_id);
-        let mut names = HashSet::new();
-        for task in content
-            .lines()
-            .filter_map(|line| line.trim_start().strip_prefix("- [ ] "))
-            .map(str::trim)
-            .filter(|task| !task.is_empty())
-        {
-            if !names.insert(task) || existing.contains(task) {
+        let document = crate::design::parse(&content, spec.structured)?;
+        anyhow::ensure!(
+            !spec.staged || !document.review.stages.is_empty(),
+            "missing required Stages section"
+        );
+        let names = document
+            .tasks
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        let initial_id = last_id;
+        for task in &document.tasks {
+            if !spec.structured && existing.contains(task.as_str()) {
                 continue;
             }
             last_id = last_id
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("todo ID overflow"))?;
             items.push(TodoItem {
+                parent_id: None,
                 id: last_id,
                 content: task.to_owned(),
                 status: TodoStatus::Pending,
@@ -300,9 +488,23 @@ impl AgentHarness {
         }
         let ids: HashSet<_> = items
             .iter()
-            .filter(|item| names.contains(item.content.trim()))
+            .filter(|item| {
+                if spec.structured {
+                    item.id > initial_id
+                } else {
+                    names.contains(item.content.trim())
+                }
+            })
             .map(|item| item.id)
             .collect();
+        anyhow::ensure!(
+            !items
+                .iter()
+                .any(|t| t.parent_id.is_some_and(|parent| ids.contains(&parent))
+                    && t.status != TodoStatus::Done
+                    && !ids.contains(&t.id)),
+            "an approved task has unfinished children outside the spec; resolve them before approving"
+        );
         if !items
             .iter()
             .any(|item| ids.contains(&item.id) && item.status != TodoStatus::Done)
@@ -313,6 +515,10 @@ impl AgentHarness {
         let approved = next.spec.as_mut().unwrap();
         approved.phase = SpecPhase::Implement;
         approved.digest = Some(hash);
+        let mut ordered = ids.iter().copied().collect::<Vec<_>>();
+        ordered.sort_unstable();
+        approved.delivery = crate::delivery::Delivery::new(&document, &ordered);
+        approved.staged = approved.delivery.is_some();
         next.spec_tasks = ids;
         next.last_todo_id = last_id;
         next.status = TaskStatus::Pending;
@@ -455,6 +661,18 @@ impl AgentHarness {
         // 工作流模式段：spec 草稿 / spec 实施 / goal / experts
         if let Some(spec) = &self.workflow.spec {
             match spec.phase {
+                SpecPhase::Draft if spec.structured => {
+                    prompt.push_str(&format!(
+                        "\n\n## Design request\n{}\nDraft file: .baiji/specs/{}.md\nThis exact relative path is the only write target. Use only the available tools. Do not start implementation, run commands or update todos in this phase.\n{}",
+                        spec.description,
+                        spec.slug,
+                        crate::design::INSTRUCTIONS
+                    ));
+                    if spec.staged {
+                        prompt.push('\n');
+                        prompt.push_str(crate::delivery::INSTRUCTIONS);
+                    }
+                }
                 SpecPhase::Draft => {
                     prompt.push_str(&format!(
                         "\n\n## Spec drafting: {}\nWrite the specification for: {}. The ONLY \
@@ -469,6 +687,9 @@ impl AgentHarness {
                     let Ok(content) = self.checked_spec() else {
                         return;
                     };
+                    if spec.structured {
+                        prompt.push_str("\n\nFor each requirement, inspect existing tests and callers before changing the implementation. Add regression tests using the project test framework. Cover invalid input and boundary cases. Record which files and checks support each requirement in todo notes. Preserve the approved specification and verification settings. Passing generated cases does not by itself prove correctness.");
+                    }
                     prompt.push_str(&format!(
                         "\n\n## Active spec: {}\nImplement this specification exactly. Track \
                          progress using the merged todo list. Keep completed tasks, notes, and \

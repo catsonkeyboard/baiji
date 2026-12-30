@@ -66,6 +66,7 @@ impl Lang {
             FailureKind::Environment => "环境或依赖",
             FailureKind::Build => "构建",
             FailureKind::Lint => "格式或静态检查",
+            FailureKind::Runtime => "运行时异常",
             FailureKind::Behavior => "行为断言",
             FailureKind::Test => "测试",
             FailureKind::Configuration => "配置",

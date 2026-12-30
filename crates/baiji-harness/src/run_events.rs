@@ -84,6 +84,7 @@ pub(super) struct RunEvents<'a> {
     pub root: Option<&'a Path>,
     pub revision: Option<&'a (dyn Fn() -> Option<u64> + Send + Sync)>,
     pub workflow: &'a crate::Workflow,
+    pub stage: Option<&'a crate::delivery::Guard>,
     pub todos: Option<&'a TodoStore>,
     pub progress: Mutex<RunProgress>,
 }
@@ -128,6 +129,33 @@ impl EventSink for RunEvents<'_> {
             .track(id, path, self.root, revision);
     }
 
+    fn draft_checkpoint(&self, path: &Path) -> Option<Result<String, &'static str>> {
+        let spec = self.workflow.spec.as_ref()?;
+        if !spec.structured || spec.phase != crate::SpecPhase::Draft || self.workflow.paused {
+            return None;
+        }
+        {
+            let state = self.progress.lock().unwrap();
+            if state.denied.is_some()
+                || state.persist_error.is_some()
+                || !state.unresolved.is_empty()
+            {
+                return None;
+            }
+        }
+        let target = self
+            .root?
+            .canonicalize()
+            .ok()?
+            .join(".baiji/specs")
+            .join(format!("{}.md", spec.slug));
+        if target != path || target.canonicalize().ok()? != target {
+            return None;
+        }
+        let text = crate::workflow::read_spec(&target).ok()?;
+        Some(crate::design::checkpoint(&text, spec.staged))
+    }
+
     async fn emit(&self, event: AgentEvent) {
         match event {
             AgentEvent::MessageCommitted { message } => {
@@ -160,11 +188,14 @@ impl EventSink for RunEvents<'_> {
                 };
                 records.push(Record::Message { message });
                 let committed = records.len();
-                if progress.edits_changed && !self.workflow.paused {
+                if (progress.edits_changed || self.stage.is_some()) && !self.workflow.paused {
                     let mut checkpoint = self.workflow.clone();
-                    checkpoint.unresolved_edits.clone_from(&progress.unresolved);
-                    records.push(checkpoint.record());
-                    progress.edits_changed = false;
+                    let updated = self.stage.is_some_and(|s| s.save(&mut checkpoint, true));
+                    if updated || progress.edits_changed {
+                        checkpoint.unresolved_edits.clone_from(&progress.unresolved);
+                        records.push(checkpoint.record());
+                        progress.edits_changed = false;
+                    }
                 }
                 match append_checkpoint(self.store, self.session_id, records, todos) {
                     Ok(()) => progress.persisted += committed,

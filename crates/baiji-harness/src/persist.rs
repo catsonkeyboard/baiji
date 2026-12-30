@@ -1201,6 +1201,7 @@ mod tests {
             )
             .unwrap();
         let item = |n: usize| crate::todo::TodoItem {
+            parent_id: None,
             id: n,
             content: format!("task {n}"),
             status: crate::todo::TodoStatus::Pending,

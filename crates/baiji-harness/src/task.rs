@@ -13,12 +13,25 @@ pub enum Intervention {
     Edit(usize, String),
     Done(usize),
     Next(usize),
+    Split(usize, Vec<String>),
     Remove(usize),
 }
 
 impl Intervention {
     pub fn validate(&self, items: &[TodoItem]) -> Result<()> {
+        if let Self::Next(id) | Self::Done(id) = self {
+            ensure!(
+                !items
+                    .iter()
+                    .any(|t| t.parent_id == Some(*id) && t.status != TodoStatus::Done),
+                "finish the open steps of #{id} first"
+            );
+        }
         match self {
+            Self::Split(id, steps) => {
+                crate::TodoStore::split_items(&mut items.to_vec(), 0, *id, steps)
+                    .map_err(anyhow::Error::msg)?;
+            }
             Self::Next(id) => ensure!(
                 items
                     .iter()
@@ -47,8 +60,22 @@ impl Intervention {
 }
 
 impl Workflow {
+    pub fn allows_split(&self) -> bool {
+        self.spec.is_none() && self.status != TaskStatus::Cancelled
+    }
+
+    pub fn structured_draft(&self) -> bool {
+        self.spec
+            .as_ref()
+            .is_some_and(|s| s.structured && s.phase == SpecPhase::Draft)
+    }
+
+    pub fn stages_active(&self) -> bool {
+        self.spec.as_ref().is_some_and(|s| s.delivery.is_some())
+    }
+
     pub fn can_prioritize(&self, id: usize) -> bool {
-        self.status != TaskStatus::Cancelled && self.tracks_todo(id)
+        !self.stages_active() && self.status != TaskStatus::Cancelled && self.tracks_todo(id)
     }
 
     pub fn live_progress(
@@ -88,6 +115,10 @@ impl AgentHarness {
         use Intervention::*;
         let mut items = self.todos_snapshot();
         action.validate(&items)?;
+        ensure!(
+            !self.workflow.stages_active() || matches!(action, Pause | PauseVerification | Stop),
+            "review the approved stages before modifying the task list; end the spec first"
+        );
         let mut next = self.workflow.clone();
         let mut changed = false;
         let cancelled = next.status == TaskStatus::Cancelled;
@@ -129,6 +160,7 @@ impl AgentHarness {
                     .ok_or_else(|| anyhow::anyhow!("todo ID overflow"))?;
                 next.last_todo_id = id;
                 items.push(TodoItem {
+                    parent_id: None,
                     id,
                     content: text.trim().to_owned(),
                     status: TodoStatus::Pending,
@@ -142,6 +174,20 @@ impl AgentHarness {
             Edit(id, text) => {
                 items.iter_mut().find(|t| t.id == id).unwrap().content = text.trim().to_owned();
                 changed = true;
+            }
+            Split(id, steps) => {
+                ensure!(
+                    next.allows_split() && !self.plan_mode(),
+                    "cannot split a spec, cancelled task or read-only plan"
+                );
+                if let Some(last) =
+                    crate::TodoStore::split_items(&mut items, next.last_todo_id, id, &steps)
+                        .map_err(anyhow::Error::msg)?
+                {
+                    next.last_todo_id = last;
+                    changed = true;
+                }
+                pause = true;
             }
             Next(id) => {
                 ensure!(next.can_prioritize(id), "not an active task");
@@ -172,6 +218,9 @@ impl AgentHarness {
             Remove(id) => {
                 next.last_todo_id = next.last_todo_id.max(id);
                 items.retain(|t| t.id != id);
+                for child in items.iter_mut().filter(|t| t.parent_id == Some(id)) {
+                    child.parent_id = None;
+                }
                 next.spec_tasks.remove(&id);
                 changed = true;
             }
@@ -229,6 +278,22 @@ mod tests {
         h.set_todos(Arc::new(TodoStore::new()));
         h.set_workdir(tmp.path());
         h
+    }
+
+    #[test]
+    fn split_intervention_waits_for_children_and_detaches_them_on_explicit_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness(&tmp);
+        h.intervene(Add("implementation".into()), false).unwrap();
+        h.intervene(Split(1, vec!["contract".into(), "consumers".into()]), false)
+            .unwrap();
+        assert_eq!(h.task_progress().unwrap().next_parent_id, Some(1));
+        assert!(h.intervene(Next(1), false).is_err());
+        assert!(h.intervene(Done(1), false).is_err());
+        h.intervene(Done(2), false).unwrap();
+        h.intervene(Remove(1), false).unwrap();
+        let p = h.task_progress().unwrap();
+        assert_eq!((p.next_id, p.next_parent_id), (Some(3), None));
     }
 
     #[test]

@@ -448,6 +448,22 @@ impl SessionManager {
         self.harness.lock().await.spec_start(slug, description)
     }
 
+    pub async fn draft_stages(&self, description: &str) -> Result<String> {
+        self.harness.lock().await.draft_delivery(description, true)
+    }
+
+    pub async fn draft_design(&self, description: &str) -> Result<String> {
+        self.harness.lock().await.draft_design(description)
+    }
+
+    pub async fn clarify_spec(&self, answer: &str) -> Result<String> {
+        self.harness.lock().await.clarify_spec(answer)
+    }
+
+    pub async fn review_spec(&self) -> Result<baiji_harness::design::Review> {
+        self.harness.lock().await.review_spec()
+    }
+
     pub async fn draft_spec(&self, description: &str) -> Result<String> {
         self.harness.lock().await.draft_spec(description)
     }
@@ -459,12 +475,21 @@ impl SessionManager {
         }
     }
 
+    pub async fn approve_design(&self, digest: &str) -> Result<()> {
+        let status = self.harness.lock().await.approve_checked(Some(digest))?;
+        anyhow::ensure!(
+            matches!(status, baiji_harness::SpecApproval::Approved(_)),
+            "no new design available for approval"
+        );
+        Ok(())
+    }
+
     pub async fn approve_spec_status(&self) -> Result<baiji_harness::SpecApproval> {
         self.harness.lock().await.spec_approval()
     }
 
     pub async fn spec_content(&self) -> Option<String> {
-        self.harness.lock().await.spec_content().ok()
+        self.harness.lock().await.preview_spec().ok()
     }
 
     pub async fn list_specs(&self) -> Vec<String> {

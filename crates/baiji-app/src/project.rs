@@ -156,6 +156,7 @@ impl SessionGroup {
 impl crate::AgentService {
     pub fn session_library(&self, workdir: &Path) -> crate::SessionLibrary {
         crate::SessionLibrary::new(self.home.join("sessions"), Some(project_key(workdir)))
+            .with_workspace(workdir)
     }
 
     pub fn session_groups(&self, workdir: Option<&Path>) -> Result<Vec<SessionGroup>> {

@@ -383,6 +383,7 @@ mod tests {
         let todos = Arc::new(TodoStore::new());
         harness.set_todos(todos.clone());
         todos.replace(vec![TodoItem {
+            parent_id: None,
             id: 1,
             content: "open".into(),
             status: TodoStatus::Pending,

@@ -252,6 +252,26 @@ impl AgentHarness {
             self.context_budget() == 0 || extra < self.context_budget(),
             "references exceed the model context budget"
         );
+        let draft = if let Some(spec) = self
+            .spec_active()
+            .filter(|s| s.structured && s.phase == crate::SpecPhase::Draft && !self.workflow.paused)
+        {
+            // Bind the workspace itself once; do not follow an alias at the
+            // draft directory or leaf into a different file.
+            let root = self
+                .workdir()
+                .ok_or_else(|| anyhow::anyhow!("design requires a workspace"))?
+                .canonicalize()?;
+            let path = root.join(".baiji/specs").join(format!("{}.md", spec.slug));
+            anyhow::ensure!(
+                path.parent().unwrap().canonicalize()? == path.parent().unwrap()
+                    && !path.is_symlink(),
+                "linked design draft"
+            );
+            Some(path)
+        } else {
+            None
+        };
         self.ensure_writable()?;
         if !self.workflow.paused
             && self
@@ -260,6 +280,7 @@ impl AgentHarness {
         {
             self.checked_spec()?;
         }
+        let stage = self.stage_guard()?;
         let followup = options.task.is_some_and(|meter| meter.usage().turns > 0);
         let before = if followup {
             self.todos_snapshot()
@@ -297,7 +318,10 @@ impl AgentHarness {
                 self.workflow.paused || self.workflow.spec.is_some() || self.plan_mode(),
             );
         }
-        let prompt = self.system_prompt();
+        let mut prompt = self.system_prompt();
+        if let Some(stage) = &stage {
+            prompt.push_str(&stage.prompt());
+        }
         let runtime_cancel = cancel.child_token();
         let sink = run_events::RunEvents {
             cancel: runtime_cancel.clone(),
@@ -308,6 +332,7 @@ impl AgentHarness {
             root: self.workdir.as_deref(),
             revision: self.change_revision.as_deref(),
             workflow: &self.workflow,
+            stage: stage.as_ref(),
             progress: std::sync::Mutex::new(run_events::RunProgress::for_workflow(&self.workflow)),
         };
         let answer = self
@@ -318,10 +343,20 @@ impl AgentHarness {
                 &sink,
                 &runtime_cancel,
                 steering,
-                options,
+                RunOptions {
+                    draft_file: draft.as_deref().or(options.draft_file),
+                    stage: stage
+                        .as_ref()
+                        .map(|s| s as &dyn baiji_agent::runtime::StagePolicy)
+                        .or(options.stage),
+                    ..options
+                },
             )
             .await;
         let mut progress = sink.progress.into_inner().unwrap();
+        if let Some(stage) = &stage {
+            stage.save(&mut self.workflow, false);
+        }
         self.last_unresolved_edits = progress.unresolved.len();
         if self.workflow.status == crate::TaskStatus::Running {
             self.workflow.unresolved_edits = std::mem::take(&mut progress.unresolved);

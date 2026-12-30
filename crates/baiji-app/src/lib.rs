@@ -27,6 +27,7 @@ pub mod vision;
 
 pub use assemble::{AssembleOptions, SessionNotFound};
 pub use baiji_agent::subagent::runs as subagent_runs;
+pub use baiji_harness::design;
 pub use baiji_harness::persist::SessionConflict;
 pub use baiji_harness::{
     Intervention, SessionCatalog, SessionEdit, SessionLabels, SessionLibrary, SessionSummary,
