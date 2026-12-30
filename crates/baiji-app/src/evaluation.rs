@@ -1,6 +1,8 @@
 //! Offline evaluation of completed CLI artifacts. Keep only metrics and labels.
 //! Never rerun commands, load credentials or infer success from assistant text.
+mod history;
 use anyhow::{Context, Result, ensure};
+pub use history::{History, Limits, history};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -19,7 +21,14 @@ pub struct Report {
     pub comparable: bool,
     pub incomparable_cases: Vec<String>,
     pub meets_behavior_gate: bool,
+    pub meets_first_pass_gate: bool,
+    pub meets_delivery_gate: bool,
+    pub minimum_runs: usize,
+    pub meets_repeat_gate: bool,
+    pub repetitions: Vec<Repetition>,
     pub models: Vec<Model>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<History>,
 }
 
 #[derive(Debug, Serialize)]
@@ -29,8 +38,11 @@ pub struct Model {
     pub runs: usize,
     pub verified: usize,
     pub first_pass: usize,
+    pub implementation: Implementation,
+    pub model_timing: TimingSummary,
     pub repaired: usize,
     pub behavior_verified: usize,
+    pub delivery_verified: usize,
     pub review_required: usize,
     pub pass_rate: f64,
     pub median_ms: u64,
@@ -51,23 +63,142 @@ pub struct Cost {
 #[derive(Debug, Serialize)]
 pub struct Sample {
     pub case: String,
+    /// One-based argument position. Never export the path or task identifier.
+    pub input_index: usize,
     pub outcome: &'static str,
     pub failure_kind: Option<&'static str>,
     pub verified: bool,
     pub behavior_verified: bool,
+    pub delivery_verified: bool,
     pub review_required: bool,
     pub repairs: u64,
+    pub coding: Option<baiji_agent::CodingStats>,
+    pub model_timing: Option<baiji_agent::runtime::ModelTiming>,
+    pub clean_first_pass: Option<bool>,
+    pub coverage: Option<crate::verification::RuleCoverage>,
     pub passed: u64,
     pub planned: u64,
     pub behavior_passed: u64,
     pub behavior_planned: u64,
+    pub cases_planned: u64,
+    pub cases_passed: u64,
+    pub mutants_planned: u64,
+    pub mutants_detected: u64,
     pub duration_ms: u64,
     pub tokens: u64,
     pub estimated: bool,
     pub main_only: bool,
     pub cost: Option<Cost>,
-    #[serde(skip)]
+    #[serde(rename = "plan_id")]
     plan: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Implementation {
+    pub measured: usize,
+    pub clean_first_pass: usize,
+    pub reads: u64,
+    pub repeated_reads: u64,
+    pub read_tokens_saved: u64,
+    pub successful_edits: u64,
+    pub failed_edits: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct TimingSummary {
+    pub measured: usize,
+    pub wait_ms: u64,
+    pub reasoning_ms: u64,
+    pub max_gap_ms: u64,
+    pub timeout_inputs: Vec<usize>,
+}
+
+fn model_timing(usage: &Value) -> Result<Option<baiji_agent::runtime::ModelTiming>> {
+    let Some(raw) = usage.get("model_timing") else {
+        return Ok(None);
+    };
+    let t: baiji_agent::runtime::ModelTiming = serde_json::from_value(raw.clone())
+        .ok()
+        .context("invalid model timing")?;
+    // Each phase is rounded down separately for each attempt.
+    let phases = [
+        t.first_ms,
+        t.reasoning_ms,
+        t.text_ms,
+        t.tool_input_ms,
+        t.finish_ms,
+    ]
+    .into_iter()
+    .map(u128::from)
+    .sum::<u128>();
+    ensure!(
+        phases <= u128::from(t.wait_ms)
+            && u128::from(t.wait_ms) - phases <= 4 * u128::from(t.attempts)
+            && t.max_gap_ms <= t.wait_ms
+            && t.timeouts <= t.attempts
+            && t.last_timeout.is_some() == (t.timeouts > 0)
+            && t.timeout_phase.is_some() == (t.timeouts > 0),
+        "inconsistent model timing"
+    );
+    Ok(Some(t))
+}
+
+impl Implementation {
+    fn observe(&mut self, stats: Option<baiji_agent::CodingStats>, clean: Option<bool>) {
+        if let Some(c) = stats {
+            self.measured += 1;
+            self.clean_first_pass += usize::from(clean == Some(true));
+            self.reads += u64::from(c.reads);
+            self.repeated_reads += u64::from(c.repeated_reads);
+            self.read_tokens_saved = self.read_tokens_saved.saturating_add(c.read_tokens_saved);
+            self.successful_edits += u64::from(c.successful_edits);
+            self.failed_edits += c.edit_failures.total();
+        }
+    }
+}
+
+fn coding_stats(v: &Value) -> Result<Option<baiji_agent::CodingStats>> {
+    let Some(raw) = v["usage"].get("coding") else {
+        return Ok(None);
+    };
+    let stats: baiji_agent::CodingStats = serde_json::from_value(raw.clone())
+        .ok()
+        .context("invalid coding counters")?;
+    let calls = number(v, "tool_count")?;
+    let failed = number(v, "failed_tools")?;
+    let edits = stats.edit_failures.total();
+    ensure!(
+        stats.repeated_reads <= stats.reads
+            && failed <= calls
+            && edits <= failed
+            && u64::from(stats.reads) + u64::from(stats.successful_edits) <= calls - failed
+            && u64::from(stats.edit_failures.denied) <= number(v, "denied_tools")?,
+        "inconsistent coding counters"
+    );
+    // Tool details may be truncated. All visible file operations must still be counted.
+    let tools = v["tools"].as_array().context("missing tool summary")?;
+    let hidden = calls
+        .checked_sub(tools.len() as u64)
+        .context("too many tool records")?;
+    ensure!(v["tools_truncated"] == (hidden > 0), "invalid tool count");
+    let mut succeeded = 0;
+    let mut errors = 0;
+    for t in tools {
+        if matches!(t["name"].as_str(), Some("edit" | "write")) {
+            if t["status"] == "success" {
+                succeeded += 1;
+            } else {
+                errors += 1;
+            }
+        }
+    }
+    ensure!(
+        succeeded <= u64::from(stats.successful_edits)
+            && errors <= edits
+            && u64::from(stats.successful_edits) <= succeeded + hidden,
+        "inconsistent edit evidence"
+    );
+    Ok(Some(stats))
 }
 
 fn number(v: &Value, key: &str) -> Result<u64> {
@@ -156,7 +287,23 @@ fn sample(case: &str, v: &Value) -> Result<Sample> {
     let repairs = number(v, "repairs")?;
     let task = &v["task"];
     let check = &v["verification"];
+    let coverage: Option<crate::verification::RuleCoverage> =
+        serde_json::from_value(check["coverage"].clone())
+            .ok()
+            .context("invalid rule coverage")?;
+    if let Some(c) = coverage {
+        ensure!(
+            c.matched <= c.changed
+                && c.direct_rules.saturating_add(c.downstream_rules) <= 12
+                && (c.matched == 0) == (c.direct_rules == 0)
+                && (!c.blocked() || check["status"] == "blocked"),
+            "inconsistent rule coverage"
+        );
+    }
     let mut verified = false;
+    let mut delivery_verified = false;
+    let (mut cases_planned, mut cases_passed) = (0, 0);
+    let (mut mutants_planned, mut mutants_detected) = (0, 0);
     let (mut planned, mut passed, mut bp, mut bs) = (0, 0, 0, 0);
     if !check.is_null() {
         planned = number(check, "planned")?;
@@ -186,6 +333,54 @@ fn sample(case: &str, v: &Value) -> Result<Sample> {
                 && bs == expected.filter(|c| c["status"] == "success").count() as u64,
             "inconsistent behavior totals"
         );
+        if check.get("cases_planned").is_some()
+            || check.get("cases_passed").is_some()
+            || rows.iter().any(|r| r["spec_runner"] == true)
+        {
+            cases_planned = number(check, "cases_planned")?;
+            cases_passed = number(check, "cases_passed")?;
+            let mut runners = rows.iter().filter(|r| r["spec_runner"] == true);
+            let first = runners.next();
+            let expected = if first.is_some_and(|r| r["status"] == "success") {
+                cases_planned
+            } else {
+                0
+            };
+            ensure!(
+                cases_planned <= 64
+                    && first.is_none_or(|r| r["expects_json"] == true && cases_planned > 0)
+                    && runners.next().is_none()
+                    && cases_passed == expected,
+                "inconsistent design evidence"
+            );
+        }
+        if check.get("mutants_planned").is_some()
+            || check.get("mutants_detected").is_some()
+            || rows.iter().any(|r| r["spec_mutant"] == true)
+        {
+            mutants_planned = number(check, "mutants_planned")?;
+            mutants_detected = number(check, "mutants_detected")?;
+            let probes = rows.iter().filter(|r| r["spec_mutant"] == true);
+            let main = rows.iter().position(|r| r["spec_runner"] == true);
+            ensure!(
+                mutants_planned <= 11
+                    && mutants_planned <= bp
+                    && probes.clone().count() as u64 <= mutants_planned
+                    && probes.filter(|r| r["status"] == "success").count() as u64
+                        == mutants_detected
+                    && (mutants_planned == 0 || (cases_planned > 0 && mutants_planned < bp))
+                    && rows
+                        .iter()
+                        .enumerate()
+                        .all(|(i, r)| r["spec_mutant"] != true
+                            || (r["spec_runner"] == false
+                                && r["expects_json"] == true
+                                && cases_passed > 0
+                                && main.is_some_and(|j| j < i)))
+                    && (check["status"] != "passed" || mutants_detected == mutants_planned),
+                "inconsistent mutation evidence"
+            );
+        }
         let history = v["verification_history"]
             .as_array()
             .context("missing verification history")?;
@@ -214,10 +409,39 @@ fn sample(case: &str, v: &Value) -> Result<Sample> {
             && passed == planned
             && planned > 0
             && bs == bp
+            && cases_passed == cases_planned
             && v["changes_complete"] == true
             && v["changes"]
                 .as_array()
                 .is_some_and(|c| c.iter().all(|f| f["conflict"] == false));
+    }
+    if let Some(d) = task.get("delivery").filter(|d| !d.is_null()) {
+        let stages = number(d, "total")?;
+        let completed = number(d, "completed")?;
+        let files = number(d, "planned_files")?;
+        let reviewed = number(d, "reviewed_files")?;
+        ensure!(
+            (2..=12).contains(&stages)
+                && completed <= stages
+                && (stages..=64).contains(&files)
+                && reviewed <= files,
+            "invalid stage totals"
+        );
+        verified &= completed == stages
+            && reviewed == files
+            && d.get("current").is_some_and(Value::is_null)
+            && d["ready"].as_array().is_some_and(Vec::is_empty)
+            && task["spec_phase"] == "implement"
+            && task["total"].as_u64().is_some_and(|n| n >= stages);
+        delivery_verified = verified
+            && cases_passed > 0
+            && check["checks"].as_array().is_some_and(|rows| {
+                rows.iter().any(|r| {
+                    r["spec_runner"] == false
+                        && r["spec_mutant"] != true
+                        && r["status"] == "success"
+                })
+            });
     }
     let sub = &v["subagents"];
     let mut review_required = false;
@@ -243,6 +467,7 @@ fn sample(case: &str, v: &Value) -> Result<Sample> {
     };
     let failure_kind = [
         "behavior",
+        "runtime",
         "build",
         "test",
         "lint",
@@ -255,16 +480,40 @@ fn sample(case: &str, v: &Value) -> Result<Sample> {
     ]
     .into_iter()
     .find(|k| check["failure_kind"] == *k);
+    let coding = coding_stats(v)?;
+    let clean_first_pass = coding.map(|c| {
+        verified
+            && bp > 0
+            && !review_required
+            && repairs == 0
+            && c.successful_edits > 0
+            && c.edit_failures.total() == 0
+            && v["changes"].as_array().is_some_and(|files| {
+                files.iter().any(|f| {
+                    f["added"].as_u64().unwrap_or(0) > 0 || f["deleted"].as_u64().unwrap_or(0) > 0
+                })
+            })
+    });
     Ok(Sample {
+        input_index: 0,
+        mutants_planned,
+        mutants_detected,
+        model_timing: model_timing(&v["usage"])?,
+        coverage,
+        coding,
+        clean_first_pass,
         case: case.into(),
         outcome,
         verified,
         review_required,
         repairs,
         behavior_verified: verified && bp > 0,
+        delivery_verified,
         planned,
         passed,
         behavior_planned: bp,
+        cases_planned,
+        cases_passed,
         behavior_passed: bs,
         tokens,
         estimated,
@@ -304,7 +553,25 @@ impl Model {
                 estimated: total,
             })
         });
+        let mut implementation = Implementation::default();
+        let mut model_timing = TimingSummary::default();
+        for s in &samples {
+            implementation.observe(s.coding, s.clean_first_pass);
+            if let Some(t) = s.model_timing {
+                model_timing.measured += 1;
+                model_timing.wait_ms = model_timing.wait_ms.saturating_add(t.wait_ms);
+                model_timing.reasoning_ms =
+                    model_timing.reasoning_ms.saturating_add(t.reasoning_ms);
+                model_timing.max_gap_ms = model_timing.max_gap_ms.max(t.max_gap_ms);
+                if t.timeouts > 0 {
+                    model_timing.timeout_inputs.push(s.input_index);
+                }
+            }
+        }
+        model_timing.timeout_inputs.sort_unstable();
         Self {
+            model_timing,
+            implementation,
             vendor,
             model,
             runs,
@@ -312,6 +579,7 @@ impl Model {
             first_pass,
             repaired: verified - first_pass,
             behavior_verified: samples.iter().filter(|s| s.behavior_verified).count(),
+            delivery_verified: samples.iter().filter(|s| s.delivery_verified).count(),
             review_required: samples.iter().filter(|s| s.review_required).count(),
             pass_rate: verified as f64 / runs as f64,
             median_ms: elapsed[(runs - 1) / 2],
@@ -329,7 +597,31 @@ impl Model {
 
 /// Analyze local schema-v1 results. Unsupported or conflicting samples fail
 /// the entire import rather than silently shrinking a denominator.
+#[derive(Debug, Serialize)]
+pub struct Repetition {
+    pub vendor: String,
+    pub model: String,
+    pub case: String,
+    pub runs: usize,
+    pub passed: usize,
+    pub outcome: &'static str,
+    pub failed_inputs: Vec<usize>,
+}
+
 pub fn evaluate(root: &Path, inputs: &[(String, PathBuf)]) -> Result<Report> {
+    evaluate_repeated(root, inputs, 2)
+}
+
+/// Compare the supplied outcomes only. This never schedules another run.
+pub fn evaluate_repeated(
+    root: &Path,
+    inputs: &[(String, PathBuf)],
+    minimum_runs: usize,
+) -> Result<Report> {
+    ensure!(
+        (2..=128).contains(&minimum_runs),
+        "expected 2–128 repetitions"
+    );
     ensure!(
         (1..=128).contains(&inputs.len()),
         "expected 1–128 result files"
@@ -367,10 +659,9 @@ pub fn evaluate(root: &Path, inputs: &[(String, PathBuf)]) -> Result<Report> {
         let v = terminal(&bytes).with_context(|| format!("invalid input {}", i + 1))?;
         ensure!(ids.insert(label(&v["task_id"])?), "duplicate task ID");
         let key = (label(&v["vendor"])?, label(&v["model"])?);
-        groups
-            .entry(key)
-            .or_default()
-            .push(sample(case, &v).with_context(|| format!("invalid sample {}", i + 1))?);
+        let mut row = sample(case, &v).with_context(|| format!("invalid sample {}", i + 1))?;
+        row.input_index = i + 1;
+        groups.entry(key).or_default().push(row);
     }
     let models = groups
         .into_iter()
@@ -401,11 +692,54 @@ pub fn evaluate(root: &Path, inputs: &[(String, PathBuf)]) -> Result<Report> {
         && models
             .iter()
             .all(|m| m.behavior_verified == m.runs && m.review_required == 0);
+    let mut repetitions = Vec::new();
+    for model in &models {
+        for rows in model.samples.chunk_by(|a, b| a.case == b.case) {
+            let failed_inputs = rows
+                .iter()
+                .filter(|s| !s.behavior_verified || s.review_required)
+                .map(|s| s.input_index)
+                .collect::<Vec<_>>();
+            let case = &rows[0].case;
+            let passed = rows.len() - failed_inputs.len();
+            let outcome = if mismatches.contains(case) {
+                "incomparable"
+            } else if rows.len() < minimum_runs {
+                "insufficient"
+            } else if passed == rows.len() {
+                "passed"
+            } else if passed == 0 {
+                "failed"
+            } else {
+                "mixed"
+            };
+            repetitions.push(Repetition {
+                vendor: model.vendor.clone(),
+                model: model.model.clone(),
+                case: case.clone(),
+                runs: rows.len(),
+                passed,
+                outcome,
+                failed_inputs,
+            });
+        }
+    }
     Ok(Report {
+        minimum_runs,
+        meets_repeat_gate: meets_behavior_gate
+            && repetitions.iter().all(|p| p.runs >= minimum_runs),
+        repetitions,
         schema_version: 1,
+        history: None,
         comparable,
         incomparable_cases: mismatches.into_iter().collect(),
         meets_behavior_gate,
+        meets_first_pass_gate: meets_behavior_gate
+            && models
+                .iter()
+                .all(|m| m.implementation.clean_first_pass == m.runs),
+        meets_delivery_gate: meets_behavior_gate
+            && models.iter().all(|m| m.delivery_verified == m.runs),
         models,
     })
 }
@@ -427,6 +761,58 @@ mod tests {
             "changes":[{"path":"PRIVATE-PATH","conflict":false}],
             "usage":{"total_tokens":133,"estimated":true},
             "verification":check,"verification_history":[check]})
+    }
+
+    #[test]
+    fn timing_evidence_is_optional_and_rejects_inconsistent_totals() {
+        let mut v = evidence("timed", "m", 1500);
+        assert!(sample("test", &v).unwrap().model_timing.is_none());
+        let t = baiji_agent::runtime::ModelTiming {
+            attempts: 1,
+            wait_ms: 1200,
+            first_ms: 200,
+            reasoning_ms: 999,
+            max_gap_ms: 500,
+            ..Default::default()
+        };
+        v["usage"]["model_timing"] = json!(t);
+        assert_eq!(
+            sample("test", &v).unwrap().model_timing.unwrap().first_ms,
+            200
+        );
+        for (key, bad) in [
+            ("reasoning_ms", json!(1500)),
+            ("timeouts", json!(1)),
+            ("secret", json!("private")),
+        ] {
+            let mut edited = v.clone();
+            edited["usage"]["model_timing"][key] = bad;
+            assert!(sample("test", &edited).is_err());
+        }
+    }
+
+    #[test]
+    fn first_implementation_requires_a_real_diff_and_consistent_edits() {
+        let mut v = evidence("1", "m", 12);
+        assert!(sample("case", &v).unwrap().clean_first_pass.is_none());
+        v["tool_count"] = json!(1);
+        v["failed_tools"] = json!(0);
+        v["tools"] = json!([{"name":"edit","status":"success"}]);
+        v["tools_truncated"] = json!(false);
+        v["usage"]["coding"] = json!(baiji_agent::CodingStats {
+            successful_edits: 1,
+            ..Default::default()
+        });
+        assert_eq!(sample("case", &v).unwrap().clean_first_pass, Some(false));
+        v["changes"][0]["added"] = json!(1);
+        assert_eq!(sample("case", &v).unwrap().clean_first_pass, Some(true));
+        v["tools"][0]["name"] = json!("read");
+        assert!(sample("case", &v).is_err());
+        v["tools_truncated"] = json!(true);
+        v["tool_count"] = json!(2);
+        assert_eq!(sample("case", &v).unwrap().clean_first_pass, Some(true));
+        v["usage"]["coding"]["edit_failures"]["detail"] = json!("untrusted");
+        assert!(sample("case", &v).is_err());
     }
 
     #[test]
@@ -467,7 +853,14 @@ mod tests {
             inputs.push(("capacity".to_owned(), PathBuf::from(name)));
         }
         let report = evaluate(root.path(), &inputs).unwrap();
-        assert!(report.meets_behavior_gate);
+        assert!(report.meets_behavior_gate && report.meets_repeat_gate);
+        assert_eq!(report.repetitions.len(), 2);
+        assert!(
+            !evaluate_repeated(root.path(), &inputs, 3)
+                .unwrap()
+                .meets_repeat_gate
+        );
+        assert!(evaluate_repeated(root.path(), &inputs, 1).is_err());
         let a = &report.models[0];
         assert_eq!(
             (a.runs, a.first_pass, a.median_ms, a.p95_ms, a.total_tokens),
