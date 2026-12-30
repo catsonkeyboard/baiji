@@ -440,12 +440,19 @@ impl ChatStreamState {
             }
 
             if let Some(fragments) = delta.tool_calls {
+                let mut progressed = false;
                 for fragment in fragments {
-                    if let Err(reason) = self.absorb(fragment) {
-                        self.finished = true;
-                        self.tools.clear();
-                        return vec![StreamChunk::Error(reason.into())];
+                    match self.absorb(fragment) {
+                        Ok(changed) => progressed |= changed,
+                        Err(reason) => {
+                            self.finished = true;
+                            self.tools.clear();
+                            return vec![StreamChunk::Error(reason.into())];
+                        }
                     }
+                }
+                if progressed {
+                    out.push(StreamChunk::ToolInputProgress);
                 }
             }
         }
@@ -491,7 +498,7 @@ impl ChatStreamState {
         out
     }
 
-    fn absorb(&mut self, fragment: StreamToolCallFragment) -> Result<(), &'static str> {
+    fn absorb(&mut self, fragment: StreamToolCallFragment) -> Result<bool, &'static str> {
         let id = fragment.id.filter(|id| !id.is_empty());
         let by_id = id.as_ref().and_then(|id| {
             self.tools
@@ -521,6 +528,7 @@ impl ChatStreamState {
             },
         };
         let tool = self.tools.entry(index).or_default();
+        let before = (tool.id.len(), tool.name.len(), tool.arguments.len());
         if let Some(id) = id {
             if !tool.id.is_empty() && tool.id != id {
                 return Err("conflicting tool call id");
@@ -538,7 +546,7 @@ impl ChatStreamState {
                 tool.arguments.push_str(&args);
             }
         }
-        Ok(())
+        Ok(before != (tool.id.len(), tool.name.len(), tool.arguments.len()))
     }
 }
 
@@ -778,7 +786,7 @@ mod tests {
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"ls"}}]}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"id":"first","function":{"arguments":"{}"}}]}}]}"#,
         ] {
-            assert!(state.process_data(data).is_empty());
+            assert_eq!(state.process_data(data), [StreamChunk::ToolInputProgress]);
         }
         assert_eq!(state.tools.len(), 2);
         let out = state.process_end();
@@ -819,10 +827,8 @@ mod tests {
         let chunks = state.process_data(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":\"foo\"}"}}]}}]}"#,
         );
-        assert!(
-            chunks.is_empty(),
-            "buffered tool call must not emit mid-stream"
-        );
+        assert_eq!(chunks, [StreamChunk::ToolInputProgress]);
+        assert!(state.process_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]}}]}"#).is_empty());
 
         // [DONE] 触发一次性下发，arguments 是完整 JSON 字符串
         let chunks = state.process_data("[DONE]");

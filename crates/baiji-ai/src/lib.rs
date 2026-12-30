@@ -7,6 +7,7 @@
 //! - 模型列表自动发现
 
 pub mod anthropic;
+pub mod chatgpt;
 pub mod error;
 pub mod image;
 pub mod models;

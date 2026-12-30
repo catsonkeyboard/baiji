@@ -11,6 +11,8 @@ use std::sync::Arc;
 /// 接口协议
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
+    /// Local Codex CLI using an authenticated ChatGPT subscription.
+    ChatGPT,
     /// Anthropic Messages API（/v1/messages）
     Anthropic,
     /// OpenAI 兼容 Chat Completions（/v1/chat/completions）
@@ -32,6 +34,7 @@ impl Protocol {
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::ChatGPT => "chatgpt",
             Self::Anthropic => "anthropic",
             Self::OpenAIChat => "chat",
             Self::OpenAIResponses => "responses",
@@ -202,6 +205,15 @@ pub fn build_provider(config: ProviderConfig) -> Result<Arc<dyn Provider>> {
 pub fn build_named_provider(config: ProviderConfig, vendor: &str) -> Result<Arc<dyn Provider>> {
     let vendor = (!vendor.is_empty()).then(|| vendor.to_owned());
     match config.protocol {
+        Protocol::ChatGPT => {
+            anyhow::ensure!(
+                vendor.as_deref().is_none_or(|s| s == "chatgpt")
+                    && config.api_key.is_empty()
+                    && config.base_url == crate::chatgpt::ORIGIN,
+                "ChatGPT requires the local Codex login"
+            );
+            Ok(Arc::new(crate::chatgpt::Subscription::new(config.model)?))
+        }
         Protocol::Anthropic => {
             let mut provider =
                 AnthropicProvider::new(config.base_url, config.api_key, config.model);

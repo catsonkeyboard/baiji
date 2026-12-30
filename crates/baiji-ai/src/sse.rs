@@ -316,6 +316,10 @@ mod tests {
             ))]))
             .chain(bytes("data: [DONE]\n\n"));
         let mut output = decode(truncated, chat());
+        assert_eq!(
+            output.next().await.unwrap().unwrap(),
+            StreamChunk::ToolInputProgress
+        );
         let err = output.next().await.unwrap().unwrap_err();
         assert!(
             err.chain()
@@ -330,6 +334,7 @@ mod tests {
         assert!(matches!(
             clean.as_slice(),
             [
+                StreamChunk::ToolInputProgress,
                 StreamChunk::ToolCallStart { .. },
                 StreamChunk::ToolCallArguments { .. },
                 StreamChunk::Done

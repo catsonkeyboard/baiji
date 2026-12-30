@@ -49,6 +49,10 @@ const MAX_PAGES: usize = 20;
 
 /// 拉取模型列表（Anthropic 协议自动翻页）
 pub async fn list_models(config: &ProviderConfig) -> Result<Vec<ModelInfo>> {
+    anyhow::ensure!(
+        config.protocol != Protocol::ChatGPT,
+        "ChatGPT uses a configured Codex model, no HTTP model discovery"
+    );
     let client = reqwest::Client::builder()
         .timeout(TIMEOUT)
         .redirect(crate::error::provider_redirects())

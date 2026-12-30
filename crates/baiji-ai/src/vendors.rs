@@ -53,6 +53,10 @@ pub struct VendorPreset {
 }
 
 impl VendorPreset {
+    pub fn subscription(&self) -> bool {
+        self.protocol == Protocol::ChatGPT
+    }
+
     /// 全部可选端点名（"api" = 默认按量付费端点）
     pub fn endpoint_names(&self) -> Vec<&'static str> {
         let mut names = vec!["api"];
@@ -300,6 +304,18 @@ static VENDORS: &[VendorPreset] = &[
         model_hints: &["grok-code", "grok-4", "grok"],
         aliases: &["grok"],
     },
+    VendorPreset {
+        id: "chatgpt",
+        display_name: "ChatGPT (Codex)",
+        protocol: Protocol::ChatGPT,
+        base_url: crate::chatgpt::ORIGIN,
+        api_key_env: "",
+        default_model: Some(crate::chatgpt::DEFAULT_MODEL),
+        model_discovery: false,
+        variants: &[],
+        model_hints: &[],
+        aliases: &["codex", "openai-codex"],
+    },
 ];
 
 /// 全部厂商预设
@@ -349,7 +365,16 @@ pub fn resolve_model_route(
         }
     });
     let mut config = resolve_vendor(vendor, endpoint, base_url, protocol)?;
-    config.model = model.to_owned();
+    if vendor.subscription() {
+        config.model = if model.is_empty() {
+            crate::chatgpt::DEFAULT_MODEL.to_owned()
+        } else {
+            model.to_owned()
+        };
+        crate::chatgpt::validate_model(&config.model)?;
+    } else {
+        config.model = model.to_owned();
+    }
     Ok(config)
 }
 
@@ -361,6 +386,14 @@ pub fn resolve_vendor(
     base_url_override: Option<&str>,
     protocol_override: Option<&str>,
 ) -> anyhow::Result<crate::provider::ProviderConfig> {
+    if preset.subscription() {
+        anyhow::ensure!(
+            base_url_override.is_none()
+                && protocol_override.is_none()
+                && endpoint.is_none_or(|v| v.is_empty() || v == "api"),
+            "ChatGPT uses Codex login only. Remove endpoint, base_url and protocol overrides."
+        );
+    }
     let (mut protocol, mut base_url) = (preset.protocol, preset.base_url);
     if let Some(name) = endpoint.filter(|n| !n.is_empty() && *n != "api") {
         let variant = preset.find_endpoint(name).ok_or_else(|| {
@@ -412,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_vendor_registry_completeness() {
-        assert_eq!(all_vendors().len(), 12);
+        assert_eq!(all_vendors().len(), 13);
         // id 唯一
         let mut ids: Vec<_> = all_vendors().iter().map(|v| v.id).collect();
         ids.sort();
@@ -420,8 +453,17 @@ mod tests {
         assert_eq!(ids.len(), all_vendors().len());
         // 所有厂商都有接入要素
         for v in all_vendors() {
-            assert!(v.base_url.starts_with("https://"), "{} base_url", v.id);
-            assert!(!v.api_key_env.is_empty(), "{} api_key_env", v.id);
+            assert!(
+                v.subscription() || v.base_url.starts_with("https://"),
+                "{} base_url",
+                v.id
+            );
+            assert_eq!(
+                v.api_key_env.is_empty(),
+                v.subscription(),
+                "{} api_key_env",
+                v.id
+            );
         }
     }
 

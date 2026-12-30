@@ -355,6 +355,8 @@ mod tests {
             chunks,
             vec![
                 StreamChunk::Content("Hi".to_string()),
+                StreamChunk::ToolInputProgress,
+                StreamChunk::ToolInputProgress,
                 StreamChunk::ToolCallStart {
                     id: "call_a".to_string(),
                     name: "grep".to_string(),

@@ -392,6 +392,10 @@ impl StopReason {
 pub enum StreamChunk {
     /// 内容增量
     Content(String),
+    /// A buffered call gained data. Never execute, render or persist this signal.
+    ToolInputProgress,
+    /// Activity from a provider that buffers its response until validation.
+    ModelProgress,
     /// 工具调用开始
     ToolCallStart { id: String, name: String },
     /// 工具调用参数增量

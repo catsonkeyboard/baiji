@@ -224,6 +224,7 @@ impl AgentRuntime {
                                 events.emit(AgentEvent::TextDelta { text: t }).await;
                             }
                         }
+                        Some(Ok(StreamChunk::ToolInputProgress | StreamChunk::ModelProgress)) => {},
                         Some(Ok(StreamChunk::ToolCallStart { id, name })) => {
                             pending.start(id, name)?;
                         }
