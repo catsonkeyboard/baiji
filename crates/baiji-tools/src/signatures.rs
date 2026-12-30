@@ -84,7 +84,7 @@ pub(crate) struct Use {
     pub qualifier: Option<String>,
 }
 
-pub(crate) fn analyze(content: &str, lang: Lang, collect: bool) -> (Vec<Symbol>, Vec<Use>) {
+fn parse_tree(content: &str, lang: Lang) -> Option<tree_sitter::Tree> {
     let mut parser = tree_sitter::Parser::new();
     let language: tree_sitter::Language = match lang {
         Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
@@ -95,10 +95,37 @@ pub(crate) fn analyze(content: &str, lang: Lang, collect: bool) -> (Vec<Symbol>,
         Lang::Go => tree_sitter_go::LANGUAGE.into(),
         Lang::Java => tree_sitter_java::LANGUAGE.into(),
     };
-    if parser.set_language(&language).is_err() {
-        return (regex_outline(content), vec![]);
+    parser.set_language(&language).ok()?;
+    parser.parse(content, None)
+}
+
+/// Return error count and first line, counting recovery nodes rather than
+/// every ancestor marked with has_error(). No source leaves this worker.
+pub(crate) fn syntax_errors(content: &str, lang: Lang) -> Option<(usize, usize)> {
+    let tree = parse_tree(content, lang)?;
+    let mut cursor = tree.walk();
+    let mut errors = 0;
+    let mut line = 0;
+    loop {
+        let n = cursor.node();
+        if n.is_missing() || n.is_error() {
+            if errors == 0 {
+                line = n.start_position().row + 1;
+            }
+            errors += 1;
+        } else if n.has_error() && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some((errors, line));
+            }
+        }
     }
-    let Some(tree) = parser.parse(content, None) else {
+}
+
+pub(crate) fn analyze(content: &str, lang: Lang, collect: bool) -> (Vec<Symbol>, Vec<Use>) {
+    let Some(tree) = parse_tree(content, lang) else {
         return (regex_outline(content), vec![]);
     };
 

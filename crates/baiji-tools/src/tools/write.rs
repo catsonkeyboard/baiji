@@ -25,6 +25,12 @@ impl AgentTool for WriteTool {
         "write"
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        Some(
+            "Create or overwrite a whole file, including parents. Set expected_revision from versioned read or 'absent' for create-only.",
+        )
+    }
+
     fn description(&self) -> &str {
         "Write content to a file, creating it (and parent directories) if needed. \
          Overwrites existing content."
@@ -40,6 +46,14 @@ impl AgentTool for WriteTool {
             },
             "required": ["path", "content"]
         })
+    }
+
+    async fn review_syntax(
+        &self,
+        target: &std::path::Path,
+        change: Arc<baiji_agent::FileChange>,
+    ) -> Result<(), ToolOutput> {
+        super::change::review_syntax(target, change).await
     }
 
     async fn after_file_change(&self, path: &str) -> Option<String> {

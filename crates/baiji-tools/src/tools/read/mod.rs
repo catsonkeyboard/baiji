@@ -416,11 +416,17 @@ impl AgentTool for ReadTool {
         true
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        Some(
+            "Numbered lines (default full, density 0.05–1 keeps informative lines). Offset is 1-based. Use signatures for spans, map for directories, versioned for guarded edits. Batch independent reads. Use expand on ctx: handles.",
+        )
+    }
+
     fn description(&self) -> &str {
         "Read files or directory structure. Modes: 'signatures' (symbol outline with line \
          numbers — best first look), 'map' (compact directory tree), 'full' (numbered lines, \
          default). 'density' (0.05-1.0) keeps the highest-entropy lines in full mode. \
-         Workflow: signatures first, then read the exact line range with offset/limit. \
+         Use 'versioned' with offset/limit to obtain numbered lines and expected_revision for line_range edits. \
          Re-reading an unmodified file with identical arguments returns a short '[unchanged]' \
          stub with a ctx: handle (use expand to view the previous output). \
          Truncated output can be recovered via the expand tool."

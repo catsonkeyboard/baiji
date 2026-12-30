@@ -78,7 +78,7 @@ impl Snapshot {
             if expected.as_str() != Some(current.as_deref().unwrap_or("absent")) {
                 return Err(ToolOutput::err(
                     "[Revision conflict] No change applied. Read the current file with mode=versioned, reconcile external edits and recheck dependent files before retrying.",
-                ));
+                ).with_issue(baiji_agent::EditIssue::Conflict));
             }
         }
         Ok(Self {
@@ -133,10 +133,43 @@ impl Snapshot {
     }
 }
 
+pub(super) async fn review_syntax(
+    target: &Path,
+    change: Arc<FileChange>,
+) -> Result<(), ToolOutput> {
+    use crate::signatures::{Lang, syntax_errors};
+    let Some(lang) = Lang::detect(target) else {
+        return Ok(());
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let (count, line) = syntax_errors(&change.after, lang)?;
+        let prior = if count > 0
+            && let Some(before) = change.before.as_ref()
+        {
+            syntax_errors(before, lang)?.0
+        } else {
+            0
+        };
+        Some((count, prior, line))
+    })
+    .await
+    .ok()
+    .flatten();
+    match result {
+        Some((count, prior, _)) if count <= prior => Ok(()),
+        Some((_, _, line)) => Err(ToolOutput::err(format!(
+            "[Stage review] New syntax errors near line {line}. No write. Re-read the declaration and fix the proposed edit."
+        )).with_issue(baiji_agent::EditIssue::Review)),
+        None => Err(ToolOutput::err(
+            "[Stage review] Could not parse the proposed change. No write.",
+        ).with_issue(baiji_agent::EditIssue::Review)),
+    }
+}
+
 fn conflict() -> ToolOutput {
     ToolOutput::err(
         "[Conflict] File changed during approval. Nothing written. Read it again and request a new approval.",
-    )
+    ).with_issue(baiji_agent::EditIssue::Conflict)
 }
 
 pub(super) async fn recheck(
@@ -204,6 +237,51 @@ mod tests {
     use crate::tools::{EditTool, WriteTool};
     use baiji_agent::{AgentTool, ToolStatus};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn staged_syntax_checks_use_the_target_language_and_ignore_existing_defects() {
+        for (name, bad, good) in [
+            ("a.rs", "fn demo( {", "fn demo() {}"),
+            (
+                "a.py",
+                "def run(x:\n    return x",
+                "def run(x):\n    return x",
+            ),
+            ("a.ts", "function f(x: ) {", "function f(x: number) {}"),
+            ("a.js", "function foo( {", "function foo(){}"),
+            ("a.java", "class Demo { int a( {", "class Demo {}"),
+            (
+                "a.go",
+                "package example\nfunc f( {",
+                "package example\nfunc f() {}\n",
+            ),
+        ] {
+            let check = |before: Option<&str>, after: &str| {
+                Arc::new(FileChange {
+                    path: name.to_owned(),
+                    before: before.map(str::to_owned),
+                    after: after.to_owned(),
+                    replacements: None,
+                })
+            };
+            assert!(
+                review_syntax(Path::new(name), check(Some(good), bad))
+                    .await
+                    .is_err(),
+                "{name}"
+            );
+            assert!(
+                review_syntax(Path::new(name), check(Some(bad), good))
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                review_syntax(Path::new(name), check(Some(bad), bad))
+                    .await
+                    .is_ok()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn guarded_changes_bind_the_full_fresh_file_and_target_even_without_a_journal() {

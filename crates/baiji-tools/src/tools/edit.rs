@@ -3,13 +3,14 @@
 //! - 单次形式：`old_string` / `new_string`（+ `replace_all`）
 //! - 批量形式：`edits: [{old_string, new_string, replace_all?}, …]`——同一文件的多处修改，
 //!   按序作用于演进中的内容，**全有或全无**（任一条失败则不写盘，错误指明失败条目与原因）
+//! - `line_range`：以 mode=versioned 读取的版本为前提，替换连续完整行。
 //! - 匹配失败给出诊断提示（行尾空白 / 缩进 / 近似行），绝不静默套用模糊匹配
 //! - 成功后附带结果片段（每处改动 ±3 行，行号与 read mode=full 一致），省去一次重读
 
 use anyhow::Result;
 use async_trait::async_trait;
 use baiji_agent::{
-    AgentTool, PreparedFileChange, ToolOutput,
+    AgentTool, EditIssue, PreparedFileChange, ToolOutput,
     tool::{BatchEditor, StagedEdit},
 };
 use serde_json::Value;
@@ -17,6 +18,11 @@ use std::sync::Arc;
 use tokio::fs;
 
 use crate::env::ExecutionEnv;
+mod lines;
+
+fn invalid(message: impl Into<String>) -> ToolOutput {
+    ToolOutput::err(message).with_issue(EditIssue::Arguments)
+}
 
 /// 结果片段：改动处上下各保留的行数
 const SNIPPET_CONTEXT: usize = 3;
@@ -45,23 +51,32 @@ impl EditTool {
         args: &Value,
         before_approval: bool,
     ) -> Result<(std::path::PathBuf, PreparedFileChange), ToolOutput> {
-        let (ops, batch) = parse_ops(args).map_err(ToolOutput::err)?;
+        let range = args.get("line_range").is_some();
+        if range
+            && !args["expected_revision"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("r1_"))
+        {
+            return Err(invalid(
+                "[Error] line_range requires expected_revision from read mode=versioned.",
+            ));
+        }
         let snapshot = super::change::Snapshot::read(&self.env, args).await?;
         let original = snapshot
             .before
             .as_deref()
             .ok_or_else(|| ToolOutput::err("[Error] File to edit does not exist"))?;
         let display = snapshot.target.display().to_string();
-        // 审批前的匹配诊断不回传原文片段。
-        let applied = apply_ops(original, &ops, &display, batch).map_err(|detail| {
-            if !before_approval {
-                return ToolOutput::err(detail);
-            }
-            ToolOutput::err(
-                "[Error] Cannot apply the complete edit. Read the file and check the replacements.",
+        let (applied, count) = if range {
+            (lines::replace(original, args)?, None)
+        } else {
+            let (ops, batch) = parse_ops(args).map_err(invalid)?;
+            (
+                apply_ops(original, &ops, &display, batch, before_approval)?,
+                batch.then_some(ops.len()),
             )
-        })?;
-        let message = edit_message(&display, &applied, batch.then_some(ops.len()));
+        };
+        let message = edit_message(&display, &applied, count);
         let target = snapshot.target.clone();
         let change = snapshot
             .prepare(applied.content, Some(applied.replaced), message)?
@@ -107,8 +122,14 @@ impl AgentTool for EditTool {
         "edit"
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        Some(
+            "Use one unique exact old_string/new_string pair, ordered atomic edits, or inclusive 1-based line_range with versioned expected_revision (one string per line, no newlines, [] deletes). replace_all defaults false. Batch consecutive edits to distinct files for preflight. Check returned snippets before retrying.",
+        )
+    }
+
     fn description(&self) -> &str {
-        "Edit a file by replacing exact strings. Pass either old_string/new_string (one change) \
+        "Edit a file. For long or ambiguous blocks, use line_range with expected_revision. For exact strings pass either old_string/new_string (one change) \
          or edits (an array of {old_string, new_string, replace_all?} for several changes to the \
          same file, applied in order; all succeed or nothing is written). Each old_string must \
          match exactly once (include surrounding context to disambiguate), or set replace_all=true. \
@@ -125,6 +146,12 @@ impl AgentTool for EditTool {
             "properties": {
                 "expected_revision": {"type":"string","description":"Only modify the exact file version returned by read mode=versioned."},
                 "path": {"type": "string", "description": "File path to edit"},
+                "line_range": {
+                    "type":"object","additionalProperties":false,
+                    "description":"Instead of string edits, replace inclusive whole lines from read mode=versioned. Requires expected_revision. Preserve indentation. One string per line without newline characters, [] deletes.",
+                    "properties":{"start":{"type":"integer","minimum":1},"end":{"type":"integer","minimum":1},"lines":{"type":"array","items":{"type":"string"}}},
+                    "required":["start","end","lines"]
+                },
                 "old_string": {"type": "string", "description": "Exact text to replace (single-change form; omit when using edits)"},
                 "new_string": {"type": "string", "description": "Replacement text (single-change form)"},
                 "replace_all": {"type": "boolean", "description": "Replace every occurrence (single-change form, default false)"},
@@ -147,6 +174,14 @@ impl AgentTool for EditTool {
         })
     }
 
+    async fn review_syntax(
+        &self,
+        target: &std::path::Path,
+        change: Arc<baiji_agent::FileChange>,
+    ) -> Result<(), ToolOutput> {
+        super::change::review_syntax(target, change).await
+    }
+
     async fn after_file_change(&self, path: &str) -> Option<String> {
         let feedback = self.env.lsp.as_ref()?.after_edit(path).await?;
         Some(self.env.truncate_output(&feedback))
@@ -167,18 +202,21 @@ impl AgentTool for EditTool {
 
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
         // Auto-approved calls also need an exact before-image when tracking.
-        if self.env.tracking_changes() || args.get("expected_revision").is_some() {
+        if self.env.tracking_changes()
+            || args.get("expected_revision").is_some()
+            || args.get("line_range").is_some()
+        {
             match self.snapshot_edit(&args, false).await {
                 Ok((_, prepared)) => return Ok(prepared.apply.await),
                 Err(error) => return Ok(error),
             }
         }
         let Some(path) = args["path"].as_str() else {
-            return Ok(ToolOutput::err("[Error] missing required argument 'path'"));
+            return Ok(invalid("[Error] missing required argument 'path'"));
         };
         let (ops, batch) = match parse_ops(&args) {
             Ok(parsed) => parsed,
-            Err(message) => return Ok(ToolOutput::err(message)),
+            Err(message) => return Ok(invalid(message)),
         };
 
         let resolved = match self.env.resolve_path(path) {
@@ -197,9 +235,9 @@ impl AgentTool for EditTool {
         };
 
         let display = resolved.display().to_string();
-        let applied = match apply_ops(&content, &ops, &display, batch) {
+        let applied = match apply_ops(&content, &ops, &display, batch, false) {
             Ok(applied) => applied,
-            Err(message) => return Ok(ToolOutput::err(message)),
+            Err(error) => return Ok(error),
         };
 
         if let Err(e) = crate::env::atomic_write(&resolved, applied.content.as_bytes()).await {
@@ -259,6 +297,9 @@ fn parse_ops(args: &Value) -> std::result::Result<(Vec<EditOp>, bool), String> {
         }
         let mut ops = Vec::with_capacity(list.len());
         for (i, entry) in list.iter().enumerate() {
+            if entry.get("line_range").is_some() {
+                return Err("[Error] line_range must be a standalone edit".into());
+            }
             let (Some(old), Some(new)) =
                 (entry["old_string"].as_str(), entry["new_string"].as_str())
             else {
@@ -301,7 +342,8 @@ fn apply_ops(
     ops: &[EditOp],
     display: &str,
     batch: bool,
-) -> std::result::Result<Applied, String> {
+    before_approval: bool,
+) -> std::result::Result<Applied, ToolOutput> {
     let mut content = original.to_string();
     let mut regions: Vec<(usize, usize)> = Vec::new();
     let mut replaced = 0;
@@ -314,12 +356,35 @@ fn apply_ops(
     };
 
     for (i, op) in ops.iter().enumerate() {
-        match locate(&content, op, &location) {
+        match locate(&content, op, &location, before_approval) {
             Ok((old, new, positions)) => {
                 replaced += positions.len();
                 content = replace_at(&content, &positions, old.len(), &new, &mut regions);
             }
-            Err(reason) => failures.push((i, reason)),
+            Err((issue, reason)) => {
+                if before_approval {
+                    // No source, path, matching line numbers or near-miss hints before approval.
+                    let advice = match issue {
+                        EditIssue::NotFound => {
+                            "No exact match. Read the affected lines with mode=versioned and use line_range or copy the exact text without line numbers."
+                        }
+                        EditIssue::Ambiguous => {
+                            "Ambiguous match. Add unique context or use line_range with a fresh expected_revision."
+                        }
+                        _ => "Use a nonempty old_string and a different new_string.",
+                    };
+                    let entry = if batch {
+                        format!(" edits[{i}]:")
+                    } else {
+                        String::new()
+                    };
+                    return Err(ToolOutput::err(format!(
+                        "[Error]{entry} {advice} No changes applied."
+                    ))
+                    .with_issue(issue));
+                }
+                failures.push((i, reason, issue))
+            }
         }
     }
 
@@ -330,39 +395,46 @@ fn apply_ops(
             regions,
         });
     }
+    let issue = failures[0].2;
     if !batch {
-        return Err(format!("[Error] {}", failures.remove(0).1));
+        return Err(ToolOutput::err(format!("[Error] {}", failures[0].1)).with_issue(issue));
     }
     let mut message = format!(
         "[Error] No changes written to '{display}': {} of {} edits failed:",
         failures.len(),
         ops.len()
     );
-    for (i, reason) in &failures {
+    for (i, reason, _) in &failures {
         message.push_str(&format!("\nedits[{i}]: {reason}"));
     }
     message.push_str(
         "\n(Edits apply in order: each entry is matched against the content produced by the \
          entries before it. Fix the failing entries and resend the whole call.)",
     );
-    Err(message)
+    Err(ToolOutput::err(message).with_issue(issue))
 }
 
 /// 单条替换的校验与定位：返回实际使用的 (old, new)（CRLF 适配后）与全部匹配位置
 /// （非 replace_all 时恰好一个）。Err 为不带 `[Error]` 前缀的原因；
 /// `location` 是拼进原因里的 ` in '<path>'`（批量形式为空）。
+type Located = (String, String, Vec<usize>);
 fn locate(
     content: &str,
     op: &EditOp,
     location: &str,
-) -> std::result::Result<(String, String, Vec<usize>), String> {
+    before_approval: bool,
+) -> std::result::Result<Located, (EditIssue, String)> {
     if op.old.is_empty() {
-        return Err(
+        return Err((
+            EditIssue::Arguments,
             "old_string must not be empty (use the write tool to create a file)".to_string(),
-        );
+        ));
     }
     if op.old == op.new {
-        return Err("old_string and new_string are identical; nothing to change".to_string());
+        return Err((
+            EditIssue::Arguments,
+            "old_string and new_string are identical; nothing to change".to_string(),
+        ));
     }
 
     // CRLF 文件：read 工具按行展示时已去掉 \r，模型给出的多行 old_string 只含 \n。
@@ -389,15 +461,18 @@ fn locate(
             let mut reason = format!(
                 "old_string not found{location}. Verify the exact text (including whitespace)."
             );
-            if let Some(hint) = mismatch_hint(content, &op.old) {
+            if !before_approval && let Some(hint) = mismatch_hint(content, &op.old) {
                 reason.push_str("\nHint: ");
                 reason.push_str(&hint);
             }
-            Err(reason)
+            Err((EditIssue::NotFound, reason))
         }
-        n if n > 1 && !op.replace_all => Err(format!(
-            "old_string matches {n} locations{location}. Add surrounding context to make it \
+        n if n > 1 && !op.replace_all => Err((
+            EditIssue::Ambiguous,
+            format!(
+                "old_string matches {n} locations{location}. Add surrounding context to make it \
              unique, or set replace_all=true."
+            ),
         )),
         _ if op.replace_all => Ok((old, new, positions)),
         _ => Ok((old, new, positions[..1].to_vec())),
