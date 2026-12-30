@@ -44,6 +44,14 @@ fn parse_todo(args: &str) -> Option<Intervention> {
             let id = id.parse().ok()?;
             (!body.trim().is_empty()).then(|| Intervention::Edit(id, body.trim().into()))
         }
+        "split" => {
+            let (id, children) = rest.split_once(char::is_whitespace)?;
+            let steps = children
+                .split('|')
+                .map(|s| s.trim().to_owned())
+                .collect::<Vec<_>>();
+            Some(Intervention::Split(id.parse().ok()?, steps))
+        }
         "next" => Some(Intervention::Next(rest.parse().ok()?)),
         "done" => Some(Intervention::Done(rest.parse().ok()?)),
         "remove" => Some(Intervention::Remove(rest.parse().ok()?)),
@@ -91,6 +99,46 @@ impl App {
             words.chain_limit,
             self.auto.max_turns
         ));
+        if let Some((phase, elapsed)) = self.session.model_activity() {
+            text.push('\n');
+            text.push_str(&self.strings.lang.model_activity(phase, elapsed.as_secs()));
+        }
+        let usage = self.session.task_usage();
+        let timing = usage.timing;
+        if timing.attempts > 0 {
+            text.push('\n');
+            text.push_str(&crate::i18n::fill(
+                words.model_wait,
+                &[
+                    &timing.wait_ms,
+                    &timing.first_ms,
+                    &timing.reasoning_ms,
+                    &timing.max_gap_ms,
+                ],
+            ));
+        }
+        let effort = self.session.effort();
+        if effort.last_reason.is_some() {
+            text.push('\n');
+            text.push_str(&crate::i18n::fill(
+                words.effort,
+                &[&effort.minimal, &effort.low, &effort.medium, &effort.high],
+            ));
+        }
+        let c = usage.coding;
+        if c.reads > 0 || c.successful_edits > 0 || c.edit_failures.total() > 0 {
+            text.push('\n');
+            text.push_str(&crate::i18n::fill(
+                words.coding_stats,
+                &[
+                    &c.reads,
+                    &c.repeated_reads,
+                    &c.successful_edits,
+                    &c.edit_failures.total(),
+                    &c.read_tokens_saved,
+                ],
+            ));
+        }
         if limits.tokens > 0 {
             text.push_str(&format!("\n{}  {}", words.limit, limits.tokens));
         }
@@ -149,11 +197,25 @@ impl App {
             );
             return;
         };
+        if !matches!(
+            action,
+            Intervention::Pause | Intervention::PauseVerification | Intervention::Stop
+        ) && self.priority_scope().stages_active()
+        {
+            self.control_note(self.strings.lang.stages_locked().into());
+            return;
+        }
         if self.lifecycle.pending.is_some() && action != Intervention::Stop {
             self.control_note(words.waiting.into());
             return;
         }
         let items = self.todos.as_ref().map(|s| s.items()).unwrap_or_default();
+        if matches!(action, Intervention::Split(..))
+            && (self.plan_mode || !self.priority_scope().allows_split())
+        {
+            self.control_note(words.invalid.into());
+            return;
+        }
         if let Intervention::Next(id) = &action
             && !self.priority_scope().can_prioritize(*id)
         {
@@ -184,6 +246,7 @@ impl App {
             Intervention::Add(_)
                 | Intervention::Edit(..)
                 | Intervention::Next(_)
+                | Intervention::Split(..)
                 | Intervention::Done(_)
                 | Intervention::Remove(_)
         );

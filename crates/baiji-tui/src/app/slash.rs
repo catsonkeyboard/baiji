@@ -471,6 +471,39 @@ impl App {
                     "" => self
                         .lines
                         .push(ChatLine::System(self.strings.cmd_spec_usage.to_string())),
+                    "check" => match self.session.review_spec().await {
+                        Ok(report) => {
+                            self.lines
+                                .push(ChatLine::System(self.strings.lang.design_report(
+                                    &report,
+                                    self.session.verification().has_spec_runner(),
+                                )))
+                        }
+                        Err(e) => {
+                            if let Some(questions) =
+                                e.downcast_ref::<baiji_harness::design::PendingQuestions>()
+                            {
+                                self.lines.push(ChatLine::System(
+                                    self.strings.lang.design_questions(&questions.0),
+                                ));
+                            } else {
+                                self.task_error(e);
+                            }
+                        }
+                    },
+                    s if s.starts_with("answer ") => {
+                        let answer = arg.split_once(' ').unwrap().1;
+                        match self.session.clarify_spec(answer).await {
+                            Ok(input) => {
+                                self.auto_turns = 0;
+                                self.spawn_referenced(input, ui_tx.clone(), references);
+                            }
+                            Err(e) => self.task_error(e),
+                        }
+                    }
+                    "answer" | "design" | "stages" => self
+                        .lines
+                        .push(ChatLine::System(self.strings.cmd_spec_usage.into())),
                     "approve" if self.plan_mode => self
                         .lines
                         .push(ChatLine::System(self.strings.cmd_spec_read_only.into())),
@@ -511,6 +544,11 @@ impl App {
                                 self.strings.cmd_spec_show_tpl,
                                 &[&head],
                             )));
+                            if content.lines().nth(60).is_some() {
+                                self.lines.push(ChatLine::System(
+                                    self.strings.lang.spec_truncated().into(),
+                                ));
+                            }
                         }
                         None => self
                             .lines
@@ -535,27 +573,43 @@ impl App {
                     _ if self.plan_mode => self
                         .lines
                         .push(ChatLine::System(self.strings.cmd_spec_read_only.into())),
-                    _ => match self.session.draft_spec(arg).await {
-                        Ok(slug) => {
-                            let description = arg;
-                            self.lines
-                                .push(ChatLine::user(format!("/spec {description}")));
-                            self.lines.push(ChatLine::System(crate::i18n::fill(
-                                self.strings.cmd_spec_drafting_tpl,
-                                &[&slug, &slug],
-                            )));
-                            self.auto_turns = 0;
-                            self.spawn_referenced(
-                                format!("Draft the specification for: {description}"),
-                                ui_tx.clone(),
-                                references,
-                            );
+                    _ => {
+                        let stages = arg
+                            .split_once(char::is_whitespace)
+                            .filter(|(cmd, _)| cmd.eq_ignore_ascii_case("stages"))
+                            .map(|(_, s)| s.trim());
+                        let design = arg
+                            .split_once(char::is_whitespace)
+                            .filter(|(cmd, _)| cmd.eq_ignore_ascii_case("design"))
+                            .map(|(_, rest)| rest.trim());
+                        let description = stages.or(design).unwrap_or(arg);
+                        let draft = if stages.is_some() {
+                            self.session.draft_stages(description).await
+                        } else if design.is_some() {
+                            self.session.draft_design(description).await
+                        } else {
+                            self.session.draft_spec(description).await
+                        };
+                        match draft {
+                            Ok(slug) => {
+                                self.lines.push(ChatLine::user(format!("/spec {arg}")));
+                                self.lines.push(ChatLine::System(crate::i18n::fill(
+                                    self.strings.cmd_spec_drafting_tpl,
+                                    &[&slug, &slug],
+                                )));
+                                self.auto_turns = 0;
+                                self.spawn_referenced(
+                                    format!("Draft the specification for: {description}"),
+                                    ui_tx.clone(),
+                                    references,
+                                );
+                            }
+                            Err(e) => self.lines.push(ChatLine::System(crate::i18n::fill(
+                                self.strings.cmd_spec_start_fail_tpl,
+                                &[&e.to_string()],
+                            ))),
                         }
-                        Err(e) => self.lines.push(ChatLine::System(crate::i18n::fill(
-                            self.strings.cmd_spec_start_fail_tpl,
-                            &[&e.to_string()],
-                        ))),
-                    },
+                    }
                 }
             }
             // goal 驱动：<目标> 自主推进（todo + 自动接力直到完成）

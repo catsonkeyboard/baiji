@@ -84,6 +84,9 @@ impl App {
                 check.status.as_str(),
                 check.duration_ms
             ));
+            if let Some(location) = &check.location {
+                self.verification_note(format!("→ {location}"));
+            }
             if !check.detail.is_empty() {
                 self.verification_note(check.detail.clone());
             }
@@ -108,6 +111,26 @@ impl App {
                 report.passed(),
                 report.plan.commands.len()
             ));
+        }
+        if let Some(c) = report.plan.coverage {
+            parts.push(self.strings.lang.rule_coverage(c));
+        }
+        if report.plan.mutant_count() > 0 {
+            parts.push(
+                self.strings
+                    .lang
+                    .mutation_summary(report.mutants_detected(), report.plan.mutant_count()),
+            );
+        }
+        if report.plan.case_count() > 0 {
+            parts.push(
+                self.strings
+                    .lang
+                    .case_counts(report.cases_passed(), report.plan.case_count()),
+            );
+            if report.plan.missing_runner() {
+                parts.push(self.strings.lang.runner_hint().into());
+            }
         }
         if report.plan.behavior_checks() > 0 {
             parts.push(format!(
@@ -185,10 +208,16 @@ impl App {
                     s.off
                 });
                 match self.session.verification_plan(args == "plan") {
-                    Ok(plan) if plan.commands.is_empty() => self.verification_note(s.unverified),
+                    Ok(plan) if plan.commands.is_empty() && plan.coverage.is_none() => {
+                        self.verification_note(s.unverified)
+                    }
                     Ok(plan) => self.verification_note(format!(
-                        "{}\n{}",
+                        "{}{}\n{}",
                         plan.project,
+                        plan.coverage.map_or(String::new(), |c| format!(
+                            " · {}",
+                            self.strings.lang.rule_coverage(c)
+                        )),
                         plan.commands
                             .iter()
                             .enumerate()
@@ -214,6 +243,13 @@ impl App {
             return;
         }
         self.verification.conversation = false;
+        if self
+            .session
+            .task_progress()
+            .is_some_and(|p| p.phase == Some(baiji_harness::SpecPhase::Draft))
+        {
+            return;
+        }
         let count = self
             .session
             .change_history()
@@ -310,6 +346,7 @@ impl App {
         } else {
             None
         };
+        let strategy = report.strategy(previous);
         let request = report.repair_after(self.verification.repairs, limit, previous);
         self.verification.last = Some(report);
         if !manual
@@ -319,6 +356,9 @@ impl App {
             && let Some(request) = request
         {
             self.verification.repairs += 1;
+            if let Some(strategy) = strategy {
+                self.verification_note(self.strings.lang.repair_strategy(strategy));
+            }
             self.verification_note(crate::i18n::fill(
                 self.strings.lang.verification().repair,
                 &[&self.verification.repairs, &limit],

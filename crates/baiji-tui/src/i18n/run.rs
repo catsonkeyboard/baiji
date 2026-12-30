@@ -21,6 +21,22 @@ impl Lang {
         if self == Self::Zh { zh } else { en }
     }
 
+    pub(crate) fn model_activity(
+        self,
+        phase: baiji_agent::runtime::ModelPhase,
+        seconds: u64,
+    ) -> String {
+        use baiji_agent::runtime::ModelPhase::*;
+        let name = match phase {
+            First => self.run_label("Waiting for model output", "等待模型输出"),
+            Reasoning => self.run_label("Receiving reasoning", "接收推理内容"),
+            Text => self.run_label("Receiving text", "接收回答"),
+            ToolInput => self.run_label("Receiving tool arguments", "接收工具参数"),
+            Finish => self.run_label("Finishing response", "等待响应结束"),
+        };
+        format!("{name} · {seconds}s")
+    }
+
     pub(crate) fn running_status(self, turn: u32, tools: u32) -> String {
         match (self, turn) {
             (_, 0) => self.run_label("Preparing…", "准备中…").into(),
@@ -105,10 +121,16 @@ impl Lang {
     }
 
     pub(crate) fn recovery_hint(self, progress: &TaskProgress) -> Option<&'static str> {
-        if !progress.can_continue {
+        if !progress.can_continue && progress.assessment().1 != "answer_questions" {
             return None;
         }
         Some(match progress.assessment().1 {
+            "repair_draft" => self.run_label(
+                "Use /continue to repair the draft, then review it with /spec check.",
+                "用 /continue 修订草稿，再用 /spec check 检查。"),
+            "answer_questions" => self.run_label(
+                "Review questions with /spec check and reply using /spec answer <reply>.",
+                "请用 /spec check 查看问题，再用 /spec answer <回答> 补充需求。"),
             "review_permissions" => self.run_label(
                 "Review the denied operation and /permissions before deciding whether to continue.",
                 "请先检查被拒绝的操作和 /permissions，再决定是否继续。"),

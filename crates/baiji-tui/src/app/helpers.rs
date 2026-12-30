@@ -237,8 +237,8 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "spec",
-        "Spec-driven: /spec <feature> drafts a spec; /spec approve seeds tasks and implements",
-        "Spec 驱动：/spec <特性> 起草规格；/spec approve 生成任务并开始实施",
+        "/spec [design|stages] <feature> · Draft, check, show or approve a spec",
+        "/spec [design|stages] <特性> · 起草规格、检查覆盖、审阅和批准实施",
     ),
     (
         "status",
@@ -263,8 +263,8 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "todo",
-        "Manage tasks with /todo add|edit|next|done|remove",
-        "管理待办 /todo add|edit|next|done|remove",
+        "Manage tasks with /todo add|edit|split|next|done|remove",
+        "管理待办 /todo add|edit|split|next|done|remove",
     ),
     ("todos", "Show the current todo list", "显示当前任务清单"),
     (

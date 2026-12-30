@@ -287,6 +287,7 @@ async fn argument_tab_preserves_draft_and_only_inserts_choices() {
         ("/todo do", "/todo done "),
         ("/todo done ", "/todo done 1 "),
         ("/todo next ", "/todo next 1 "),
+        ("/todo split ", "/todo split 1 "),
         ("/index imp", "/index impact "),
         ("/plan app", "/plan approve "),
         ("/btw --no", "/btw --no-context "),

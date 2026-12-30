@@ -64,6 +64,122 @@ impl Lang {
             Self::En => "Task action failed · {}",
         }
     }
+    pub(crate) fn stages_locked(self) -> &'static str {
+        if self == Self::Zh {
+            "已批准的阶段清单不能直接修改。用 /progress 查看进度，调整范围前先结束当前规格。"
+        } else {
+            "Approved stages are locked. Check /progress and end the spec before changing scope."
+        }
+    }
+    pub(crate) fn rule_coverage(self, c: baiji_app::verification::RuleCoverage) -> String {
+        let label = match (self, c.blocked()) {
+            (Self::Zh, true) => "路径未覆盖，验证受阻",
+            (Self::Zh, false) => "路径规则覆盖",
+            (_, true) => "Uncovered paths block verification",
+            (_, false) => "Path coverage",
+        };
+        format!("{label} {}/{}", c.matched, c.changed)
+    }
+
+    pub(crate) fn repair_strategy(
+        self,
+        strategy: baiji_app::verification::Strategy,
+    ) -> &'static str {
+        use baiji_app::verification::Strategy::*;
+        let (en, zh) = match strategy {
+            Compile => ("Check declarations and callers", "核对声明和调用方"),
+            Boundary => ("Trace inputs and boundary conditions", "追踪输入与边界条件"),
+            Reproduce => ("Isolate the failing assertion", "定位失败断言的最小用例"),
+            Trace => ("Trace the failing value upstream", "向上追踪异常值来源"),
+            Lint => ("Check the reported rule", "核对具体代码规范"),
+            Inspect => ("Inspect check inputs", "检查验证输入"),
+            Reconsider => (
+                "Failure persists · test a different cause",
+                "问题仍在 · 重新检查变更和其他可能原因",
+            ),
+            Regression => (
+                "A passing check regressed · inspect the last change",
+                "已通过的检查出现退化 · 复查最近修改",
+            ),
+        };
+        if self == Self::Zh { zh } else { en }
+    }
+    pub(crate) fn mutation_summary(self, detected: usize, total: usize) -> String {
+        if self == Self::Zh {
+            format!("识别错误实现 {detected}/{total}")
+        } else {
+            format!("Faults detected {detected}/{total}")
+        }
+    }
+    pub(crate) fn design_questions(self, questions: &[String]) -> String {
+        let hint = if self == Self::Zh {
+            "请先确认下列问题，用 /spec answer <回答> 更新草稿。"
+        } else {
+            "Resolve the open questions with /spec answer <reply>."
+        };
+        format!("{hint}\n- {}", questions.join("\n- "))
+    }
+    pub(crate) fn design_report(self, r: &baiji_harness::design::Review, runner: bool) -> String {
+        let mut text = match self {
+            Self::Zh => format!(
+                "规格检查 · {} 条需求 · {} 项任务 · {} 个用例",
+                r.coverage.len(),
+                r.tasks,
+                r.cases
+            ),
+            Self::En => format!(
+                "Spec check · {} requirements · {} tasks · {} cases",
+                r.coverage.len(),
+                r.tasks,
+                r.cases
+            ),
+        };
+        for row in &r.coverage {
+            let counts = if self == Self::Zh {
+                format!("{} 项任务 / {} 个用例", row.tasks, row.cases)
+            } else {
+                format!("{} tasks / {} cases", row.tasks, row.cases)
+            };
+            text.push_str(&format!("\n{}  {counts}", row.id));
+        }
+        for stage in &r.stages {
+            let label = if self == Self::Zh { "阶段" } else { "Stage" };
+            text.push_str(&format!(
+                "\n{label} {} ← [{}] · {}",
+                stage.id,
+                stage.depends_on.join(", "),
+                stage.files.join(", ")
+            ));
+        }
+        if r.structured && !runner {
+            text.push_str(self.runner_hint());
+        }
+        text.push_str(&format!("\nSHA-256  {}", r.digest));
+        text
+    }
+
+    pub(crate) fn spec_truncated(self) -> &'static str {
+        if self == Self::Zh {
+            "仅显示前 60 行。请打开完整规格文件审阅后再批准。"
+        } else {
+            "Showing the first 60 lines. Review the complete file before approval."
+        }
+    }
+    pub(crate) fn runner_hint(self) -> &'static str {
+        if self == Self::Zh {
+            "\n尚未配置 spec_runner，用例未运行。请检查 .baiji/verify.json 并重新打开会话。"
+        } else {
+            "\nCases have no runner. Configure spec_runner in .baiji/verify.json and reopen the session."
+        }
+    }
+    pub(crate) fn case_counts(self, passed: usize, planned: usize) -> String {
+        let label = if self == Self::Zh {
+            "规格用例"
+        } else {
+            "Design cases"
+        };
+        format!("{label} {passed}/{planned}")
+    }
     pub(crate) fn saved_check(self, check: &baiji_harness::VerificationSummary) -> String {
         use baiji_harness::VerificationStatus as V;
         let s = self.verification();
@@ -80,6 +196,12 @@ impl Lang {
             "Last verification"
         };
         let mut line = format!("{prefix} · {label} · {}/{}", check.passed, check.planned);
+        if check.cases_planned > 0 {
+            line.push_str(&format!(
+                " · {}",
+                self.case_counts(check.cases_passed, check.cases_planned)
+            ));
+        }
         if check.behavior_planned > 0 {
             let behavior = if self == Self::Zh {
                 "行为断言"
@@ -107,6 +229,10 @@ impl Lang {
             S::Paused => text("Paused", "已暂停"),
             S::Cancelled => text("Cancelled", "已终止"),
             S::Verifying => text("Verifying", "验证中"),
+            S::AwaitingApproval if task.open_questions > 0 => text(
+                "Needs clarification · /spec check",
+                "待确认需求 · /spec check",
+            ),
             S::AwaitingApproval => text("Awaiting approval", "等待批准"),
             S::Blocked => text("Blocked", "受阻"),
             S::Interrupted => text("Interrupted", "已中断"),
@@ -129,6 +255,25 @@ impl Lang {
             };
             parts.push(format!("Spec  {} · {phase}", short(slug)));
         }
+        if let Some(d) = &task.delivery {
+            parts.push(format!(
+                "{} {}/{} · {} · {} {}/{}",
+                text("Stages", "交付阶段"),
+                d.completed,
+                d.total,
+                d.current.as_deref().unwrap_or(text("Complete", "已完成")),
+                text("Reviewed files", "已审查文件"),
+                d.reviewed_files,
+                d.planned_files
+            ));
+            if !d.ready.is_empty() {
+                parts.push(format!(
+                    "{}  {}",
+                    text("Ready", "可执行"),
+                    d.ready.join(", ")
+                ));
+            }
+        }
         if task.experts {
             parts.push(text("Experts on", "专家模式开启").into());
         }
@@ -142,7 +287,15 @@ impl Lang {
         }
         if let Some(next) = &task.next {
             let id = task.next_id.map(|n| format!(" #{n}")).unwrap_or_default();
-            parts.push(format!("{}{id}  {}", text("Next", "下一项"), short(next)));
+            let parent = task
+                .next_parent_id
+                .map(|n| format!(" · {} #{n}", text("Parent", "父任务")))
+                .unwrap_or_default();
+            parts.push(format!(
+                "{}{id}  {}{parent}",
+                text("Next", "下一项"),
+                short(next)
+            ));
         }
         if let Some(note) = &task.next_note {
             parts.push(format!("{}  {}", text("Note", "备注"), short(note)));
@@ -340,6 +493,9 @@ pub(crate) struct LifecycleStrings {
     pub idle: &'static str,
     pub limit: &'static str,
     pub run_limit: &'static str,
+    pub model_wait: &'static str,
+    pub effort: &'static str,
+    pub coding_stats: &'static str,
     pub chain_limit: &'static str,
     pub waiting: &'static str,
     pub todo_usage: &'static str,
@@ -356,8 +512,11 @@ impl Lang {
                 limit: "Token budget",
                 run_limit: "Run turn limit",
                 chain_limit: "Continuation cap",
+                model_wait: "Model wait {} ms · before first output {} ms · reasoning {} ms · longest gap {} ms",
+                effort: "Reasoning turns · minimal {} · low {} · medium {} · high {}",
+                coding_stats: "Reads {} · repeated {} · edits {} succeeded, {} failed · ~{} tokens omitted",
                 waiting: "Stopping current work… waiting for the checkpoint.",
-                todo_usage: "/todo add <text> · edit <id> <text> · next <id> · done <id> · remove <id>",
+                todo_usage: "/todo add <text> · edit <id> <text> · split <id> step A | step B · next <id> · done <id> · remove <id>",
                 usage: "/progress · /pause · /stop · /todo",
                 invalid: "Task change rejected",
                 retained: "Unsent instructions moved back to the draft.",
@@ -368,8 +527,11 @@ impl Lang {
                 limit: "Token 预算",
                 run_limit: "单次轮次上限",
                 chain_limit: "接力轮次上限",
+                model_wait: "模型等待 {} ms · 首次输出前 {} ms · 推理 {} ms · 最长间隔 {} ms",
+                effort: "推理轮数 · 最小 {} · 低 {} · 中 {} · 高 {}",
+                coding_stats: "读取 {} 次 · 重复 {} 次 · 编辑成功 {} 次，失败 {} 次 · 约省去 {} Token",
                 waiting: "正在停止当前操作，等待进度保存。",
-                todo_usage: "/todo add <内容> · edit <编号> <内容> · next <编号> · done <编号> · remove <编号>",
+                todo_usage: "/todo add <内容> · edit <编号> <内容> · split <编号> 步骤一 | 步骤二 · next <编号> · done <编号> · remove <编号>",
                 usage: "/progress · /pause · /stop · /todo",
                 invalid: "任务调整失败",
                 retained: "未发送的补充指令已放回草稿。",
@@ -990,7 +1152,7 @@ impl Strings {
             cmd_thinking_set_tpl: "thinking set to {} (effective on the next request, saved to config)",
             cmd_thinking_usage: "usage: /thinking <minimal|low|medium|high|off>",
             cmd_config_save_fail_tpl: "✗ failed to save config: {}",
-            cmd_spec_usage: "usage: /spec <feature> | /spec approve | /spec show | /spec list | /spec done | /spec off",
+            cmd_spec_usage: "usage: /spec [design|stages] <feature> | /spec check | /spec answer <reply> | /spec approve | /spec show | /spec list | /spec done | /spec off",
             cmd_spec_approved_tpl: "Spec '{}' approved. Tasks merged with existing progress. Starting implementation.",
             cmd_spec_complete: "These tasks are already complete. Nothing was started.",
             cmd_spec_read_only: "Use /plan off before drafting or approving a spec.",
@@ -1147,7 +1309,7 @@ impl Strings {
             cmd_thinking_set_tpl: "思考级别已设为 {}（下一次请求生效，已写入配置）",
             cmd_thinking_usage: "用法：/thinking <minimal|low|medium|high|off>",
             cmd_config_save_fail_tpl: "✗ 配置保存失败: {}",
-            cmd_spec_usage: "用法：/spec <特性描述> | /spec approve | /spec show | /spec list | /spec done | /spec off",
+            cmd_spec_usage: "用法：/spec [design|stages] <特性描述> | /spec check | /spec answer <回答> | /spec approve | /spec show | /spec list | /spec done | /spec off",
             cmd_spec_approved_tpl: "规格「{}」已批准，待办已合并并保留原有进度，开始实施。",
             cmd_spec_complete: "这些任务已全部完成，未启动实施。",
             cmd_spec_read_only: "请先用 /plan off 退出只读模式，再起草或批准规格。",

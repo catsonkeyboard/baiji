@@ -83,8 +83,17 @@ fn arguments(cmd: &str) -> &'static [&'static str] {
             "diagnostics",
         ],
         "index" => &[
-            "status", "build", "refresh", "rebuild", "overview", "search", "related", "impact",
-            "flow", "task",
+            "status",
+            "build",
+            "refresh",
+            "rebuild",
+            "overview",
+            "search",
+            "related",
+            "impact",
+            "migration",
+            "flow",
+            "task",
         ],
         "memory" => &[
             "list", "search", "add", "edit", "pin", "private", "delete", "pinned", "local",
@@ -103,14 +112,16 @@ fn arguments(cmd: &str) -> &'static [&'static str] {
         "branch" => &["list", "create", "switch"],
         "history" => &["show"],
         "plan" => &["on", "off", "approve"],
-        "spec" => &["show", "list", "approve", "done", "off"],
+        "spec" => &[
+            "show", "list", "design", "stages", "check", "answer", "approve", "done", "off",
+        ],
         "verify" => &[
             "plan", "last", "on", "off", "scope", "affected", "history", "compare", "budget",
         ],
         "thinking" => &["minimal", "low", "medium", "high", "off"],
         "experts" => &["on", "off"],
         "goal" => &["edit", "done", "off"],
-        "todo" => &["add", "edit", "next", "done", "remove"],
+        "todo" => &["add", "edit", "split", "next", "done", "remove"],
         "checkpoint" => &[
             "list",
             "storage",
@@ -616,17 +627,35 @@ impl App {
         } else if cmd == "todo"
             && let Some((verb, tail)) = arg.split_once(' ')
         {
-            if !matches!(verb, "done" | "remove" | "edit" | "next")
+            if !matches!(verb, "done" | "remove" | "edit" | "next" | "split")
                 || tail.trim_start().contains(' ')
             {
                 return false;
             }
             start = cursor - tail.trim_start().len();
             if let Some(todos) = &self.todos {
+                if self.priority_scope().stages_active() {
+                    return true;
+                }
                 let scope = (verb == "next").then(|| self.priority_scope());
-                for todo in todos.items() {
-                    if (matches!(verb, "done" | "next")
-                        && todo.status == baiji_harness::TodoStatus::Done)
+                let items = todos.items();
+                let waiting = items
+                    .iter()
+                    .filter(|t| t.status != baiji_harness::TodoStatus::Done)
+                    .filter_map(|t| t.parent_id)
+                    .collect::<std::collections::HashSet<_>>();
+                let parents = items
+                    .iter()
+                    .filter_map(|t| t.parent_id)
+                    .collect::<std::collections::HashSet<_>>();
+                if verb == "split" && (self.plan_mode || !self.priority_scope().allows_split()) {
+                    return true;
+                }
+                for todo in items {
+                    if (verb == "split" && (todo.parent_id.is_some() || parents.contains(&todo.id)))
+                        || (matches!(verb, "done" | "next" | "split")
+                            && (todo.status == baiji_harness::TodoStatus::Done
+                                || waiting.contains(&todo.id)))
                         || scope.as_ref().is_some_and(|s| !s.can_prioritize(todo.id))
                     {
                         continue;
