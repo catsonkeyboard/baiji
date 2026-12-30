@@ -81,10 +81,12 @@ class Fixture:
                 length = int(re.search(rb"(?im)^content-length:\s*(\d+)", headers)[1])
                 req = json.loads(await reader.readexactly(length))
                 self.last_model = req["model"]
+                self.last_tools = req.get("tools", [])
+                self.last_effort = req.get("reasoning_effort")
                 self.last_messages = req["messages"]
                 last = self.last_messages[-1]
                 if last["role"] == "tool" or last["content"] == "large":
-                    writer.write(self.tool_step(last))
+                    await self.tool_reply(last, writer)
                 else:
                     key = last["content"]
                     self.requests[key].append(time.monotonic())
@@ -96,6 +98,9 @@ class Fixture:
             pass
         finally:
             writer.close()
+
+    async def tool_reply(self, last, writer):
+        writer.write(self.tool_step(last))
 
     async def reply(self, key, reader, writer):
         attempt = len(self.requests[key])

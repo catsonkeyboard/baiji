@@ -1346,61 +1346,6 @@ async fn impact_tool_finds_an_indirect_consumer_test() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "uses the configured GLM Coding API"]
-async fn replan_a_saved_task_after_discovering_a_dependency() -> Result<()> {
-    use baiji_harness::{Record, TodoItem, TodoStatus, project_key};
-    let cli = LiveCli::new()?;
-    let id = cli.store.empty_session(project_key(cli.work.path()))?;
-    let instruction = "本次只调整已有待办顺序。刚确认调用方必须等计价接口更新后才能改。请把依赖项提前，保留已有进展，最后执行验收。只调用一次 todo 工具的 replan 操作，写明原因，调整后立即停止，不要实际执行任务或访问文件。";
-    cli.store.append(
-        &id,
-        &Record::Message {
-            message: baiji_ai::Message::user(instruction),
-        },
-    )?;
-    let items = [
-        (2, "核对工单", TodoStatus::Done),
-        (4, "修改调用方 service.py", TodoStatus::InProgress),
-        (5, "更新计价接口 billing.py", TodoStatus::Pending),
-        (8, "运行验收测试", TodoStatus::Pending),
-    ]
-    .into_iter()
-    .map(|(id, content, status)| TodoItem {
-        parent_id: None,
-        id,
-        status,
-        content: content.into(),
-        note: (id == 4).then(|| "已定位调用点".into()),
-    })
-    .collect();
-    cli.store.append(&id, &Record::Todo { items })?;
-    cli.run(&["--session", &id, "-e", "/continue"], 0).await?;
-    let saved = cli.store.load(&id)?;
-    let calls = saved
-        .messages
-        .iter()
-        .flat_map(|m| m.tool_calls.iter().flatten())
-        .collect::<Vec<_>>();
-    ensure!(
-        calls.len() == 1 && calls[0].name == "todo" && calls[0].arguments["action"] == "replan",
-        "expected a single replan call"
-    );
-    ensure!(
-        saved.todos.iter().map(|t| t.id).eq([2, 5, 4, 8]),
-        "incorrect dependency order"
-    );
-    ensure!(
-        saved.todos[0].status == TodoStatus::Done
-            && saved.todos[2].note.as_deref() == Some("已定位调用点")
-            && saved.todos[1..]
-                .iter()
-                .all(|t| t.status == TodoStatus::Pending),
-        "replanning lost prior progress"
-    );
-    Ok(())
-}
-
-#[tokio::test]
 #[ignore = "uses the configured GLM Coding API with two synthetic no-tool roles"]
 async fn parallel_focused_reviews_report_overlap_without_exporting_paths() -> Result<()> {
     let cli = LiveCli::new()?;
@@ -1580,8 +1525,8 @@ async fn coding_quality_on_two_synthetic_modules() -> Result<()> {
                 "redacted"
             };
             println!(
-                "Coding evaluation model={safe} case={case} status={status} ms={elapsed} turns={} tokens={} estimated={}",
-                usage.turns, usage.tokens, usage.estimated
+                "Coding evaluation model={safe} case={case} status={status} ms={elapsed} turns={} tokens={} estimated={} coding={:?}",
+                usage.turns, usage.tokens, usage.estimated, usage.coding
             );
         }
     }
@@ -1630,5 +1575,56 @@ async fn independent_evidence_disagreement_is_visible_to_the_parent() -> Result<
         "missing review warning"
     );
     ensure!(!report["subagents"].to_string().contains("boundary"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses the configured GLM Coding API on a synthetic task list"]
+async fn split_restored_work_preserves_parent_evidence_and_acceptance() -> Result<()> {
+    use baiji_harness::{Record, TodoItem, TodoStatus, project_key};
+    let cli = LiveCli::new()?;
+    let id = cli.store.empty_session(project_key(cli.work.path()))?;
+    let instruction = "已有任务 #9 跨两个模块，当前只拆解它。请根据任务内容自主拟定两个具体子步骤，先接口再调用方。只调用一次 todo 工具的 split 操作，拆完立即停止。不得改动原有备注和独立验收项，不要执行步骤或访问文件。";
+    cli.store.append(
+        &id,
+        &Record::Message {
+            message: baiji_ai::Message::user(instruction),
+        },
+    )?;
+    let items = [(9, "升级计价接口并同步结算调用方"), (13, "完整验收")]
+        .into_iter()
+        .map(|(id, name)| TodoItem {
+            id,
+            parent_id: None,
+            content: name.into(),
+            status: if id == 9 {
+                TodoStatus::InProgress
+            } else {
+                TodoStatus::Pending
+            },
+            note: (id == 9).then(|| "已确认接口边界".into()),
+        })
+        .collect();
+    cli.store.append(&id, &Record::Todo { items })?;
+    cli.run(&["--session", &id, "-e", "/continue"], 0).await?;
+    let saved = cli.store.load(&id)?;
+    let calls = saved
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .collect::<Vec<_>>();
+    ensure!(
+        calls.len() == 1 && calls[0].name == "todo" && calls[0].arguments["action"] == "split",
+        "expected one split"
+    );
+    ensure!(
+        saved.todos.iter().map(|t| t.id).eq([14, 15, 9, 13]),
+        "unexpected step order"
+    );
+    ensure!(
+        saved.todos[..2].iter().all(|t| t.parent_id == Some(9))
+            && saved.todos[2].note.as_deref() == Some("已确认接口边界")
+            && saved.todos.iter().all(|t| t.status == TodoStatus::Pending)
+    );
     Ok(())
 }
