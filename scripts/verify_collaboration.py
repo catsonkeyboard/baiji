@@ -95,9 +95,11 @@ class Collaboration(Fixture):
         return batch(*[(p, "read", dict(path=p, mode="versioned", offset=1, limit=1)) for p in paths])
 
     def apply_pair(self, prefix):
-        return batch(*[(prefix + str(i), "edit", dict(path=p, old_string="price", new_string="total",
-                                                       replace_all=True, expected_revision=self.revisions[p]))
-                       for i, p in enumerate([CORE, API])])
+        return batch(
+            (prefix+"0", "edit", dict(path=CORE, expected_revision=self.revisions[CORE],
+                                     line_range=dict(start=1, end=1, lines=["def total(n):"]))),
+            (prefix+"1", "edit", dict(path=API, old_string="price", new_string="total",
+                                     replace_all=True, expected_revision=self.revisions[API])))
 
     async def reply(self, key, reader, writer):
         if key.startswith("[system notice]"):
@@ -172,6 +174,12 @@ class Collaboration(Fixture):
         result = await self.cli("-e", "refactor", "--yes", "--verify")
         assert result["task"]["quality"] == "verified" and result["verification"]["passed"] == 3
         assert result["task"]["unresolved_edits"] == 0
+        stats = result["usage"]["coding"]
+        failures = stats["edit_failures"]
+        scope = result["verification"]["coverage"]
+        assert scope == dict(required=False,changed=2,matched=2,direct_rules=2,downstream_rules=1)
+        assert stats["successful_edits"] == 2 and stats["reads"] == 3, stats
+        assert failures["conflict"] == failures["group_aborted"] == 1 and sum(failures.values()) == 2, stats
         print("External change stopped both edits, refreshed revision preserved it, 3 dependent Python checks passed")
 
     async def panel(self):

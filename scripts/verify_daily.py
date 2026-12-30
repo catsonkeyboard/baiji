@@ -53,8 +53,17 @@ def snapshot(dest):
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, dest / rel)
             copied += path.suffix == ".rs"
-    for name in ("Cargo.toml", "Cargo.lock"):
+    # Include the static fixtures used by include_str!, not the user's
+    # global configuration or any private project settings.
+    for name in ("Cargo.toml", "Cargo.lock", "config.sample.json", "tests/live_quality/check.py",
+                 "tests/live_quality/delivery.py", "tests/live_quality/engineering.py",
+                 "crates/baiji-tools/src/tools/testdata/ddg_results.html",
+                 "crates/baiji-tools/src/tools/testdata/ddg_anomaly.html"):
+        (dest / name).parent.mkdir(parents=True, exist_ok=True)
         assert (ROOT / name).resolve() == ROOT / name
+        if name == "config.sample.json":
+            sample = json.loads((ROOT / name).read_text())
+            assert sample["vendor"] == "chatgpt" and sample["api_key"] is None and "model_profiles" not in sample
         shutil.copyfile(ROOT / name, dest / name)
     print("Workspace:", copied, "Rust files")
     assert (dest / LIB).is_file() and not (dest / TEST).exists()
@@ -134,7 +143,7 @@ class Daily(Fixture):
             for key in ("index refresh", "index related"):
                 stats(prefix + key, self.timings[prefix + key])
 
-    async def development(self):
+    def prepare_cargo(self):
         sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
         # Reuse downloaded crates without importing Cargo credentials, global
         # config or rustup shims from the developer's bin directory.
@@ -147,6 +156,9 @@ class Daily(Fixture):
                               CARGO_TARGET_DIR=str(self.home / "build"), CARGO_NET_OFFLINE="true",
                               BAIJI_HOOKS="off", BAIJI_WEB="off", BAIJI_SKILLS="off",
                               BAIJI_AGENTS_MD="off", NO_PROXY="*", no_proxy="*")
+
+    async def development(self):
+        self.prepare_cargo()
         path = self.data / "config.json"
         cfg = json.loads(path.read_text())
         cfg["policy"].update(bash_timeout_secs=240, require_confirmation_tools=["write", "edit", "bash"])

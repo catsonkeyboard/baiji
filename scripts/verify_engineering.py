@@ -105,17 +105,17 @@ class Engineering(Fixture):
             return tool("stale", "todo", action="replan", order=[2, 1], reason="missing dependency")
         if uid == "stale":
             assert "Invalid plan" in message["content"]
-            return tool("fresh", "todo", action="replan", order=[2, 1, 3], reason="contract first")
+            return tool("fresh", "todo", action="replan", order=[2, 1, 3], reason="contract first", id=2, steps=["confirm schema"])
         if uid == "fresh":
-            assert "Next task #2" in message["content"] and "keep evidence" in message["content"]
+            assert "Next task #4" in message["content"] and "keep evidence" in message["content"]
         return answer("All done")
 
     async def exercise(self):
         planned = await self.cli("-e", "investigate")
         sid = planned["session_id"]
         saved = await self.cli("session", "summary", sid)
-        assert saved["task"]["next_id"] == 2 and saved["task"]["quality"] == "incomplete"
-        assert saved["task"]["total"] == 3 and saved["task"]["done"] == 0
+        assert saved["task"]["next_id"] == 4 and saved["task"]["next_parent_id"] == 2 and saved["task"]["quality"] == "incomplete"
+        assert saved["task"]["total"] == 4 and saved["task"]["done"] == 0
         print("Model impact tool and checkpointed replanning passed")
         broken = await self.cli("-e", "break", "--verify", "--yes", code=2)
         sid = broken["session_id"]
@@ -146,6 +146,11 @@ class Engineering(Fixture):
             await key("/progress\r")
             shown("Next #2")
             shown("dependency")
+            await key("/todo split 2 contract | consumer\r")
+            await key("/progress\r")
+            shown("Parent #2")
+            shown("Next #3")
+            shown("contract")
             assert b"fixture-only" not in raw
 
         await terminal(self, keys)

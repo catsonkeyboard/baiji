@@ -64,6 +64,7 @@ class Coding(Fixture):
             assert "MIDDLE_CANARY" in key and "Category: test" in key, key[:250]
             repeated = "true" if self.repairs == 2 else "false"
             assert "Repeated diagnostic: " + repeated in key
+            assert "Investigation: " + ("reconsider" if self.repairs == 2 else "reproduce") in key
             if self.repairs == 1:
                 payload = answer("First hypothesis did not fix the issue")
             else:
@@ -71,6 +72,9 @@ class Coding(Fixture):
         elif key in ("duplicate-read", "compression-off"):
             self.compressed = key == "duplicate-read"
             payload = tool("read1", "grep", path="notes.txt", pattern=".", structure=False)
+        elif key in ("pages-on", "pages-off"):
+            self.compact_pages = key == "pages-on"
+            payload = tool("first-page", "read", path="notes.txt", mode="versioned", offset=1, limit=53)
         elif key == "bad-match":
             payload = edits("bad", "no_such_price")
         elif key == "alias":
@@ -99,6 +103,16 @@ class Coding(Fixture):
         if uid == "inspect2":
             assert "return total" in message["content"]
             return tool("done2", "todo", action="update", id=2, status="done", note="read back")
+        if uid == "first-page":
+            return tool("second-page", "read", path="notes.txt", mode="versioned", offset=22, limit=50)
+        if uid == "second-page":
+            prior, latest = [m["content"] for m in self.last_messages if m["role"] == "tool"]
+            assert ("Repeated lines omitted" in prior) == self.compact_pages
+            assert "REAL_CONTEXT_MARK" in prior and "sample-19 " in prior
+            assert ("sample-20 " in prior) != self.compact_pages
+            assert "sample-20 " in latest and "sample-69 " in latest
+            assert latest.startswith("[revision ") and prior.startswith("[revision ")
+            self.page_bytes = len(prior.encode()) + len(latest.encode())
         if uid == "read1":
             return tool("read2", "grep", path="notes.txt", pattern=".", structure=False)
         if uid == "read2":
@@ -124,15 +138,24 @@ class Coding(Fixture):
         report, log = await self.run_cli("duplicate-read")
         assert log.count("REAL_CONTEXT_MARK") == 2
         print("Repeated search bytes: previous copy / latest original", self.sizes)
+        pages, log = await self.run_cli("pages-on")
+        assert "Repeated lines omitted" not in log and log.count("sample-31 ") == 2
+        compact = self.page_bytes
+        saved = pages["usage"]["coding"]["read_tokens_saved"]
+        assert saved > 0 and pages["usage"]["coding"]["repeated_reads"] == 0
         path = self.data / "config.json"
         settings = json.loads(path.read_text())
         settings["policy"]["compression_enabled"] = False
         path.write_text(json.dumps(settings))
         await self.run_cli("compression-off")
+        pages, _ = await self.run_cli("pages-off")
+        assert self.page_bytes > compact and pages["usage"]["coding"]["read_tokens_saved"] == 0
+        print(f"Overlapping page bytes: {self.page_bytes} -> {compact}, estimated tokens saved: {saved}")
         settings["policy"]["compression_enabled"] = True
         path.write_text(json.dumps(settings))
         report, log = await self.run_cli("implement", "--verify")
         assert self.repairs == report["repairs"] == 2
+        assert [v["strategy"] for v in report["verification_history"]] == ["reproduce","reconsider",None]
         assert [v["status"] for v in report["verification_history"]] == ["failed", "failed", "passed"]
         assert report["task"]["done"] == report["task"]["total"] == 2
         assert self.billing.read_text() == "def total(n):\n    return n * 2\n"

@@ -20,7 +20,11 @@ async def wizard(fx, action):
 
     async def interact(key, shown, raw):
         shown("Language")
-        for label in ("Provider", "Endpoint", "API key"):
+        await key("\r")
+        shown("Provider")
+        # Select the API-key provider at the top of the list for this specific key-entry fixture.
+        await key("\x1b[H")
+        for label in ("Endpoint", "API key"):
             await key("\r")
             shown(label)
         missing = "$NOT_SET"
