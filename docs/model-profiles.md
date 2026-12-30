@@ -6,6 +6,8 @@
 
 在空闲的 TUI 输入 `/models`，或从 `/settings model` 的末项进入。首次打开时，已有全局配置名为 `main`。浏览不改文件，也不会自动查询其他供应商。
 
+[ChatGPT 订阅](chatgpt-subscription.md)使用供应商 ID `chatgpt`，密钥、协议和网关留空。配置卡表示路由可构造，实际登录状态用 `baiji --doctor` 检查。订阅通道不提供 HTTP 模型列表，可直接输入可用的模型名。
+
 例如，同一个用户可以保留智谱 Coding 配置，另外保存一套兼容 OpenAI Chat 的网关配置。先在启动 Baiji 的终端中设置网关专用环境变量 `LAB_API_KEY`，然后输入 `/models add`。按下表逐项填写，使用 Enter 前进、Shift+Tab 返回、Ctrl+U 清空光标前的内容、Esc 放弃。
 
 | 字段 | 示例输入 | 说明 |

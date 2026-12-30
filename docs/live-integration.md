@@ -78,6 +78,26 @@ python3 -B scripts/verify_tui.py
 
 [终端个性化验收](../scripts/verify_tui.py) 验证配色、快捷键重映射、布局热更新、工具组折叠、搜索、鼠标滚轮与点击、历史回填及复制确认。在隔离伪终端中比对 OSC 52 解码后的代码，包含中文、制表符和换行。测试无需访问真实系统剪贴板。系统剪贴板和不同终端的协议支持情况需在实际桌面环境单独验证。
 
+### 智能编码与跨模块任务
+
+运行 `python3 -B scripts/verify_coding_core.py` 验证推理档位、迁移报告、未迁移的使用方和伪终端。运费与预约窗口两个[真实模型任务](coding-core.md)使用合成项目和固定语法树检查器。不会把当前工作区内容发给模型。
+
+### 模型等待与恢复
+
+运行 `python3 -B scripts/verify_reliability.py`，使用临时回环模型检查慢工具参数、心跳、推理、请求中断和显式恢复。真实接口另行选跑，详见[可靠性验收](model-reliability.md)。
+
+### 跨模块分阶段交付
+
+运行 `python3 -B scripts/verify_stages.py`。在隔离项目中检查乱序依赖、越界写入、审查拦截、缺少依据、断点恢复、历史结果失效、严格评测和终端预览。详见[操作与实测](staged-delivery.md)。
+
+### 从需求到交付
+
+`python3 -B scripts/verify_delivery.py` 使用回环模型和独立项目检查规格起草、审批、自动生成用例、双模块修改、失败修复、历史回读和真实终端操作。可设置 `BAIJI_VALIDATE_SCHEMA=1` 复核结构化输出。操作方式与真实模型测试见[规格验收手册](autonomous-delivery.md)。
+
+### 真实工程任务与增量回归
+
+运行 `python3 -B scripts/verify_field.py` 或在综合验收中加 `--field`。在隔离的 Baiji 工作区副本中验证 8 种故障、1 次跨文件重构和 1 次三文件功能改造，另用四包项目验证 Rust 间接依赖、修复和无关包隔离。可用 `--results` 指定新目录，保留可供 `baiji eval --baseline` 读取的报告。详见[操作手册](field-evaluation.md)。
+
 ### 智能编码质量评测
 
 运行 `python3 -B scripts/verify_quality.py`。该[回归脚本](../scripts/verify_quality.py)覆盖跨模块修改、JSON 业务断言、自动修复、费用口径、样本一致性和子代理分歧。`BAIJI_VALIDATE_SCHEMA=1` 可附加自动化输出校验。两种真实模型对比与结果解读见[评测手册](coding-quality.md)。
@@ -98,22 +118,30 @@ python3 -B scripts/verify_tui.py
 
 仅在已允许启动本机语言服务器的环境运行 `python3 -B scripts/verify_lsp_servers.py`。该脚本分别创建四个临时项目，调用本机已有的 Rust、Java、TypeScript、Python 服务器，检查定义位置、错误报告和来源。另在 TypeScript 项目中验证跨文件定义、类型定位、引用、文档和签名。可加 `--language rust` 等选项单独运行。使用隔离 HOME 和离线 Cargo，其他语言服务器仍遵循本机工具链行为。不会安装工具。Python 若显示 `tree-sitter`，只验证了本地语法补充，未证明服务器具备类型诊断能力。
 
-### 智谱 Coding 真实调用
+### ChatGPT 订阅真实调用
 
-[二十八项真实接口测试](../tests/live_glm.rs)会消耗智谱 API 配额。它们在 Unix 系统上运行，要求全局配置使用智谱内置 `coding` 端点、指定模型且没有自定义网关或协议覆盖。可用全局配置中的密钥或相应环境变量。不要将密钥写入测试命令。
+默认验收不发起在线请求。使用 `python3 -B scripts/verify_chatgpt.py` 可在临时目录通过替身进程验证订阅通道。真实模型使用[专用测试](../tests/live_chatgpt.rs)，须先通过 `codex login status` 确认已登录 ChatGPT。以下命令使用订阅额度。
 
 ```bash
-BAIJI_LIVE_GLM=1 cargo test --offline --locked --release -p baiji \
-  --test live_glm -- --ignored --test-threads=1
+BAIJI_LIVE_CHATGPT=1 python3 -B scripts/repeat_coding.py --case delivery --runs 1 --output delivery.json
 ```
 
-`--offline` 限制 Cargo 获取依赖。测试通过 CLI 子进程、常驻协议和应用层接口调用真实 API，均需联网。默认 `cargo test` 忽略这二十八项，单独传 `--ignored` 也需要设置上面的开关才能发出请求。
+综合验收可以添加 `--live-chatgpt`。真实场景、输入范围、故障对照和用量边界见[订阅与端到端交付手册](chatgpt-subscription.md)。`--offline` 只控制 Cargo 依赖解析。
+
+### 历史智谱用例说明
+
+以下为较早阶段的验收范围。当前综合验收和重复采样不再调用智谱。部分场景已迁移到 ChatGPT 测试。
 
 每项用例隔离用户目录和工作目录。临时配置只保留环境变量引用，禁用 Web、项目指令、外部代理和命令钩子。只有技能用例启用临时目录内的合成技能。所有用例均不使用 `--yes`。每次 CLI 命令最多 3 轮、单次输出上限 1,024 token、关闭传输重试，90 秒超时。CLI 用例检查标准输出、标准错误、会话和日志中是否出现本次密钥的原值。
 
+- 新增澄清和计划调整用例。澄清用例检查未决的容量边界和回答后生成的三组用例，保持实现文件不变。重排用例核对跨进程恢复的原始编号、证据和新增前置任务。可用[固定任务重复测试](adaptive-execution.md)单独抽样。
+- [Rust 和 TypeScript 迁移](../tests/live_quality/migration.rs)分别使用三个合成文件，仅注册 `read` 和 `edit`。每项 10 轮、每轮最多 2,048 Token、超时 150 秒。逐字节核对新版和兼容代码，不执行模型提交的内容。复跑方式见[效率评测](coding-efficiency.md)。
+- 分阶段交付用例使用同一类隔离环境，检查设计、核心模块、接口和测试三个实施阶段。启用 30 轮实施总预算，每次运行最多 10 轮，验证程序固定且独立于模型生成的文件。
+- 规格交付用例在独立工作区调用真实模型起草和实施，测试程序校验并批准合成需求。每阶段最多 10 轮、单轮 3,072 Token、每阶段 150 秒。允许的文件操作限定在草稿、核心模块、调用方和测试文件，验收仅运行固定检查器。
 - 跨文件编码用例直接使用隔离的 AgentRuntime，仅提供 `read`、`edit` 两个工具。最多 6 轮、单轮 1,536 Token、每题 120 秒。测试通过受限语法检查器核对业务输入。额外设置 `BAIJI_COMPARE_GLM=1` 时从智谱模型目录选择另一个文本模型，增加调用量。
 - 分歧用例允许内置 `task`，让两个无工具角色根据不同的合成证据检查同一命题，核对子代理计数和主代理答复。
 - 影响分析用例使用随机测试文件名，核对模型仅调用一次 `imports` 且从间接调用关系找到该测试。
+- 拆分用例恢复有独立验收项的合成任务，核对模型一次 `split` 分解两个子项并保留原编号和备注。
 - 调序用例恢复带进展备注和非连续编号的待办，核对一次 `replan` 正确调整依赖顺序，保留已完成项和备注。
 - 规划用例通过自然语言要求拆解两个跨文件步骤及最终验收项，核对真实模型的一次调用、会话落盘、待执行状态及工作区未写入。
 - 连续工单用例需要本机 `rustc`。在临时目录编译合成的 Rust 测试模块，四次调用 CLI，读取失败报告、选择修复方案、复查更新后的附件并核对原工单。测试只应用预先定义的固定替换，不执行模型返回的内容。

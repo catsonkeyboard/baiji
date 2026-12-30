@@ -55,8 +55,8 @@ Baiji 与 Pet 使用一条本地标准输入输出连接。Pet 保管自己的�
 
 ### 新增事件与边界
 
-- `progress` 包含 `model` 和 `task`。任务快照包含 `status, turns, tokens, estimated, done, total, blocker, canResume, restartChecks, verification, quality, nextAction, unresolvedEdits`。协议 2 遇到尚未修正的文件操作失败时，发出 `failed` 终结事件。核对 `unresolvedEdits` 和 `nextAction` 后按[任务恢复指引](engineering-execution.md)处理。协议 1 保留原有行为。客户端不根据助手文字判断是否能恢复。
-- `verification` 先报告 `checking`，结束后报告 `status, passed, planned, behaviorPassed, behaviorPlanned, files, lines, failure, durationMs`。命令正文只在需要确认时发到审批卡，执行输出不进入这些事件。
+- `progress` 包含 `model`、`task`、[`effort`](coding-core.md) 和 [`modelTiming`](model-reliability.md)。后者报告主模型等待时间、流式阶段、工具批次和超时。任务快照的 `openQuestions` 表示待确认问题数量。分阶段规格的 `task.delivery` 另含 `current`、`ready`、`completed`、`total`、`reviewedFiles` 和 `plannedFiles`。任务快照包含 `status, turns, tokens, estimated, done, total, nextId, nextParentId, blocker, canResume, restartChecks, verification, quality, nextAction, unresolvedEdits`。协议 2 遇到尚未修正的文件操作失败时，发出 `failed` 终结事件。核对 `unresolvedEdits` 和 `nextAction` 后按[任务恢复指引](engineering-execution.md)处理。协议 1 保留原有行为。客户端不根据助手文字判断是否能恢复。
+- `verification` 先报告 `checking`，结束后报告 `status, passed, planned, behaviorPassed, behaviorPlanned, casesPassed, casesPlanned, files, lines, failure, durationMs`。命令正文只在需要确认时发到审批卡，执行输出不进入这些事件。
 - `paused` 为新增终态，`restartChecks` 指示下一步是否要重新验证。普通的 `completed` 表示回答结束，检查结果由验证事件单独给出。Pet 将验证失败和受阻映射为错误。暂停会结束当前 Pet 队列项，检查点属于原 Baiji 会话。
 - `approval/request` 仍使用独立请求 ID。协议 2 的关联文件修改还会提供 `editGroup`，包含从 1 开始的 `index` 与总数 `total`，摘要中同步显示进度。审批完成后才会开始写入，详情见[跨文件编辑](intelligent-coding.md#同一轮多文件编辑)。验证没有模型工具调用，直接请求审批。已有的工具授权不能代替验证命令的单次人工审批。取消或断开后旧回复失效。
 - 详细状态来自本地日志。持久化冲突、损坏或执行失败不会转成成功暂停。协议不会传输会话问答全文作为进度，正常的对话流、工具摘要和审批请求仍包含面向用户的内容。

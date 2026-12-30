@@ -9,6 +9,7 @@
 | 查一个命令 | TUI 输入 `/help`，或按 F1 | 打开本地帮助，不调用模型 |
 | 只找和任务相关的命令 | TUI 输入 `/help 任务` 或切换到“任务”分类 | 按名称、用途和分类筛选 |
 | 想不起来验证参数 | 输入 `/verify ` 后按 Tab | 展开候选，选择后填入输入框 |
+| 回答规格中的待定问题 | `/spec check` 后使用 `/spec answer <回答>` | 仅修订已有结构化草稿，仍需审阅和批准。参见[澄清说明](adaptive-execution.md) |
 | 查看某个文件的改动 | 输入 `/diff ` 后按 Tab | 从最近有写入的任务中选择路径 |
 | 询问当前讨论中的概念 | TUI 输入 `/btw 之前提到的退避策略是什么意思？` | 独立请求问答模型，可参考最近可见对话 |
 | 提一个与项目无关的问题 | TUI 输入 `/btw --no-context 什么是幂等性？` | 只发送临时问题与专用提示，不带当前对话 |
@@ -79,7 +80,8 @@
 | `/ver` + Tab | 命令名补全为 `/verify ` |
 | `/verify pl` + Tab | `/verify plan ` |
 | `/plan `、`/spec `、`/thinking `、`/experts `、`/goal ` | 对应开关、批准、查看、思考等级等参数 |
-| `/todo ` | `add`、`edit`、`next`、`done`、`remove` |
+| `/todo ` | `add`、`edit`、`split`、`next`、`done`、`remove` |
+| `/todo split ` | 可拆分的顶层任务编号。多个子步骤用竖线分隔 |
 | `/todo next ` | 当前任务范围内尚未完成的待办编号 |
 | `/index imp` + Tab | `/index impact ` |
 | `/todo done ` | 当前尚未完成的待办编号，附状态和内容 |

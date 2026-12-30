@@ -1,6 +1,6 @@
 # baiji
 
-> A terminal AI coding agent built in Rust — a multi-crate workspace with a streaming ReAct runtime, multi-vendor providers (API-key-only setup), built-in coding tools, and sessions with JSONL persistence and context compaction.
+> A terminal AI coding agent built in Rust — a multi-crate workspace with a streaming ReAct runtime, ChatGPT subscription and API-key providers, built-in coding tools, and sessions with JSONL persistence and context compaction.
 
 ![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust)
 
@@ -13,9 +13,9 @@
 ## Features
 
 - 🤖 **Streaming ReAct loop** — reasoning + native tool calling, with steering (inject new instructions mid-run) and instant cancellation (`Esc`)
-- 🔌 **Multi-vendor providers** — Anthropic Messages + OpenAI Chat Completions + OpenAI Responses protocols; 12 vendor presets (OpenAI, Anthropic, DeepSeek, GLM, Kimi, MiniMax, MiMo, Bailian, OpenRouter, xAI Grok, OpenCode Zen, TokenHub) with model auto-discovery
+- 🔌 **Multi-vendor providers** — [ChatGPT subscription](docs/chatgpt-subscription.md), Anthropic Messages, OpenAI Chat Completions and Responses. 13 presets (ChatGPT, OpenAI, Anthropic, DeepSeek, GLM, Kimi, MiniMax, MiMo, Bailian, OpenRouter, xAI Grok, OpenCode Zen, TokenHub) with discovery where available
 - 🧠 **Thinking/reasoning support** — hot-swappable reasoning level (`/thinking high`), cross-protocol replay of thinking blocks within the current tool loop
-- 🛠️ **Built-in coding tools** — read / write / edit (multi-edit, mismatch hints, post-edit snippet) / bash / grep (grouped by enclosing symbol) / find / ls / search (BM25) / imports (tree-sitter index) / expand / recall (search past sessions) / webfetch / websearch (DuckDuckGo, no API key), plus external agent delegation (`/codex`, `/claude`, …)
+- 🛠️ **Built-in coding tools** — read / write / edit (multi-edit, revision-bound line ranges, mismatch hints, post-edit snippet) / bash / grep (grouped by enclosing symbol) / find / ls / search (BM25) / imports (tree-sitter index) / expand / recall (search past sessions) / webfetch / websearch (DuckDuckGo, no API key), plus external agent delegation (`/codex`, `/claude`, …)
 - 🧵 **Context engineering** — reversible tool-output compression (content-addressed store + `expand` to recover), tiered compaction (deterministic or LLM-generated summaries), usage-anchored token estimation (cache-aware), Anthropic prompt-caching breakpoints, per-provider tool-schema normalization
 - 🩹 **Robust loop** — recovers tool calls leaked as text markup (DSML / `to=functions.*`), retries empty responses, auto-continues truncated answers, repairs tool names and argument types
 - 💾 **Sessions** — branching history, search, favorites, pins, archiving, local summaries and Markdown or JSON export
@@ -32,7 +32,7 @@
 ### Prerequisites
 
 - A Rust toolchain supporting edition 2024 and `std::fs::File::try_lock` (tested with Rust 1.98.1)
-- An API key for any supported vendor
+- For the default ChatGPT subscription, install the [official Codex CLI](https://developers.openai.com/codex/cli/) and sign in with `codex login`. Other providers use their own API keys.
 
 ### Build and install
 
@@ -53,10 +53,12 @@ cargo install --path . --locked --bin baiji
 
 ### First run
 
+New configurations use `chatgpt` with `gpt-6.3-astra`. Select **Sign in with ChatGPT** in `codex login` and check `codex login status`. Choose a different supported model ID if needed. For this provider, skip the endpoint and API key steps below. Baiji passes one structured turn at a time through Codex CLI. It validates the complete response before displaying text or dispatching tool requests. Use `/progress` to check activity during long turns. The default subscription view uses concise built-in tool descriptions and lets the model recover older lookups with `expand`. See [setup and limitations](docs/chatgpt-subscription.md).
+
 In an interactive terminal, run `baiji` from a trusted workspace. The setup wizard opens before chat when the global configuration is missing or its API key is unavailable. Run `baiji init` at any time to configure the global file and exit without starting a session.
 
-1. Choose English or 简体中文, then select a provider and its endpoint. For a GLM Coding Plan, choose `glm` and `coding`. The default `api` endpoint uses pay-as-you-go billing.
-2. Enter an environment reference such as `$ZHIPU_API_KEY` or paste a key. A blank field keeps an existing credential for the same provider or uses the selected provider's recommended environment variable. References must resolve before saving. Key input is masked. A literal key is stored as plain text in the private global file.
+1. Choose English or 简体中文, then select a provider. For an API-key provider also select its endpoint.
+2. For API-key providers enter an environment reference such as `$OPENAI_API_KEY` or paste a key. A blank field keeps an existing credential for the same provider or uses the selected provider's recommended environment variable. References must resolve before saving. Key input is masked. A literal key is stored as plain text in the private global file.
 3. Choose **Check connection and list models** for an optional request to the selected endpoint's models API. This checks listing access without sending a chat message. Press **M** to enter a model ID directly, including while a request is pending. A successful list request does not guarantee access to every model.
 4. Review your choices and press **S** to save. **Shift+Tab** goes back. **Esc** or **Ctrl+C** cancels without writing the configuration. Starting with `baiji` continues into chat, where `/config` and `/model` remain available.
 
@@ -74,7 +76,7 @@ baiji serve                       # Resident process for a desktop client
 
 Run `baiji --doctor` in the project directory for a local readiness report. Use `baiji --doctor --json` in scripts. The JSON object includes `version`, `ready` and a `checks` array. Each check has a stable `name`, `status` (`ok`, `warning` or `error`), `code` and a human-readable `message`. The process exits with 1 for an error and 0 otherwise.
 
-The check reads global and project settings, checks the provider route, credential presence and turn budget, inspects MCP configuration and trust, and checks local session and trace paths. It runs before logging or application setup and creates no files. It does not start MCP processes, contact providers, verify credentials online or test write permissions. If the log directory is occupied by a file, Baiji warns on stderr and continues without file logs. The report omits credential values, provider URLs, model names, commands and raw errors. An untrusted MCP configuration produces a warning because the application can still run without those tools.
+The check reads global and project settings, checks the provider route, credential presence and turn budget, inspects MCP configuration and trust, and checks local session and trace paths. It runs before logging or application setup. ChatGPT checks invoke `codex login status` in a temporary directory. It does not start MCP processes, contact providers, verify credentials online or test write permissions. If the log directory is occupied by a file, Baiji warns on stderr and continues without file logs. The report omits credential values, provider URLs, model names, commands and raw errors. An untrusted MCP configuration produces a warning because the application can still run without those tools.
 
 ### Projects and working directories
 
@@ -96,12 +98,13 @@ Recent paths and timestamps are stored in `~/.baiji/projects.json`. Set `BAIJI_P
 
 Open [`/settings`](docs/settings-center.md) in an idle TUI to compare global, project, merged and running values. Use Tab to switch scope, ←/→ to change groups, `/` to search, Enter to edit and `y` to confirm. Try `/settings project ui.language`, `/settings verify` or `/settings env`. Press `r` to preview a single-field reset. Credentials stay in a separate masked editor. The panel marks settings that require a restart and routes MCP trust decisions to `/permissions mcp`.
 
-The global file is `~/.baiji/config.json`. A project can override selected fields in `./.baiji/config.json`. The global settings control credentials, vendor routing, allowed paths and required confirmations. The minimal global example below uses the GLM environment variable.
+The global file is `~/.baiji/config.json`. A project can override selected fields in `./.baiji/config.json`. The global settings control credentials, vendor routing, allowed paths and required confirmations. The minimal global example below uses the existing ChatGPT login.
 
 ```json
 {
-  "vendor": "glm",
-  "api_key": "$ZHIPU_API_KEY"
+  "vendor": "chatgpt",
+  "model": "gpt-6.3-astra",
+  "vision_model": "gpt-6.3-astra"
 }
 ```
 
@@ -109,7 +112,7 @@ See [config.sample.json](config.sample.json) for the full set of defaults, inclu
 
 - Set `model` to pin the model. If omitted, Baiji uses the endpoint default when available or queries the vendor's model list at startup.
 - `vision_model` (optional) names a model of the same vendor that accepts images (e.g. GLM `"glm-4.6v"`). TUI, one-shot CLI and desktop image requests use this model throughout the tool loop. A later text request returns to `model`. Without `vision_model`, choose a model for the request in the terminal or use `--model` in the CLI. Desktop image requests without a configured vision model fail with `-32000`. Like `model`, a project may override it in `./.baiji/config.json`, but `status` — which is what the desktop pet checks before it sends an image — reads only the global `~/.baiji/config.json`, so a `vision_model` set only in a project config is not reported and the pet will not send images for it.
-- `api_key` supports `$ENV_VAR` / `${ENV_VAR}` syntax; if omitted, the vendor's recommended env var is read.
+- For API-key providers, `api_key` supports `$ENV_VAR` / `${ENV_VAR}` syntax; if omitted, the vendor's recommended env var is read.
 - `endpoint` selects vendor endpoint variants — Coding Plan subscriptions use dedicated endpoints (e.g. GLM `"anthropic"` / `"coding"` / `"responses"`; deepseek/kimi/minimax/mimo/bailian expose verified `"anthropic"`-compatible endpoints).
 - `thinking` sets the reasoning level: `"minimal"` / `"low"` / `"medium"` / `"high"` (null = off), mapped per protocol and hot-swappable via `/thinking`.
 - `require_confirmation_tools` (HITL): listed tools prompt before execution. An empty list skips ordinary prompts. Irreversible Bash commands still go through the configured approver.
@@ -122,7 +125,7 @@ In the TUI, attach `@screens/before.png` or `@"screens/after update.png"` to a r
 ```bash
 baiji -e "Compare these screens" --image before.png --image after.png --preview-refs
 baiji -e "Compare these screens" --image before.png --image after.png --plan
-baiji -e "Describe this image" --image demo.png --model glm-4.6v --json
+baiji -e "Describe this image" --image demo.png --model gpt-6.3-astra --json
 ```
 
 Use workspace PNG, JPEG, GIF or WebP files. The limit is eight images, 20 MiB each and 40 MiB total. Offline preview reports metadata. Sending includes original file metadata and any additional frames. Only basename placeholders remain in the user message after the run.
@@ -315,7 +318,7 @@ Retries use the existing `retry` settings. The TUI and desktop stream reset the 
 ```bash
 baiji -e "Explain the test setup" --plan --json
 baiji -e "Inspect the project" --plan --stream-json --output result.json
-baiji -e "Summarize the project" --plan --model glm-5.3-flash --output answer.txt
+baiji -e "Summarize the project" --plan --model gpt-6.3-astra --output answer.txt
 ```
 
 Choose a model supported by the configured vendor. The override applies only to this invocation. With `--json`, stdout contains one result object. With `--stream-json`, each line is an event. The last and only `result` is authoritative across retries, continuations and repairs. Use `text_reset` to discard provisional output. Check both `exit_code` and the process status. A missing result indicates an incomplete stream.
@@ -324,13 +327,45 @@ Results include task and session IDs, the final answer, status, error codes, tok
 
 `--output` requires a new file in an existing directory and never overwrites a destination. In plain mode it saves the final answer instead of printing provisional text. In either JSON mode the file receives just the final result, while stdout retains the requested format. See the [JSON Schema](docs/cli-output.schema.json), [Chinese CLI guide](docs/cli-automation.md) and [end-to-end tests](scripts/verify_automation.py).
 
+### Staged delivery
+
+Use [staged designs](docs/staged-delivery.md) for work with explicit prerequisites and distinct output files. Start with `/spec stages <feature>` or `--design --stages`. Check the proposed order and file ownership before approval. During implementation, Baiji reviews prepared changes locally and rechecks file contents at handoff. Use `baiji eval feature=result.json --require-delivery` to require completed stages, approved test cases and an additional successful project check.
+
+### From requirements to verified changes
+
+Use [structured designs](docs/autonomous-delivery.md) for changes that span modules. Start with `/spec design <feature>`, inspect the draft with `/spec show` and check requirement coverage with `/spec check`. Approve the design with `/spec approve` after reviewing the complete file. Existing plain Markdown specifications remain supported.
+
+[Model reliability](docs/model-reliability.md) covers model wait times, stalled responses and resuming incomplete drafts. In global `policy`, `model_idle_timeout_secs` limits silent gaps and `model_response_timeout_secs` limits total model waiting per attempt. Both default to zero, leaving provider limits in place. Set `draft_thinking` to override the thinking level only for structured design work. Use `/progress` to see the current stream phase and `usage.model_timing` for completed CLI requests.
+
+For CLI workflows, `--design` drafts a specification in a new session. If the draft has open questions, inspect them with `baiji spec check <slug>`. Use `baiji --session <id> --clarify -e "<reply>"` or `/spec answer <reply>` to revise the draft. Review and approve it separately. `baiji spec check <slug> --json` returns a digest for `--session <id> --approve-spec <digest> -e <instructions>`. A preconfigured `spec_runner` receives only the approved input array via stdin. The verifier compares the separate expected values against its stdout.
+
+### Engineering tasks and regression checks
+
+Use [engineering evaluations](docs/field-evaluation.md) to split open work, identify downstream Rust packages and compare historical runs. In the TUI, `/todo split 3 Review the contract | Update consumers` inserts two child tasks while keeping the original integration step. On a verification failure the repair prompt can point to a workspace source location.
+
+```bash
+baiji --verify-plan --changed crates/baiji-context/src/budget.rs --json
+baiji eval capacity=before.json --json > baseline.json
+baiji eval capacity=after.json --baseline baseline.json --fail-on-regression
+```
+
+The regression gate returns 4 for a quality decline or mismatched evidence. Add `--max-token-growth 15` or `--max-time-growth 25` to check percentage increases against the most recent baseline.
+
 ### Coding quality
+
+[Decision and repair guidance](docs/adaptive-execution.md) covers clarification, adding prerequisites to a running plan, selecting a different repair strategy and checking changed paths against project rules. Enable `require_rule_coverage` in `.baiji/verify.json` to stop before checks when a tracked file has no matching rule. `baiji eval --min-runs N` checks repeated behavioral outcomes in local result files.
+
+[Coding across modules](docs/coding-core.md) covers opt-in adaptive reasoning, multi-entry task selection and API migration checks. With `policy.adaptive_thinking` enabled, the current `thinking` level caps reasoning. An unset level still leaves the provider in control. Use `baiji index task "preview submit" --json` to see candidate code and tests. Save `baiji index migration 'domain/window.py#accepts' within_slot --json` before a rename. Repeat the query with `--baseline before.json` to check the same caller identities after editing.
+
+Use [revision-bound edits](docs/coding-efficiency.md) for long or repeated blocks. `read` with `mode=versioned` gives the model a whole-file revision. An `edit` with `line_range` requires that revision. The terminal `/progress` view and CLI `usage.coding` show read and edit counts. The optional `--require-first-pass` gate requires a verified behavior change with a nonempty diff, no failed edits and no verification repairs in the measured invocation.
 
 Use [behavioral checks and evaluation](docs/coding-quality.md) to compare saved CLI runs for the same tasks. `baiji eval` reads local JSON results or complete JSONL streams. It never replays model calls or shell commands.
 
 ```bash
 baiji eval capacity=run-a.json capacity=run-b.json --json
 baiji eval capacity=run-a.json capacity=run-b.json --require-behavior
+baiji eval capacity=run-a.json --require-first-pass
+baiji eval capacity=run-a.json capacity=run-b.json --min-runs 2
 ```
 
 Project verification commands may use `{"command":"python3 -B cases.py","expect_json":{"ok":true}}` to check the complete stdout of a successful command. For independent reviews, supply the same `review_id` on multiple `task` calls in one turn. F7 shows disagreements and missing evidence. The optional behavior gate requires matching cases and plans, passing assertions, and no outstanding review flags.
@@ -708,7 +743,7 @@ The [product acceptance record](docs/product-acceptance.md) covers all 29 develo
 
 Before preparing a release, run `bash scripts/preflight.sh` with the locked dependencies cached. It checks local file paths in Git and Cargo source inventories, runs the workspace checks, builds the optimized `baiji` binary and runs the CLI smoke tests against that build. See the [release checklist](docs/release-preflight.md) for scope and remaining integration work.
 
-The [live integration guide](docs/live-integration.md) covers local HTTP and MCP fixtures, opt-in GLM Coding tests and the desktop protocol. The GLM tests consume API quota. Both the standard workspace suite and the release checklist leave them disabled.
+The [live integration guide](docs/live-integration.md) covers local HTTP and MCP fixtures, opt-in ChatGPT subscription tests and the desktop protocol. Live tests consume subscription quota. Both the standard workspace suite and the release checklist leave them disabled.
 
 The [daily-use exercise](docs/daily-use.md) runs the CLI, a Rust module's real checks and the terminal against a disposable copy of this workspace. Run `python3 -B scripts/verify_daily.py` after a release build or add `--daily` to the acceptance suite. The local model fixture requires no credentials.
 

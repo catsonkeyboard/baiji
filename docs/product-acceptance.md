@@ -85,7 +85,7 @@ python3 -B scripts/acceptance.py
 - `--installed-lsp` 使用本机已安装的四种语言服务器。Python 的语法诊断来自本地 tree-sitter 补充，已确认 pylsp 定义跳转，未确认 Python 类型诊断能力。
 - `--gradle /absolute/path/to/gradle` 使用本机 Gradle 8.13 及其 JUnit 4、Hamcrest，禁用网络依赖下载和常驻守护进程。
 - `--pet ../pet` 需要已安装依赖的可信 Pet 源码与 Bun。启动隔离的 Host、SQLite 与 Baiji 测试进程。Pet 自身前端测试和独立 WKWebView 组件检查另行执行。
-- `--live-glm` 使用配置的智谱接口并消耗额度。默认跳过。JSON Schema 检查需 `BAIJI_VALIDATE_SCHEMA=1` 和 Python `jsonschema`。
+- `--live-chatgpt` 使用 Codex 已登录的 ChatGPT 订阅并消耗额度。默认跳过。JSON Schema 检查需 `BAIJI_VALIDATE_SCHEMA=1` 和 Python `jsonschema`。
 - 长程采样可单独执行 `python3 -B scripts/stability.py --rounds 300 --period 0.35 --fixed-history --idle-seconds 12`，或使用 `--rounds 160 --period 0.15 --idle-seconds 4`。
 
 ### 后续专项

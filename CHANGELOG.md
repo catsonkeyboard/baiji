@@ -6,6 +6,24 @@ The first candidate is `0.3.0-rc.1`. It targets macOS on Apple Silicon and Linux
 
 ### Since the first candidate
 
+- [Subscription performance](docs/chatgpt-subscription.md) adds live activity signals, compact tool schemas and reversible lookups for long tasks. Staged work shows the active file scope, open task IDs and rechecked dependency outputs.
+
+- [ChatGPT subscription](docs/chatgpt-subscription.md) through Codex CLI is the new setup default. Existing provider routes remain available. Approved design cases can also check known faulty implementations, and the opt-in engineering suite now uses ChatGPT.
+
+- [Coding across modules](docs/coding-core.md) adds opt-in adaptive reasoning, multi-entry context ranking and a local migration check that compares caller identities before and after a rename.
+
+- [Model reliability](docs/model-reliability.md) adds optional provider wait limits, per-phase timing, draft-only reasoning settings, immediate draft checks and explicit recovery for incomplete specifications.
+
+- [Adaptive execution](docs/adaptive-execution.md) adds draft clarification, atomic prerequisite insertion, repair guidance based on successive failures, opt-in verification path coverage and repeated-task evaluation.
+
+- [Coding efficiency](docs/coding-efficiency.md) adds guarded line edits, request-only deduplication of overlapping pages, intermediate stage handoffs and an optional first-pass implementation gate.
+
+- [Staged delivery](docs/staged-delivery.md) adds dependency-ordered implementation, file scope checks, automatic local change review and recovery checks. The optional delivery gate requires both the approved case runner and a separate project check.
+
+- [Structured designs](docs/autonomous-delivery.md) connect requirements, reviewed tasks and generated acceptance cases. A project-configured runner verifies approved case inputs, and reports distinguish missing evidence from successful execution.
+
+- [Engineering evaluations](docs/field-evaluation.md) add persistent task splits, source locations for failed checks, downstream Cargo package selection and historical quality comparisons. The optional regression gate detects missing evidence and resource increases as well as functional regressions.
+
 - [Coding quality](docs/coding-quality.md) adds offline model comparisons with `baiji eval`, JSON output assertions for verification and independent subagent reviews. The optional `--require-behavior` gate returns exit code 3 for insufficient evidence, differing plans or unresolved reviews.
 
 - [Large project workflows](docs/large-project-collaboration.md) support scoped incremental indexes, review assignments, shared subagent budgets, optional file revision checks and dependency-ordered verification rules.

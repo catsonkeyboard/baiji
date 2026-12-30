@@ -21,7 +21,7 @@ bin/baiji --help
 bin/baiji --doctor
 ```
 
-The doctor reads local settings. It returns 1 when a required setting is missing. Run `bin/baiji init` in a terminal to configure language, provider, endpoint, credentials and model without starting a chat. Press M for manual model entry, Shift+Tab to go back, S on the review screen to save, or Esc to cancel. A regular interactive launch also offers first-time setup. The sample uses the GLM environment variable `ZHIPU_API_KEY`. Keep credentials in your environment or private global settings. Never include them in bug reports.
+The doctor reads local settings. It returns 1 when a required setting is missing. Run `bin/baiji init` in a terminal to configure language, provider, endpoint, credentials and model without starting a chat. Press M for manual model entry, Shift+Tab to go back, S on the review screen to save, or Esc to cancel. A regular interactive launch also offers first-time setup. The sample uses the ChatGPT subscription. Install the Codex CLI and use `codex login` with ChatGPT before starting. Keep credentials in your environment or private global settings. Never include them in bug reports.
 
 ## Upgrade and rollback
 

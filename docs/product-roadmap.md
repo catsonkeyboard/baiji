@@ -2,7 +2,7 @@
 
 本路线按功能依赖和日常使用场景分阶段执行。阶段编号不对应版本号。完成一个阶段后可以直接进入下一阶段，无需打包、打标签、提交或发布。提交、推送和发布分别按明确授权执行。
 
-**当前进度**　已完成阶段 01～29 的基础实现。[整体产品验收记录](product-acceptance.md)汇总了跨入口复测、已修复问题和待验收边界。后续已完成[真实项目连续使用与性能专项](daily-use.md)、[产品精细化验收](product-polish.md)、[智能编码增强](intelligent-coding.md)、[工程依赖分析与自主任务执行](engineering-execution.md)、[大型项目智能编码与多代理协作](large-project-collaboration.md)和[智能编码质量评测与可靠性](coding-quality.md)。完整 Pet.app 窗口与 Linux 运行时仍待验证。
+**当前进度**　已完成阶段 01～29 的基础实现。[整体产品验收记录](product-acceptance.md)汇总了跨入口复测、已修复问题和待验收边界。后续已完成[真实项目连续使用与性能专项](daily-use.md)、[产品精细化验收](product-polish.md)、[智能编码增强](intelligent-coding.md)、[工程依赖分析与自主任务执行](engineering-execution.md)、[大型项目智能编码与多代理协作](large-project-collaboration.md)、[智能编码质量评测与可靠性](coding-quality.md)、[真实工程任务评测与自主编码](field-evaluation.md)、[自主软件工程与规格验收](autonomous-delivery.md)、[跨模块分阶段交付](staged-delivery.md)、[复杂工程任务与自主编码效率](coding-efficiency.md)、[复杂任务自主决策与持续纠错](adaptive-execution.md)、[真实模型可靠性与执行效率](model-reliability.md)、[智能编码与跨模块实战](coding-core.md)、[ChatGPT 订阅与端到端交付](chatgpt-subscription.md)和[订阅效率与长任务执行](chatgpt-subscription.md#6-订阅效率与长任务执行)。完整 Pet.app 窗口与 Linux 运行时仍待验证。
 
 **阅读方式**　已完成表示该阶段的基础范围已实现。后续增强仍按下列顺序推进。命令和交互示例在对应阶段完成前属于设计目标，现有功能以 [使用说明](../README.md) 为准。
 
@@ -241,11 +241,96 @@
 - 多个只读角色按相同 `review_id` 独立复核命题，汇总支持、反对和缺失证据。分歧时提示回查源码和测试。
 - 可选的智谱实测在独立合成项目中修改核心实现和调用方，使用固定的边界输入核对结果。
 
+## 真实工程任务评测与自主编码（已实现）
+
+[使用与验收手册](field-evaluation.md) · [工程任务集](../scripts/verify_field.py) · [历史对比](../crates/baiji-app/src/evaluation/history.rs) · [工作区依赖](../crates/baiji-app/src/verification/workspace.rs)
+
+- 通过 `todo split` 拆解过大的任务，保留父项、已有证据和独立验收，明确继续后按剩余子项执行。
+- 识别编译器、断言和运行时栈帧中的工作区位置，在修复时提示回查调用方。
+- 按 Rust 本地包依赖关系检查间接消费者，支持离线预览受影响的命令。
+- 通过 `baiji eval --baseline` 比较多轮报告，识别功能退化、样本变化和可选资源阈值超限。
+
+## 自主软件工程与规格验收（已实现）
+
+[使用与验收手册](autonomous-delivery.md) · [结构检查](../crates/baiji-harness/src/design.rs) · [回环测试](../scripts/verify_delivery.py) · [ChatGPT 订阅实测](../tests/live_chatgpt.rs)
+
+- 结构化设计模式梳理可观察需求、跨模块设计、待办和验收数据，起草阶段只允许修改本次草稿。
+- 批准前核对每条需求是否关联任务和用例，命令行按文件摘要确认审批范围。
+- 实施、生成回归测试后，项目预设的用例运行程序按顺序接收输入，验证结果可用于后续修复和独立复查。
+
+## 复杂工程自主交付与项目级协作（已实现）
+
+[分阶段交付手册](staged-delivery.md) · [阶段策略](../crates/baiji-harness/src/delivery.rs) · [隔离回归](../scripts/verify_stages.py) · [真实模型用例](../tests/live_chatgpt.rs)
+
+- 规格声明阶段、前置依赖、需求和必改文件，核对依赖图与文件归属后再批准。
+- 按依赖顺序推进任务，记录已审查文件的内容指纹，恢复和交付时检查外部改动。
+- 在写入前检查新增冲突标记、未实现占位、部分调试和测试问题及语法错误。
+- `baiji eval --require-delivery` 要求具备阶段完成、已审查文件、规格用例和额外项目检查证据。
+
+## 复杂工程任务与自主编码效率（已实现）
+
+[操作与验收手册](coding-efficiency.md) · [按行编辑](../crates/baiji-tools/src/tools/edit/lines.rs) · [请求去重](../crates/baiji-agent/src/runtime/read_pages.rs) · [多文件迁移](../tests/live_quality/migration.rs)
+
+- 根据版本和完整行范围替换重复片段，冲突后重新核对文件。审批前的错误提示不返回原文。
+- 当前阶段完成后由运行时结束中间轮次，减少越界尝试。最后阶段保留总结和独立验证。
+- 合并请求内重复的行区间，记录重复读取、编辑失败类别和上下文节省估算。
+- 增加首次实施验收、真实工程副本的三文件功能改造，以及智谱隔离 Rust 和 TypeScript 迁移任务。
+
+## 复杂任务自主决策与持续纠错（基础功能已实现，真实模型澄清稳定性待验收）
+
+[操作与验收手册](adaptive-execution.md) · [规格检查](../crates/baiji-harness/src/design.rs) · [修复策略](../crates/baiji-app/src/verification/repair.rs) · [重复评测](../scripts/repeat_coding.py)
+
+- 对结构化规格的未决问题提供明确反馈，允许回答后仅修改草稿，等待重新审阅。
+- 同一次重排可补充前置工作，保留已有任务编号和完成证据。失败时整次回退。
+- 根据错误类别、重复位置和检查退化调整排查方向。重复编辑失败时提示缩小读取范围。
+- 统计实际变更路径与项目验证规则的匹配情况，支持显式要求全部匹配。
+- 离线比较相同用例的多份结果。真实模型隔离任务可重复采样并按已知场景重跑失败项。
+
+智谱隔离双轮采样中，动态重排、Rust 和 TypeScript 迁移均通过。需求澄清最后两次复测通过一次，需继续排查起草阶段的运行时失败。详情见[验收记录](adaptive-execution.md)。
+
+## 真实模型可靠性与执行效率（已实现，持续采样）
+
+[操作和验收手册](model-reliability.md) · [流式计时](../crates/baiji-agent/src/runtime/timing.rs) · [故障注入](../scripts/verify_reliability.py) · [订阅采样](../scripts/repeat_coding.py)
+
+- 区分等待首个有效输出、推理、文本、工具参数及收尾时间。全局可设置空闲与单次响应等待上限。
+- 在有效写入之后直接检查完整草稿，不再要求模型额外总结。未完成的结构化草稿支持显式恢复，仍需单独审批。
+- 允许单独配置草稿推理强度，明确记录各轮结果。重复读取触发停止保护前先提示一次，保留原有阈值。
+- 对仅有心跳、推理过长、半截工具参数和已完成写入后的超时进行隔离回归。
+
+智谱容量澄清场景的默认强度对照中有一次达到 150 秒的阶段上限。单独请求 `low` 后五次通过，起草加修订的耗时中位数为 18.17 秒。默认设置继续继承通用推理强度，详见[实测记录](model-reliability.md)。
+
+## 智能编码与跨模块实战（基础能力已实现，持续实测）
+
+[操作和实测记录](coding-core.md) · [推理选择](../crates/baiji-agent/src/runtime/effort.rs) · [任务选码](../crates/baiji-tools/src/knowledge/task.rs) · [接口迁移](../crates/baiji-tools/src/knowledge/migration.rs)
+
+- 在用户指定的思考上限内，结合任务类型、实际编辑范围和失败信号选择请求档位。
+- 从多个业务入口或符号定位实现、调用链和测试，区分同名接口和模块范围。
+- 从迁移前报告核对旧调用方是否仍存在并改用新接口，覆盖保留或移除旧入口两种需求。
+- 用运费计算和预约窗口任务检验真实模型自行选码、修改及纠错。另在 Rust 工程副本中比较改名前后的实际调用方。
+
+## ChatGPT 订阅与端到端交付（已实现）
+
+[使用与验收手册](chatgpt-subscription.md) · [订阅适配器](../crates/baiji-ai/src/chatgpt.rs) · [隔离测试](../scripts/verify_chatgpt.py) · [真实交付](../tests/live_chatgpt.rs)
+
+- 新配置默认使用 ChatGPT 订阅。首次向导、配置切换、诊断和桌面端状态支持 Codex 登录。
+- 复用 Baiji 的工具注册、审批、文件变更和任务恢复流程。只在完整结构化响应确认后执行工具。
+- 通过已批准的测试输入检查预设错误实现，记录是否检出缺陷。完整交付依旧需要额外项目验证。
+- 实战抽样和综合验收的真实模型入口使用 ChatGPT。旧阶段的其他供应商实测数据只保留为历史记录。
+
 ## 每阶段的执行与验收
 
 1. 核对当前代码、上阶段停点和可复用能力，保留已有改动。
 2. 明确功能边界、兼容策略和验收场景，按现有 crate 依赖方向实现。
 3. 补充正常、异常、取消、权限及旧数据回归测试。
-4. 使用隔离项目做真实场景验证，需要真实模型时使用已授权的智谱接口。
+4. 使用隔离项目做真实场景验证，需要真实模型时使用已授权的 ChatGPT 订阅，保留隔离数据和独立检查。
 5. 执行格式、Clippy、构建和工作区测试，分别记录模拟验证、真实联调与未验证项。
 6. 更新文档和阶段进度。后续“继续下一阶段”按编号推进，除非用户重新指定优先级。
+
+## 订阅效率与长任务执行（已实现，持续实测）
+
+[使用与验收记录](chatgpt-subscription.md#6-订阅效率与长任务执行) · [请求精简](../crates/baiji-agent/src/runtime/request_view.rs) · [阶段约束](../crates/baiji-harness/src/delivery.rs) · [实战评测](../scripts/repeat_coding.py)
+
+- 逐行处理 Codex 事件，用真实活动更新等待状态。保留完整回答和工具批次的校验。
+- 精简内置工具说明，按需取回较早的读取结果，保留当前编辑、失败记录和最近的工具批次。
+- 根据已批准的输出文件、未完成任务和直接依赖指导下一次调用。阶段结束后收回写入工具。
+- 分开记录请求字节数、实际 Token、首个信号、最长等待间隔和独立验收结果。

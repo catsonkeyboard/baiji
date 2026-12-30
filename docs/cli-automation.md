@@ -4,6 +4,14 @@
 
 ## 1. 选择脚本入口
 
+`--design --stages` 请求起草[分阶段规格](staged-delivery.md)。`task.delivery` 提供当前阶段、就绪列表、完成数及已审查文件数。离线评测可使用 `--require-delivery` 检查全部阶段、规格用例和额外项目检查，证据不足返回 3。
+
+`--design` 在新会话起草结构化规格。`baiji spec check <规格名> --json` 离线返回覆盖情况、摘要和 `runner_configured`。用 `--session <id> --approve-spec <摘要> -e <实施要求>` 批准已审阅的文件。`verification.cases_planned`、`cases_passed` 和 `checks[].spec_runner` 描述批量用例结果。详见[规格验收手册](autonomous-delivery.md)。
+
+可用 `baiji eval capacity=run.json --baseline last.json --fail-on-regression` 比较历史评测。启用退化门槛后，不可比或退化均返回退出码 4。`task.next_id` 和 `task.next_parent_id` 提供后续步骤与关联父项，`verification.checks[].location` 可包含失败位置。详见[真实工程评测](field-evaluation.md)。
+
+`--clarify` 只修订当前会话有待确认问题的结构化草稿。`task.open_questions` 给出数量，`next_action=answer_questions` 提示先回答。`verification.coverage` 和 `strategy` 提供路径覆盖和建议排查方向。见[操作手册](adaptive-execution.md)。
+
 已有执行结果可用 `baiji eval capacity=run-a.json capacity=run-b.json --json` 离线比较。该命令有独立的报告格式和退出码。严格行为检查、输入限制与数据可比性见[编码质量评测](coding-quality.md)。
 
 | 需求 | 用法 | 标准输出 |
@@ -96,6 +104,9 @@ sys.exit(code)
 | `duration_ms` | 自命令开始处理至生成结果的累计毫秒数 |
 | [`accounting`](usage.md) | 启用记录时报告本次调用的综合统计、预算状态、币种和未保存记录数 |
 | `usage` | 主模型输入、输出、总 Token、缓存读写 Token 和估算标记 |
+| [`usage.effort`](coding-core.md) | 按主模型轮次统计请求的思考档位和最后一次选择依据。未指定档位的轮次不计入 |
+| [`usage.model_timing`](model-reliability.md) | 可选。主模型等待、分阶段耗时、最长间隔、工具批次用时及最近一次超时的类别和环节。`baiji eval` 按模型汇总并定位发生过超时的样本 |
+| [`usage.coding`](coding-efficiency.md) | 可选。成功读取、完全重复读取、请求省略的估算 Token、成功编辑次数及按原因汇总的失败次数。`baiji eval --require-first-pass` 可用于首次实施验收 |
 | `tools`、`tool_count`、`tools_truncated` | 按结束顺序记录工具调用。结果最多保留前 1,024 条明细，计数仍覆盖全部 |
 | `failed_tools`、`denied_tools` | 错误结果总数及其中被拒绝的调用数，两个数不能相加 |
 | `changes`、`changes_complete` | 内置文件工具记录的文件变化及日志是否完整。仅覆盖本次手动输入与其接力和修复 |
@@ -105,6 +116,7 @@ sys.exit(code)
 
 - `usage.input_tokens` 与 `usage.output_tokens` 相加得到 `total_tokens`。`cache_read_tokens`、`cache_write_tokens` 为供应商上报的缓存信息，不要重复加入总量。主模型未上报用量时使用运行时估算，只要有一轮使用估算，`estimated` 就为 true。未返回用量的中断请求及其他服务的实际计费可能不同。
 - `accounting.totals` 已包含本次主任务、子代理和摘要等来源。`estimated_requests` 标识估算用量的次数，`unpriced_requests` 为未计价次数，完全没有价格时 `estimated_cost` 为 null。`accounting.budgets` 使用当前日月的本地累计数据，`budget_unavailable` 和 `dropped_records` 提示读取或写入异常。请勿把 `accounting` 与 `usage`、`subagents` 相加。
+- `verification.mutants_planned` 和 `mutants_detected` 记录已配置的错误实现及被识别数量。`checks[].spec_mutant` 表示故障对照检查，不计作独立项目检查。详见[交付验收](chatgpt-subscription.md)。
 - `verification.behavior_planned` 和 `behavior_passed` 表示 JSON 断言总数和通过数，`checks[].expects_json` 标识具体检查。`plan_id` 是包含期望值的检查计划标识，存在检查时为 16 位十六进制字符串。`behavior` 表示行为检查失败类别。
 - `subagents.reviews` 含 `confirmed`、`rejected`、`disputed`、`inconclusive` 四项批次复核组数，不导出复核命题和证据。
 - `subagents.shared_files` 为各批次重叠关注路径数之和。`token_limit` 和 `budget_used` 是共享子任务预算与计入该预算的 Token。预算关闭时两者为 0。`attempts` 增加 `focus_count`、`max_turns` 和 `truncated`，不导出关注路径。详见[协作手册](large-project-collaboration.md)。
