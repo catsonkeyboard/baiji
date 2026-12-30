@@ -260,16 +260,46 @@ impl AgentTool for BashTool {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput> {
-        self.run(args, None).await
+        self.run(args, None, None, false).await
     }
 
     async fn execute_json_check(&self, args: Value, expected: &Value) -> Result<ToolOutput> {
-        self.run(args, Some(expected)).await
+        self.run(args, Some(expected), None, false).await
+    }
+
+    async fn execute_case_check(
+        &self,
+        args: Value,
+        expected: &Value,
+        input: &[u8],
+    ) -> Result<ToolOutput> {
+        if input.len() > 65536 || !expected.is_array() {
+            return Ok(ToolOutput::err("Invalid design case batch"));
+        }
+        self.run(args, Some(expected), Some(input), false).await
+    }
+
+    async fn execute_mutant_check(
+        &self,
+        args: Value,
+        expected: &Value,
+        input: &[u8],
+    ) -> Result<ToolOutput> {
+        if input.len() > 65536 || expected.as_array().is_none_or(|v| v.is_empty()) {
+            return Ok(ToolOutput::err("Invalid mutation batch"));
+        }
+        self.run(args, Some(expected), Some(input), true).await
     }
 }
 
 impl BashTool {
-    async fn run(&self, args: Value, expected: Option<&Value>) -> Result<ToolOutput> {
+    async fn run(
+        &self,
+        args: Value,
+        expected: Option<&Value>,
+        input: Option<&[u8]>,
+        mutant: bool,
+    ) -> Result<ToolOutput> {
         let Some(command) = args["command"].as_str() else {
             return Ok(ToolOutput::err(
                 "[Error] missing required argument 'command'",
@@ -310,7 +340,11 @@ impl BashTool {
         cmd.arg("-c")
             .arg(command)
             .current_dir(&self.env.workdir)
-            .stdin(std::process::Stdio::null())
+            .stdin(if input.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         // 独立进程组：超时/取消时可整组击杀，不残留孙进程
@@ -327,7 +361,18 @@ impl BashTool {
         let (err_buf, err_task) = spawn_capture(child.stderr.take());
 
         // 等主进程退出（而不是等管道 EOF：后台子进程会一直持有管道）
-        let status = match tokio::time::timeout(timeout, child.wait()).await {
+        let run = async {
+            if let Some(input) = input {
+                use tokio::io::AsyncWriteExt;
+                let mut stdin = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("missing input pipe"))?;
+                stdin.write_all(input).await?;
+            }
+            child.wait().await
+        };
+        let status = match tokio::time::timeout(timeout, run).await {
             Ok(Ok(status)) => status,
             Ok(Err(e)) => return Ok(ToolOutput::err(format!("[Error] waiting for command: {e}"))),
             Err(_) => {
@@ -385,7 +430,42 @@ impl BashTool {
                 ToolOutput::err("JSON check failed: incomplete stdout")
             } else {
                 match baiji_agent::parse_unique_json(&captured.data) {
+                    Ok(actual) if mutant => match actual.as_array().zip(expected.as_array()) {
+                        Some((got, want))
+                            if got.len() == want.len()
+                                && got.iter().zip(want).all(|(a, b)| {
+                                    std::mem::discriminant(a) == std::mem::discriminant(b)
+                                }) =>
+                        {
+                            if got != want {
+                                ToolOutput::ok(
+                                    "Approved cases distinguished the faulty implementation",
+                                )
+                            } else {
+                                ToolOutput::err(
+                                    "Approved cases did not distinguish the faulty implementation. Review case coverage.",
+                                )
+                            }
+                        }
+                        _ => ToolOutput::err(
+                            "Mutation check requires matching result count and JSON types",
+                        ),
+                    },
                     Ok(actual) if &actual == expected => ToolOutput::ok("JSON expectation passed"),
+                    Ok(actual) if input.is_some() => {
+                        match actual.as_array().zip(expected.as_array()) {
+                            Some((got, want)) if got.len() == want.len() => {
+                                let first =
+                                    got.iter().zip(want).position(|(a, b)| a != b).unwrap_or(0) + 1;
+                                ToolOutput::err(format!(
+                                    "Design case #{first} failed: unexpected value"
+                                ))
+                            }
+                            _ => ToolOutput::err(
+                                "Design cases require one JSON output per input, in order",
+                            ),
+                        }
+                    }
                     Ok(_) => ToolOutput::err("JSON check failed: unexpected value"),
                     Err(_) => ToolOutput::err("JSON check failed: expected one valid JSON value"),
                 }
@@ -415,11 +495,14 @@ impl BashTool {
         );
 
         let mut combined = format!("exit: {}\n", status.code().unwrap_or(-1));
-        if !stdout.is_empty() {
-            combined.push_str(&format!("\n[stdout]\n{stdout}"));
+        let mut streams = [("stdout", stdout), ("stderr", stderr)];
+        if !success && streams[0].1.len() >= self.env.max_output_bytes {
+            streams.swap(0, 1);
         }
-        if !stderr.is_empty() {
-            combined.push_str(&format!("\n[stderr]\n{stderr}"));
+        for (name, body) in streams {
+            if !body.is_empty() {
+                combined.push_str(&format!("\n[{name}]\n{body}"));
+            }
         }
 
         let (delivered, truncated_at, truncated_tokens) = self.env.truncate_with_meta(&combined);
@@ -490,6 +573,65 @@ mod tests {
             assert_eq!(!out.is_error, ok, "{command}");
             assert!(!out.content.contains("CANARY") && !out.content.contains("OTHER"));
         }
+    }
+
+    #[tokio::test]
+    async fn case_runner_streams_inputs_without_shell_interpolation_or_expected_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = BashTool::new(Arc::new(ExecutionEnv::new(dir.path())));
+        let input = serde_json::json!(["$(touch ran)", "PRIVATE-INPUT"]);
+        let bytes = serde_json::to_vec(&input).unwrap();
+        let args = serde_json::json!({"command":"cat"});
+        let ok = tool
+            .execute_case_check(args.clone(), &input, &bytes)
+            .await
+            .unwrap();
+        assert!(!ok.is_error && !ok.content.contains("PRIVATE"));
+        assert!(!dir.path().join("ran").exists());
+        let other = serde_json::json!(["$(touch ran)", "PRIVATE-EXPECTED"]);
+        let fail = tool.execute_case_check(args, &other, &bytes).await.unwrap();
+        assert!(fail.is_error && fail.content.contains("#2") && !fail.content.contains("PRIVATE"));
+        let timeout = tool
+            .execute_case_check(
+                serde_json::json!({"command":"sleep 5","timeout_ms":60}),
+                &input,
+                &vec![32; 65536],
+            )
+            .await
+            .unwrap();
+        assert_eq!(timeout.status, baiji_agent::ToolStatus::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn mutants_require_a_valid_same_shape_counterexample() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = BashTool::new(Arc::new(ExecutionEnv::new(dir.path())));
+        let expected = serde_json::json!([true, false]);
+        for (source, pass) in [
+            ("[true,false]", false),
+            ("[true,true]", true),
+            ("[true,null]", false),
+            ("[false]", false),
+            ("not JSON", false),
+            ("[false, false] extra", false),
+            ("[{\"k\":0,\"k\":1},false]", false),
+        ] {
+            let args = serde_json::json!({"command":"cat"});
+            let result = tool
+                .execute_mutant_check(args, &expected, source.as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(!result.is_error, pass);
+        }
+        let crash = tool
+            .execute_mutant_check(
+                serde_json::json!({"command":"cat; exit 1"}),
+                &expected,
+                b"[false,true]",
+            )
+            .await
+            .unwrap();
+        assert!(crash.is_error);
     }
 
     #[tokio::test]
