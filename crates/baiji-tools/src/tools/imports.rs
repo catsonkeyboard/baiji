@@ -34,12 +34,18 @@ impl AgentTool for ImportsTool {
         true
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        Some(
+            "File/module edges (default incoming). At project root use impact for callers and tests of file, symbol or path#Lnumber. Use migration before and after rename with target 'path#oldName newName [keep]'. Scope with in:relative/dir. Check stale references.",
+        )
+    }
+
     fn description(&self) -> &str {
         "Query import dependency edges of the codebase (impact analysis). \
          direction='outgoing': what a file imports; \
          direction='incoming': which files import the target (who is impacted by changing it). \
          direction='impact': exact project file, symbol or path#L<number>. Prefix the target with in:relative/dir for scoped analysis. Trace direct and indirect callers, \
-         modules and candidate tests before editing. Uses the project root. Other directions match name segments."
+         modules and candidate tests before editing. Uses the project root. For a rename, use direction='migration' before and after editing. Set target to 'path#oldName newName', append ' keep' if the old entry point must remain. Review stale callers and tests."
     }
 
     fn parameters(&self) -> Value {
@@ -47,7 +53,7 @@ impl AgentTool for ImportsTool {
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "File path or module name to analyze"},
-                "direction": {"type": "string", "enum": ["outgoing", "incoming", "impact"], "description": "Edge direction (default incoming)"},
+                "direction": {"type": "string", "enum": ["outgoing", "incoming", "impact", "migration"], "description": "Edge direction (default incoming)"},
                 "path": {"type": "string", "description": "Project root to index (default '.')"}
             },
             "required": ["target"]
@@ -71,10 +77,17 @@ impl AgentTool for ImportsTool {
         let env = self.env.clone();
         let target = target.to_string();
         let direction = direction.to_string();
-        if direction == "impact" {
+        if matches!(direction.as_str(), "impact" | "migration") {
             use crate::knowledge::{Action, Knowledge, Request};
-            let Ok(req) = Request::new(Action::Impact, &target) else {
-                return Ok(ToolOutput::err("Invalid impact target"));
+            let Ok(req) = Request::new(
+                if direction == "migration" {
+                    Action::Migration
+                } else {
+                    Action::Impact
+                },
+                &target,
+            ) else {
+                return Ok(ToolOutput::err("Invalid impact or migration target"));
             };
             if req.query.is_empty()
                 || !matches!((root.canonicalize(), env.workdir.canonicalize()), (Ok(a), Ok(b)) if a == b)

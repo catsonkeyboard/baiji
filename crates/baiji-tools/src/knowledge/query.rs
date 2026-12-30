@@ -1,6 +1,6 @@
 use super::*;
 use graph::Node;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -13,6 +13,7 @@ pub enum Action {
     Search,
     Related,
     Impact,
+    Migration,
     Flow,
     Task,
 }
@@ -26,6 +27,7 @@ impl Action {
             "search" => Self::Search,
             "related" => Self::Related,
             "impact" => Self::Impact,
+            "migration" => Self::Migration,
             "flow" => Self::Flow,
             "task" => Self::Task,
             _ => return None,
@@ -34,7 +36,7 @@ impl Action {
     pub fn query(self) -> bool {
         matches!(
             self,
-            Self::Search | Self::Related | Self::Impact | Self::Flow | Self::Task
+            Self::Search | Self::Related | Self::Impact | Self::Migration | Self::Flow | Self::Task
         )
     }
 }
@@ -69,6 +71,9 @@ impl Request {
             action == Action::Impact || action.query() != text.is_empty(),
             "unexpected or missing index query"
         );
+        if action == Action::Migration {
+            migration::parse(text)?;
+        }
         Ok(Self {
             action,
             query: text.into(),
@@ -101,6 +106,8 @@ pub struct Report {
     pub overview: Option<Overview>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact: Option<Impact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migration: Option<Migration>,
     pub hits: Vec<Hit>,
     pub links: Vec<Link>,
     pub flows: Vec<Vec<Anchor>>,
@@ -126,6 +133,7 @@ impl Report {
             scopes: Vec::new(),
             overview: None,
             impact: None,
+            migration: None,
             hits: vec![],
             links: vec![],
             flows: vec![],
@@ -204,6 +212,9 @@ impl Report {
             }
             flows = &overview.flows;
         }
+        if let Some(audit) = &self.migration {
+            out.push_str(&audit.render());
+        }
         if let Some(impact) = &self.impact {
             out.push_str(&impact.render());
         }
@@ -245,7 +256,7 @@ impl Report {
 }
 
 impl Knowledge {
-    fn rank(&self, q: &str) -> Vec<(Node, f64)> {
+    pub(super) fn rank(&self, q: &str) -> Vec<(Node, f64)> {
         let query = q.trim_matches('"').to_lowercase();
         if query.is_empty() {
             return vec![];
@@ -335,7 +346,7 @@ impl Knowledge {
         ranked
     }
 
-    fn neighbors(&self, node: Node) -> impl Iterator<Item = (&graph::Edge, Node)> {
+    pub(super) fn neighbors(&self, node: Node) -> impl Iterator<Item = (&graph::Edge, Node)> {
         self.graph.edges.iter().filter_map(move |e| {
             let matches = |n: Node| n == node || (node.1.is_none() && n.0 == node.0);
             if matches(e.from) {
@@ -354,18 +365,18 @@ impl Knowledge {
             result.overview = Some(self.overview);
             return Ok(result);
         }
+        if request.action == Action::Task {
+            self.task_report(&request.query, &mut result, cancel)?;
+            return Ok(result);
+        }
         let mut ranked = self.rank(&request.query);
-        let mut named = false;
         if request.action != Action::Search {
             let q = request.query.to_lowercase();
             if let Some((_, entry)) = self
                 .overview
                 .entries
                 .iter()
-                .filter(|(name, _)| {
-                    q == name.to_lowercase()
-                        || request.action == Action::Task && q.contains(&name.to_lowercase())
-                })
+                .filter(|(name, _)| q == name.to_lowercase())
                 .max_by_key(|(name, _)| name.len())
                 && let Some(file) = self.units.iter().position(|u| u.path == entry.path)
                 && let Some(symbol) = self.units[file]
@@ -373,12 +384,11 @@ impl Knowledge {
                     .iter()
                     .position(|s| s.line_start == entry.start && s.name == entry.symbol)
             {
-                named = true;
                 ranked.clear();
                 ranked.push((Node(file, Some(symbol)), 1000.0));
             }
         }
-        let Some(&(first, top)) = ranked.first() else {
+        let Some(&(_, top)) = ranked.first() else {
             return Ok(result);
         };
         let hit = |n: Node, score: f64, reason| Hit {
@@ -394,57 +404,6 @@ impl Knowledge {
                     .take(40)
                     .map(|(n, score)| hit(n, score, "match"))
                     .collect();
-            }
-            Action::Task => {
-                let mut used = HashSet::new();
-                let mut add = |n: Node, score: f64, why| {
-                    if result.hits.len() < 8 && used.insert(n.0) {
-                        result.hits.push(hit(n, score, why));
-                    }
-                };
-                add(first, top, "match");
-                // Reserve space for structural evidence instead of spending
-                // nearly every slot on lexical matches.
-                for (n, score) in ranked.iter().skip(1).take(2) {
-                    if *score >= top * 0.5 {
-                        add(*n, *score, "match");
-                    }
-                }
-                if named {
-                    for node in self.graph.flow_nodes(first, 4).into_iter().flatten() {
-                        add(node, 0.0, "flow");
-                    }
-                }
-                // A strong unambiguous match may be tested indirectly through
-                // callers. Reserve one normal preview slot, never execute it.
-                if first.1.is_some()
-                    && (named
-                        || (top >= 25.0 && ranked.get(1).is_none_or(|(_, score)| *score < top)))
-                {
-                    let anchor = first.anchor(&self.units);
-                    let target = format!("{}#L{}", anchor.path, anchor.start);
-                    let reverse = self.impact(&target, &[], cancel)?;
-                    if let Some(test) = reverse.hits.into_iter().find(|h| h.reason == "test")
-                        && let Some(file) =
-                            self.units.iter().position(|u| u.path == test.anchor.path)
-                        && let Some(symbol) = self.units[file].symbols.iter().position(|s| {
-                            s.line_start == test.anchor.start && s.name == test.anchor.symbol
-                        })
-                    {
-                        add(Node(file, Some(symbol)), 0.0, "test");
-                    }
-                }
-                let mut adjacent = self.neighbors(first).collect::<Vec<_>>();
-                adjacent.sort_by_key(|(e, n)| {
-                    let test = impact::test_path(&self.units[n.0].path);
-                    (e.kind == "import", !test, e.to != first)
-                });
-                for (e, n) in adjacent {
-                    add(n, 0.0, e.kind);
-                }
-                for (n, score) in ranked {
-                    add(n, score, "match");
-                }
             }
             Action::Related | Action::Flow => {
                 let mut seen = BTreeSet::new();

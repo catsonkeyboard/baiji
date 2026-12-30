@@ -126,8 +126,8 @@ pub const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "index",
-        "/index [build|overview|search|related|impact|flow|task] · Explore code or use F6 on a draft",
-        "/index [build|overview|search|related|impact|flow|task] · 浏览项目知识库，F6 为草稿选代码",
+        "/index [build|overview|search|related|impact|migration|flow|task] · Explore code or use F6 on a draft",
+        "/index [build|overview|search|related|impact|migration|flow|task] · 浏览项目知识库，F6 为草稿选代码",
     ),
     (
         "keys",

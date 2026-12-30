@@ -24,6 +24,18 @@ fn details(p: &Panel, r: &Report, lang: Lang, t: Theme, width: usize) -> Vec<Lin
     for scope in &r.scopes {
         add(&format!("in:{}", scope.display()), accent);
     }
+    if let Some(m) = &r.migration {
+        add(
+            &lang.migration_summary(m.status, m.old_users, m.new_users),
+            accent,
+        );
+        if m.limited {
+            add(word(Scoped), muted);
+        }
+        for file in &m.tests {
+            add(file, text);
+        }
+    }
     if let Some(impact) = &r.impact {
         if impact.ambiguous {
             add(word(Ambiguous), accent);

@@ -261,11 +261,17 @@ impl AgentTool for SearchTool {
         true
     }
 
+    fn concise_description(&self) -> Option<&str> {
+        Some(
+            "Static symbol search (default symbols, limit 20). Use mode=task with exact identifiers or path#symbol roots to locate implementations, callers and tests. related=edges, flow=calls, overview=architecture. Scope task/related/flow with in:relative/dir. Read relevant spans together.",
+        )
+    }
+
     fn description(&self) -> &str {
         "Keyword search over the project's symbol index (BM25-ranked, no exact regex needed). \
          Returns symbol anchors like 'src/foo.rs:L12-40' with the declaration line — \
          read the spans with offset/limit. Use grep for exact pattern matching; \
-         use this to find relevant code by keywords. At the project root mode=related shows incoming and outgoing edges, mode=flow traces possible calls, mode=task recommends spans, and mode=overview shows architecture. Prefix related/flow/task queries with in:relative/dir (up to eight) for large workspaces. These are static hints."
+         use this to find relevant code by keywords. At the project root mode=related shows incoming and outgoing edges, mode=flow traces possible calls, mode=task recommends implementations, callers and tests for up to three roots. Include exact identifiers and module terms or several path#symbol anchors, and mode=overview shows architecture. Prefix related/flow/task queries with in:relative/dir (up to eight) for large workspaces. These are static hints."
     }
 
     fn parameters(&self) -> Value {

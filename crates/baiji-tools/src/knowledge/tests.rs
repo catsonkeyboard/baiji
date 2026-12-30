@@ -605,3 +605,161 @@ fn scoped_indexes_are_order_independent_incremental_and_respect_workspace_ignore
         assert!(Request::parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[tokio::test]
+async fn migration_distinguishes_real_legacy_consumers_and_unrelated_names() {
+    let f = Fixture::new();
+    f.write("billing.py", "def rate(n):\n    return n\n");
+    f.write(
+        "api.py",
+        "from billing import rate\ndef charge():\n    return rate(3)\n",
+    );
+    f.write(
+        "tests/test_api.py",
+        "from api import charge\ndef test_total():\n    assert charge()==3\n",
+    );
+    f.write("other.py", "def rate(n):\n    return n-1\n");
+    f.write(
+        "outsider.py",
+        "from other import rate\ndef unrelated():\n    return rate(5)\n",
+    );
+    let query = "migration billing.py#rate quote";
+    let before = f.run(query).migration.unwrap();
+    assert_eq!(before.status, "replacement_missing");
+    assert_eq!(before.old_users, 1);
+    f.write("billing.py", "def quote(n):\n    return n\n");
+    let missing = f.run(query);
+    assert_eq!(
+        missing.migration.as_ref().unwrap().status,
+        "stale_candidates"
+    );
+    assert_eq!(missing.hits.len(), 2);
+    assert_eq!(missing.hits[1].anchor.path, "api.py");
+    assert_eq!(missing.hits[1].anchor.start, 3);
+    assert_eq!(missing.migration.unwrap().tests, ["tests/test_api.py"]);
+    assert_eq!(f.run("impact rate").hits[0].anchor.path, "other.py");
+    f.write(
+        "api.py",
+        "from billing import quote\ndef charge():\n    return quote(3)\n",
+    );
+    let after = f.run(query).migration.unwrap();
+    assert_eq!((after.old_users, after.new_users), (0, 1));
+    assert_eq!(after.status, "no_known_old_users");
+    assert_eq!(
+        f.run(&format!("{query} keep")).migration.unwrap().status,
+        "compatibility_missing"
+    );
+    f.write(
+        "billing.py",
+        "def rate(n):\n    return quote(n)\ndef quote(n):\n    return n\n",
+    );
+    let tool = ImportsTool::new(Arc::new(f.env.clone()));
+    let result = tool
+        .execute(json!({"direction":"migration","target":"billing.py#rate quote keep"}))
+        .await
+        .unwrap();
+    assert!(result.content.contains("review_compatibility") && !result.is_error);
+    f.write(
+        "billing.py",
+        "def rate(): pass\ndef rate(): pass\ndef quote(): pass\n",
+    );
+    assert_eq!(f.run(query).migration.unwrap().status, "ambiguous");
+    for invalid in [
+        "migration rate fee",
+        "migration ../a#rate fee",
+        "migration a#x x",
+        "migration a#x y bad",
+    ] {
+        assert!(Request::parse(invalid).is_err());
+    }
+}
+
+#[test]
+fn two_task_anchors_share_a_bounded_budget_with_both_test_routes() {
+    let f = Fixture::new();
+    for (module, symbol) in [("tariff", "shipment_cost"), ("windows", "within_slot")] {
+        f.write(
+            &format!("domain/{module}.py"),
+            &format!("def {symbol}(n):\n    return n\n"),
+        );
+        f.write(&format!("api/{module}.py"),&format!("from domain.{module} import {symbol}\ndef apply_{module}(n):\n    return {symbol}(n)\n"));
+        f.write(&format!("tests/test_{module}.py"),&format!("from api.{module} import apply_{module}\ndef test_{module}():\n    assert apply_{module}(1)\n"));
+    }
+    for i in 0..20 {
+        f.write(
+            &format!("noise/r{i}.py"),
+            &format!("def shipment_cost_{i}(n):\n    return n\n"),
+        );
+    }
+    f.write(
+        ".baiji/flows.json",
+        r#"{"运费":"domain/tariff.py#shipment_cost","预约":"domain/windows.py#within_slot"}"#,
+    );
+    for query in [
+        "task 调整运费和预约规则",
+        "task change shipment_cost and within_slot",
+        "task domain/tariff.py#shipment_cost domain/windows.py#within_slot",
+    ] {
+        let report = f.run(query);
+        let paths: Vec<_> = report.hits.iter().map(|h| h.anchor.path.as_str()).collect();
+        assert!(paths.len() <= 8);
+        assert!(!paths.iter().any(|p| p.starts_with("noise/")), "{paths:?}");
+        for file in [
+            "domain/tariff.py",
+            "domain/windows.py",
+            "api/tariff.py",
+            "api/windows.py",
+            "tests/test_tariff.py",
+            "tests/test_windows.py",
+        ] {
+            assert!(paths.contains(&file), "{query} {file} {paths:?}");
+        }
+        assert!(
+            report
+                .links
+                .iter()
+                .any(|l| l.from.path == "api/windows.py" && l.to.path == "domain/windows.py")
+        );
+    }
+    let scoped = f.run("task in:api in:domain shipment_cost within_slot");
+    assert!(
+        !scoped
+            .hits
+            .iter()
+            .any(|h| h.anchor.path.starts_with("tests/"))
+    );
+}
+
+#[test]
+fn task_names_are_disambiguated_by_module_but_equal_scores_do_not_claim_a_route() {
+    let f = Fixture::new();
+    f.write("archive/fee.py", "def charge(n):\n    return n\n");
+    f.write("billing/fee.py", "def charge(n):\n    return n\n");
+    f.write(
+        "service.py",
+        "from billing.fee import charge\ndef handle(n):\n    return charge(n)\n",
+    );
+    let ambiguous = f.run("task charge");
+    assert!(ambiguous.links.is_empty());
+    assert!(
+        ambiguous
+            .hits
+            .iter()
+            .take(2)
+            .all(|h| h.reason == "candidate")
+    );
+    let report = f.run("task fix billing charge");
+    assert_eq!(report.hits[0].anchor.path, "billing/fee.py");
+    assert!(
+        !report
+            .hits
+            .iter()
+            .any(|h| h.anchor.path == "archive/fee.py")
+    );
+    assert!(report.hits.iter().any(|h| h.anchor.path == "service.py"));
+    assert!(
+        f.run("task in:archive billing/fee.py#charge")
+            .hits
+            .is_empty()
+    );
+}

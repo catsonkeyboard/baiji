@@ -64,8 +64,8 @@ impl Lang {
                 "无法读取或更新索引，请检查权限或稍后按 F5 重试。",
             ),
             Usage => (
-                "Use /index [status|build|refresh|rebuild|overview] or /index impact [target] or /index <search|related|flow|task> <query>",
-                "用法 /index [status|build|refresh|rebuild|overview] 或 /index impact [目标] 或 /index <search|related|flow|task> <关键词>",
+                "Use /index [status|build|refresh|rebuild|overview] or /index impact [target] or /index <search|related|migration|flow|task> <query>",
+                "用法 /index [status|build|refresh|rebuild|overview] 或 /index impact [目标] 或 /index <search|related|migration|flow|task> <关键词>",
             ),
             Empty => (
                 "No selected results. Try a symbol or path.",
@@ -132,6 +132,7 @@ impl Lang {
             Action::Rebuild => ("Rebuild", "重建"),
             Action::Status => ("Last snapshot", "上次快照"),
             Action::Overview => ("Overview", "架构概览"),
+            Action::Migration => ("API migration", "接口迁移"),
             Action::Impact => ("Impact", "变更影响"),
             Action::Related => ("Related", "关联搜索"),
             Action::Search => ("Search", "符号搜索"),
@@ -139,6 +140,24 @@ impl Lang {
             Action::Task => ("Task", "按任务选代码"),
         };
         if self == Self::Zh { zh } else { en }
+    }
+    pub(crate) fn migration_summary(self, status: &str, old: usize, new: usize) -> String {
+        let label = match status {
+            "unresolved" => ("Target not found", "未找到目标声明"),
+            "ambiguous" => ("Ambiguous declaration", "存在多个候选声明"),
+            "replacement_missing" => ("Replacement missing", "缺少新声明"),
+            "compatibility_missing" => ("Legacy entry missing", "缺少兼容入口"),
+            "stale_candidates" => ("Check stale references", "检查残留引用"),
+            "review_compatibility" => ("Review both contracts", "复核新旧契约"),
+            "old_declaration_present" => ("Old declaration present", "旧声明仍在"),
+            "no_known_old_users" => ("No known legacy users", "未发现已知旧引用"),
+            _ => ("Incomplete analysis", "分析范围不完整"),
+        };
+        if self == Self::Zh {
+            format!("{} · 旧引用 {old} · 新引用 {new}", label.1)
+        } else {
+            format!("{} · old users {old} · new users {new}", label.0)
+        }
     }
     pub(crate) fn index_stats(self, s: &Stats) -> [String; 2] {
         let storage = self.index_word(if s.persisted {

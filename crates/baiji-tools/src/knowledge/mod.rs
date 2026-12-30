@@ -3,8 +3,11 @@
 mod graph;
 mod impact;
 pub use impact::{Affected, Impact, ReviewGroup};
+mod migration;
+pub use migration::Migration;
 mod query;
 mod store;
+mod task;
 #[cfg(test)]
 mod tests;
 
@@ -135,7 +138,9 @@ impl Knowledge {
             book.stats.symbols = book.units.iter().map(|f| f.symbols.len()).sum();
             book.stats.edges = book.graph.len();
         }
-        let mut report = if request.action == Action::Impact {
+        let mut report = if request.action == Action::Migration {
+            book.migration(request, cancel)?
+        } else if request.action == Action::Impact {
             let selected;
             let targets = if request.scopes.is_empty() {
                 changes
