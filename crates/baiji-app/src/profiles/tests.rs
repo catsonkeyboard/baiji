@@ -249,3 +249,37 @@ fn discovery_filter_uses_only_confirmed_capabilities_and_reported_context() {
     assert!(filter("", Filter::Vision).is_empty());
     assert!(filter("", Filter::Reasoning).is_empty());
 }
+
+#[test]
+fn subscription_switch_preserves_the_prior_key_only_in_its_own_profile() {
+    let mut t = Fixture::new();
+    let mut draft = t.lib.draft(None).unwrap();
+    draft.set(Field::Name, "subscription");
+    draft.set(Field::Vendor, "chatgpt");
+    draft.set(Field::Key, "wrong-key");
+    assert!(matches!(t.lib.prepare(&draft), Err(Error::Key)));
+    draft.set(Field::Key, "");
+    t.save(t.lib.prepare(&draft).unwrap()).unwrap();
+    let preview = t.lib.select("subscription", None).unwrap();
+    assert_eq!(preview.card.protocol, "chatgpt");
+    assert_eq!(
+        preview.card.model.as_deref(),
+        Some(baiji_ai::chatgpt::DEFAULT_MODEL)
+    );
+    t.save(preview).unwrap();
+    assert!(t.settings.api_key.is_empty());
+    assert_eq!(t.settings.vendor, "chatgpt");
+    let value = t.disk();
+    assert!(value.get("api_key").is_none() && value.get("endpoint").is_none());
+    assert_eq!(
+        value["model_profiles"]["saved"]["main"]["api_key"],
+        "original-secret"
+    );
+    assert_eq!(
+        settings::provider_config(&t.settings).unwrap().protocol,
+        baiji_ai::Protocol::ChatGPT
+    );
+    t.save(t.lib.select("main", None).unwrap()).unwrap();
+    assert_eq!(t.settings.api_key, "original-secret");
+    assert_eq!(t.settings.model.as_deref(), Some("first"));
+}

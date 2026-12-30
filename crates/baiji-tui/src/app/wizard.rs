@@ -97,7 +97,18 @@ impl ConfigWizard {
 pub(super) fn vendor_rows() -> Vec<String> {
     baiji_ai::all_vendors()
         .iter()
-        .map(|v| format!("{}  ·  {}  ·  {}", v.id, v.display_name, v.api_key_env))
+        .map(|v| {
+            format!(
+                "{}  ·  {}  ·  {}",
+                v.id,
+                v.display_name,
+                if v.subscription() {
+                    "codex login"
+                } else {
+                    v.api_key_env
+                }
+            )
+        })
         .collect()
 }
 
@@ -195,7 +206,18 @@ impl App {
                 let wizard = self.wizard.as_mut().unwrap();
                 wizard.vendor = id;
                 wizard.endpoint = None;
-                wizard.step = WizardStep::Endpoint;
+                if vendors.subscription() {
+                    wizard.api_key.clear();
+                    wizard.step = WizardStep::Model;
+                    wizard.models = vec![baiji_ai::ModelInfo {
+                        id: baiji_ai::chatgpt::DEFAULT_MODEL.into(),
+                        ..Default::default()
+                    }];
+                    wizard.discovery = None;
+                    wizard.models_error = None;
+                } else {
+                    wizard.step = WizardStep::Endpoint;
+                }
                 wizard.selected = 0;
             }
             WizardStep::Endpoint => {
@@ -338,10 +360,14 @@ impl App {
             settings::KeyUpdate::Keep
         };
         let new_settings = RuntimeSettings {
-            vendor: wizard.vendor,
+            vendor: wizard.vendor.clone(),
             endpoint: wizard.endpoint,
             base_url: self.settings.base_url.clone(),
-            protocol: self.settings.protocol.clone(),
+            protocol: if wizard.vendor == "chatgpt" {
+                None
+            } else {
+                self.settings.protocol.clone()
+            },
             model: wizard.model,
             api_key,
             // 向导不动思考级别与外部 agent，保留当前运行中的值。

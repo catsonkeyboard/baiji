@@ -240,7 +240,8 @@ def main(version, db, target, require_clean):
         binary, packages = build(src, target)
         verification = verify_binary(binary, target, version)
         sample = json.loads((src / "config.sample.json").read_bytes())
-        require(sample.get("api_key") == "$ZHIPU_API_KEY", "Check the example credential reference")
+        require(sample.get("vendor") == "chatgpt" and sample.get("api_key") is None
+                and "model_profiles" not in sample, "Check the keyless subscription example")
         files = {
             "bin/baiji": binary.read_bytes(), "config.sample.json": (src / "config.sample.json").read_bytes(),
             "LICENSE": (src / "LICENSE").read_bytes(), "README.md": (ROOT / "docs/rc-install.md").read_bytes(),

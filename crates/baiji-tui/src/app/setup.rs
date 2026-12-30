@@ -121,7 +121,7 @@ impl<'a> Wizard<'a> {
                 .models
                 .iter()
                 .position(|entry| entry.id == self.model.text())
-                .unwrap_or(self.models.len() + 1),
+                .unwrap_or(self.models.len() + usize::from(!self.vendor.subscription())),
             _ => 0,
         };
     }
@@ -132,6 +132,7 @@ impl<'a> Wizard<'a> {
             Step::Vendor => Step::Language,
             Step::Endpoint => Step::Vendor,
             Step::Key => Step::Endpoint,
+            Step::Model if self.vendor.subscription() => Step::Vendor,
             Step::Model => Step::Key,
             Step::Manual => Step::Model,
             Step::Review if self.manual => Step::Manual,
@@ -212,7 +213,23 @@ impl<'a> Wizard<'a> {
                         .map(|e| e.name);
                     self.vendor = vendor;
                 }
-                self.go(Step::Endpoint);
+                if self.vendor.subscription() {
+                    self.endpoint = None;
+                    self.key.clear();
+                    self.listed = false;
+                    let id = if self.setup.same_vendor(self.vendor) {
+                        self.setup.initial().configured_model()
+                    } else {
+                        None
+                    };
+                    self.models = vec![ModelInfo {
+                        id: id.unwrap_or(baiji_ai::chatgpt::DEFAULT_MODEL).into(),
+                        ..Default::default()
+                    }];
+                    self.go(Step::Model);
+                } else {
+                    self.go(Step::Endpoint);
+                }
             }
             Step::Endpoint => {
                 let endpoint = self
@@ -253,7 +270,7 @@ impl<'a> Wizard<'a> {
                     self.model.set(&entry.id);
                     self.manual = false;
                     self.go(Step::Review);
-                } else if self.selected == self.models.len() {
+                } else if self.selected == self.models.len() && !self.vendor.subscription() {
                     self.probe();
                 } else {
                     self.go(Step::Manual);
@@ -323,7 +340,7 @@ impl<'a> Wizard<'a> {
                 Step::Language => 2,
                 Step::Vendor => baiji_ai::all_vendors().len(),
                 Step::Endpoint => 1 + self.vendor.variants.len(),
-                Step::Model => self.models.len() + 2,
+                Step::Model => self.models.len() + if self.vendor.subscription() { 1 } else { 2 },
                 _ => 1,
             };
             match key.code {
@@ -380,6 +397,7 @@ impl<'a> Wizard<'a> {
                 )
             }
             Step::Model if self.probe.is_some() => strings.wizard_fetching.into(),
+            Step::Model if self.vendor.subscription() => self.lang.subscription_hint().into(),
             Step::Model => t.select.into(),
             Step::Manual => strings.wizard_manual_prompt.into(),
             _ => t.global.into(),
@@ -445,13 +463,17 @@ impl<'a> Wizard<'a> {
                     return;
                 }
                 let mut rows: Vec<_> = self.models.iter().map(|m| m.id.clone()).collect();
-                rows.push(t.check.into());
+                if !self.vendor.subscription() {
+                    rows.push(t.check.into());
+                }
                 rows.push(strings.wizard_manual_entry.into());
                 rows
             }
             Step::Review => {
                 let choice = self.selection();
-                let key_kind = if choice.key.is_empty() && self.setup.has_saved_key(self.vendor) {
+                let key_kind = if self.vendor.subscription() {
+                    "ChatGPT · codex login"
+                } else if choice.key.is_empty() && self.setup.has_saved_key(self.vendor) {
                     t.kept
                 } else if choice.key.is_empty() || choice.key.starts_with('$') {
                     t.reference
@@ -470,7 +492,11 @@ impl<'a> Wizard<'a> {
                     t.steps[1],
                     self.vendor.display_name,
                     t.steps[2],
-                    self.endpoint.unwrap_or("api"),
+                    if self.vendor.subscription() {
+                        "Codex CLI"
+                    } else {
+                        self.endpoint.unwrap_or("api")
+                    },
                     t.steps[3],
                     key_kind,
                     t.steps[4],
@@ -573,6 +599,30 @@ mod tests {
     }
 
     #[test]
+    fn default_subscription_skips_keys_and_model_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let setup = Setup::open(&path).unwrap();
+        let mut w = Wizard::new(&setup);
+        w.enter();
+        w.enter();
+        assert_eq!(w.step, Step::Model);
+        assert_eq!(w.vendor.id, "chatgpt");
+        assert!(w.probe.is_none() && w.key.is_empty());
+        w.enter();
+        assert_eq!(w.step, Step::Review);
+        assert!(screen(&w, 110, 26).contains("codex login"));
+        assert!(matches!(
+            press(&mut w, KeyCode::Char('s')),
+            Some(Finish::Saved(_))
+        ));
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(data["api_key"].is_null());
+        assert_eq!(data["model"], baiji_ai::chatgpt::DEFAULT_MODEL);
+    }
+
+    #[test]
     fn first_run_masks_key_and_only_saves_on_the_review_step() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".baiji/config.json");
@@ -582,6 +632,10 @@ mod tests {
         press(&mut wizard, KeyCode::Down);
         wizard.enter();
         assert_eq!(wizard.lang, Lang::Zh);
+        wizard.selected = baiji_ai::all_vendors()
+            .iter()
+            .position(|v| v.id == "glm")
+            .unwrap();
         wizard.enter();
         assert_eq!(wizard.vendor.id, "glm");
         wizard.selected = wizard
@@ -657,6 +711,7 @@ mod tests {
         let path = dir.path().join("config.json");
         let setup = Setup::open(&path).unwrap();
         let mut wizard = Wizard::new(&setup);
+        wizard.vendor = baiji_ai::find_vendor("openai").unwrap();
         wizard.go(Step::Key);
         wizard.key.set("synthetic-key");
         wizard.enter();

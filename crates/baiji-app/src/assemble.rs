@@ -256,6 +256,13 @@ pub(crate) async fn assemble(
     ));
     let runtime = AgentRuntime::new(model.provider.clone())
         .with_read_deduplication(app_config.policy.compression_enabled)
+        .with_subscription_read_window(app_config.compaction.enabled)
+        .with_draft_thinking(app_config.policy.draft_thinking)
+        .with_adaptive_thinking(app_config.policy.adaptive_thinking)
+        .with_model_timeouts(
+            std::time::Duration::from_secs(app_config.policy.model_idle_timeout_secs.into()),
+            std::time::Duration::from_secs(app_config.policy.model_response_timeout_secs.into()),
+        )
         .with_usage_sink(usage.clone())
         .with_telemetry(telemetry.clone())
         .with_retry(

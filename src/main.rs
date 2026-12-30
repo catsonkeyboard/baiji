@@ -374,6 +374,12 @@ async fn execute(mut options: cli::CliOptions, output: &mut headless::Output) ->
     if output.structured() {
         app_config.resolve()?;
     }
+    if baiji_ai::find_vendor(&app_config.vendor).is_some_and(|v| v.subscription()) {
+        app_config.resolve()?;
+        output.stage = "subscription";
+        tokio::task::spawn_blocking(baiji_ai::chatgpt::check_login).await??;
+        output.stage = "config";
+    }
 
     // ---- HITL 确认策略（按模式选择）----
     // - TUI：配置了名单 → InteractiveApprover 弹框

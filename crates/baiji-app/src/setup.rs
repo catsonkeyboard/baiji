@@ -114,11 +114,21 @@ impl Setup {
             raw["endpoint"] = json!(choice.endpoint);
         }
         let typed = choice.key.trim();
-        if !typed.is_empty() {
+        if choice.vendor.subscription() {
+            ensure!(typed.is_empty(), "ChatGPT uses codex login");
+            raw["api_key"] = Value::Null;
+        } else if !typed.is_empty() {
             ensure!(!typed.chars().any(char::is_control), "Invalid API key");
             raw["api_key"] = json!(typed);
         } else if !self.has_saved_key(choice.vendor) {
             raw["api_key"] = json!(format!("${}", choice.vendor.api_key_env));
+        }
+        if !same {
+            raw["vision_model"] = if choice.vendor.subscription() {
+                json!(choice.model)
+            } else {
+                Value::Null
+            };
         }
         if !same || choice.model != self.initial.model.as_deref() {
             raw["model"] = json!(choice.model);
@@ -130,9 +140,11 @@ impl Setup {
         }
         let cfg = decode(raw.clone())?;
         ensure!(
-            cfg.api_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)),
+            choice.vendor.subscription()
+                || cfg
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)),
             "Missing or invalid API key"
         );
         Ok((raw, cfg))

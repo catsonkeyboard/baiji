@@ -107,6 +107,7 @@ pub enum KeyUpdate<'a> {
 /// 只从新厂商推荐的环境变量取；取不到返回空串（调用方报"缺少 API Key"）。
 pub fn key_for_vendor(vendor_id: &str) -> String {
     baiji_ai::find_vendor(vendor_id)
+        .filter(|v| !v.subscription())
         .and_then(|v| std::env::var(v.api_key_env).ok())
         .unwrap_or_default()
 }
@@ -130,6 +131,16 @@ pub(crate) fn save(
             .is_some_and(|v| v.id == settings.vendor);
         if !same_vendor {
             map.insert("vendor".into(), serde_json::json!(settings.vendor));
+            if settings.vendor == "chatgpt" {
+                map.insert("vision_model".into(), serde_json::json!(settings.model));
+                map.remove("protocol");
+            } else if current_vendor
+                .as_deref()
+                .and_then(baiji_ai::find_vendor)
+                .is_some_and(|v| v.subscription())
+            {
+                map.remove("vision_model");
+            }
         }
         let current_endpoint = map
             .get("endpoint")
@@ -180,9 +191,13 @@ pub(crate) fn save_thinking(
 }
 
 fn route(settings: &RuntimeSettings, model: &str) -> Result<baiji_ai::ProviderConfig> {
-    crate::config::validate_api_key(&settings.api_key)?;
     let vendor = baiji_ai::find_vendor(&settings.vendor)
         .with_context(|| format!("未知厂商 '{}'", settings.vendor))?;
+    if !vendor.subscription() {
+        crate::config::validate_api_key(&settings.api_key)?;
+    } else {
+        anyhow::ensure!(settings.api_key.is_empty(), "Use codex login for ChatGPT");
+    }
     let mut config = baiji_ai::vendors::resolve_model_route(
         vendor,
         model,

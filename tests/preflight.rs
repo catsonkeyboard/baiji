@@ -77,7 +77,7 @@ fn version_help_and_empty_session_list_are_read_only() {
 }
 
 #[test]
-fn shipped_example_matches_the_generated_template_and_passes_offline_diagnostics() {
+fn shipped_example_matches_the_template_and_reports_missing_subscription_offline() {
     let sample = include_str!("../config.sample.json");
     let expected = baiji_app::AppConfig::template();
     // 示例可能被本地编辑过。失败时不将其内容写入测试日志。
@@ -91,18 +91,21 @@ fn shipped_example_matches_the_generated_template_and_passes_offline_diagnostics
     fs::write(env.root().join("config.json"), sample).unwrap();
     let out = env
         .command(&["--doctor", "--json"])
-        .env("ZHIPU_API_KEY", "synthetic-credential")
+        .env("OPENAI_API_KEY", "synthetic-credential")
         .output()
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(out.status.success() && report["ready"] == true, "{report}");
+    assert!(
+        !out.status.success() && report["ready"] == false,
+        "{report}"
+    );
     assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
     assert!(
         report["checks"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|check| check["status"] == "ok")
+            .any(|check| check["code"] == "chatgpt_login_required" && check["status"] == "error")
     );
     assert!(out.stderr.is_empty() && !report.to_string().contains("synthetic-credential"));
     assert!(fs::read_to_string(env.root().join("config.json")).unwrap() == sample);
@@ -117,7 +120,7 @@ fn first_launch_explains_the_missing_key_and_never_overwrites_user_settings() {
     assert!(first.stdout.is_empty());
     let stderr = String::from_utf8(first.stderr).unwrap();
     assert!(
-        stderr.contains("ZHIPU_API_KEY") && stderr.contains("config.json"),
+        stderr.contains("codex login") && stderr.contains("config.json"),
         "{stderr}"
     );
     let config = env.root().join("config.json");
@@ -151,7 +154,7 @@ fn unavailable_log_directory_does_not_panic_or_hide_config_diagnostics() {
     assert!(result.stdout.is_empty());
     let message = String::from_utf8(result.stderr).unwrap();
     assert!(
-        message.contains("日志") && message.contains("API Key"),
+        message.contains("日志") && message.contains("codex login"),
         "{message}"
     );
     let report = env.run(&["--doctor", "--json"], 1);

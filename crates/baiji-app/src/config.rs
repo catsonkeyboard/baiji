@@ -229,6 +229,17 @@ pub struct PolicyConfig {
     /// Per-request chain limits. Only a global user setting can change these.
     #[serde(default)]
     pub max_task_tokens: u64,
+    /// Provider polling only, per attempt. Zero preserves provider defaults.
+    #[serde(default)]
+    pub model_idle_timeout_secs: u32,
+    #[serde(default)]
+    pub model_response_timeout_secs: u32,
+    /// Structured drafts only. Omission inherits the active model's thinking level.
+    #[serde(default)]
+    pub draft_thinking: Option<baiji_ai::ThinkingLevel>,
+    /// Use the active thinking level as a ceiling. Global only.
+    #[serde(default)]
+    pub adaptive_thinking: bool,
     /// Separate shared pool for all child agents in one parent task chain.
     #[serde(default)]
     pub max_subagent_tokens: u64,
@@ -298,6 +309,10 @@ impl Default for PolicyConfig {
             auto_continue: false,
             auto_verify: true,
             max_task_tokens: 0,
+            model_idle_timeout_secs: 0,
+            model_response_timeout_secs: 0,
+            draft_thinking: None,
+            adaptive_thinking: false,
             max_subagent_tokens: 0,
             repeated_tool_limit: default_repeat_limit(),
             no_progress_limit: default_stagnant_limit(),
@@ -582,7 +597,7 @@ impl AppConfig {
     fn load_or_create(path: &Path, project: &Path) -> Result<(Self, ModelRevision)> {
         if config_file::create_if_absent(path, Self::template)? {
             eprintln!(
-                "已生成默认配置 {}\n默认使用 GLM 和环境变量 ZHIPU_API_KEY。可在终端运行 baiji init 完成配置，运行 baiji --doctor 检查配置。\n支持厂商: {}",
+                "已生成默认配置 {}\n默认使用 ChatGPT 订阅。请先安装 Codex CLI，执行 codex login 并选择 ChatGPT。可在终端运行 baiji init 完成配置，运行 baiji --doctor 检查配置。\n支持厂商: {}",
                 path.display(),
                 baiji_ai::all_vendors()
                     .iter()
@@ -827,11 +842,17 @@ impl AppConfig {
 
     /// 首次生成的模板
     pub fn template() -> String {
+        // New installations prompt for changes. Keep all other fields aligned
+        // with the loader's defaults without duplicating the policy schema.
+        let policy = PolicyConfig {
+            require_confirmation_tools: vec!["bash".into(), "write".into(), "edit".into()],
+            ..PolicyConfig::default()
+        };
         serde_json::to_string_pretty(&serde_json::json!({
-            "vendor": "glm",
-            "api_key": "$ZHIPU_API_KEY",
-            "model": null,
-            "vision_model": null,
+            "vendor": "chatgpt",
+            "api_key": null,
+            "model": baiji_ai::chatgpt::DEFAULT_MODEL,
+            "vision_model": baiji_ai::chatgpt::DEFAULT_MODEL,
             "routing":crate::routing::Settings::default(),
             "lsp":crate::lsp::Settings::default(),
             "usage":crate::usage::Settings::default(),
@@ -867,26 +888,7 @@ impl AppConfig {
                 "search_engines": ["duckduckgo", "searxng"],
                 "searxng_url": null
             },
-            "policy": {
-                "allowed_paths": [],
-                "require_confirmation_tools": ["bash", "write", "edit"],
-                "max_tool_output_bytes": 32768,
-                "bash_timeout_secs": 30,
-                "compression_enabled": true,
-                "verbosity_steer": false,
-                "auto_continue": false,
-                "auto_verify": true,
-                "max_task_tokens":0,
-                "max_subagent_tokens":0,
-                "repeated_tool_limit":default_repeat_limit(),
-                "no_progress_limit":default_stagnant_limit(),
-                "verify_repair_attempts": 0,
-                "verify_repair_turns":0,
-                "verify_full_workspace":false,
-                "auto_continue_max_turns": 96,
-                "auto_approve_readonly": true,
-                "trusted_commands": []
-            },
+            "policy": policy,
             "ui": UiConfig::default()
         }))
         .unwrap()
@@ -899,7 +901,11 @@ impl AppConfig {
             .as_deref()
             .filter(|model| !model.trim().is_empty())
             .or_else(|| {
-                baiji_ai::find_vendor(&self.vendor)?
+                let vendor = baiji_ai::find_vendor(&self.vendor)?;
+                if vendor.subscription() {
+                    return vendor.default_model;
+                }
+                vendor
                     .find_endpoint(self.endpoint.as_deref()?)?
                     .default_model
             })
@@ -914,6 +920,9 @@ impl AppConfig {
         &mut self,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> std::result::Result<ResolvedProvider, SetupIssue> {
+        if baiji_ai::find_vendor(&self.vendor).is_some_and(|v| v.subscription()) {
+            return self.resolve().map_err(SetupIssue::InvalidProvider);
+        }
         if self
             .api_key
             .as_deref()
@@ -969,6 +978,17 @@ impl AppConfig {
         // 与热切换走同一个协议、端点和网关解析入口。只有自动发现时模型才为空。
         let mut config = self.model_route(vendor, self.configured_model().unwrap_or_default())?;
 
+        if vendor.subscription() {
+            anyhow::ensure!(
+                self.api_key.as_deref().is_none_or(|k| k.trim().is_empty()),
+                "ChatGPT uses codex login. Do not supply an API key."
+            );
+            return Ok(ResolvedProvider {
+                vendor,
+                config,
+                key_source: "codex login".into(),
+            });
+        }
         // API Key：显式配置 > 厂商推荐环境变量
         let (api_key, key_source) = match &self.api_key {
             Some(key) if !key.trim().is_empty() => (key.clone(), "config".to_string()),
@@ -1331,21 +1351,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let global = dir.path().join("global.json");
         let project = dir.path().join("project.json");
-        std::fs::write(&global,r#"{"vendor":"glm","policy":{"max_task_tokens":12000,"max_subagent_tokens":4300,"repeated_tool_limit":5,"no_progress_limit":7}}"#).unwrap();
+        std::fs::write(&global,r#"{"vendor":"glm","policy":{"max_task_tokens":12000,"model_idle_timeout_secs":6,"model_response_timeout_secs":40,"draft_thinking":"low","adaptive_thinking":true,"max_subagent_tokens":4300,"repeated_tool_limit":5,"no_progress_limit":7}}"#).unwrap();
         std::fs::write(
             &project,
-            r#"{"policy":{"max_task_tokens":0,"max_subagent_tokens":0,"repeated_tool_limit":0,"no_progress_limit":0}}"#,
+            r#"{"policy":{"max_task_tokens":0,"model_idle_timeout_secs":10,"model_response_timeout_secs":0,"draft_thinking":"high","adaptive_thinking":false,"max_subagent_tokens":0,"repeated_tool_limit":0,"no_progress_limit":0}}"#,
         )
         .unwrap();
         let (cfg, _) = AppConfig::inspect(&global, &project).unwrap();
         assert_eq!(
             (
                 cfg.policy.max_task_tokens,
+                cfg.policy.model_idle_timeout_secs,
+                cfg.policy.model_response_timeout_secs,
+                cfg.policy.draft_thinking,
+                cfg.policy.adaptive_thinking,
                 cfg.policy.max_subagent_tokens,
                 cfg.policy.repeated_tool_limit,
                 cfg.policy.no_progress_limit
             ),
-            (12000, 4300, 5, 7)
+            (
+                12000,
+                6,
+                40,
+                Some(baiji_ai::ThinkingLevel::Low),
+                true,
+                4300,
+                5,
+                7
+            )
         );
     }
 
@@ -1534,15 +1567,13 @@ mod tests {
     #[test]
     fn test_template_lists_vision_model_after_model() {
         let template = AppConfig::template();
-        let model = template
-            .find("\"model\": null")
-            .expect("model in the template");
+        let model = template.find("\"model\":").expect("model in the template");
         let vision = template
-            .find("\"vision_model\": null")
+            .find("\"vision_model\":")
             .expect("vision_model in the template");
         assert!(model < vision);
         let cfg: AppConfig = serde_json::from_str(&template).unwrap();
-        assert_eq!(cfg.vision_model, None);
+        assert_eq!(cfg.vision_model(), Some(baiji_ai::chatgpt::DEFAULT_MODEL));
     }
 
     #[test]
@@ -1884,6 +1915,10 @@ mod tests {
     fn test_template_is_valid_config() {
         let template = AppConfig::template();
         let config: AppConfig = serde_json::from_str(&template).unwrap();
-        assert_eq!(config.vendor, "glm");
+        assert_eq!(config.vendor, "chatgpt");
+        assert!(config.api_key.is_none());
+        let resolved = config.resolve().unwrap();
+        assert!(resolved.config.api_key.is_empty());
+        assert_eq!(resolved.config.model, baiji_ai::chatgpt::DEFAULT_MODEL);
     }
 }

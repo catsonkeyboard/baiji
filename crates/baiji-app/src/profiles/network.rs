@@ -47,7 +47,7 @@ impl Library {
 fn usable(mut list: Vec<ModelInfo>, secret: &str) -> Vec<ModelInfo> {
     let mut seen = std::collections::HashSet::new();
     let safe = |s: &str| {
-        !s.contains(secret)
+        (secret.is_empty() || !s.contains(secret))
             && !s.contains("://")
             && !s.chars().any(|c| {
                 c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')

@@ -187,7 +187,9 @@ impl Center {
         }
     }
     pub fn recommended_env(&self) -> Option<&'static str> {
-        baiji_ai::find_vendor(&self.resolved.vendor).map(|v| v.api_key_env)
+        baiji_ai::find_vendor(&self.resolved.vendor)
+            .filter(|v| !v.subscription())
+            .map(|v| v.api_key_env)
     }
     fn check(&self, scope: Scope, f: Field) -> Result<()> {
         if scope == Scope::Project {
@@ -209,6 +211,13 @@ impl Center {
         let value = match edit {
             Edit::Set(text) => Some(fields::parse(f, text)?),
             Edit::Reset if scope == Scope::Project => None,
+            Edit::Reset
+                if matches!(key, "model" | "vision_model")
+                    && !baiji_ai::find_vendor(&self.resolved.vendor)
+                        .is_some_and(|v| v.subscription()) =>
+            {
+                Some(Value::Null)
+            }
             Edit::Reset if f.kind == Kind::Key => {
                 let env = self.recommended_env().ok_or(Error::Provider)?;
                 Some(fields::parse(f, &format!("${}", env))?)

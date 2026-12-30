@@ -102,6 +102,14 @@ fn check(
         };
         return Err(Failure::with_config(reason, cfg));
     }
+    if baiji_ai::find_vendor(&cfg.vendor).is_some_and(|v| v.subscription())
+        && baiji_ai::chatgpt::check_login().is_err()
+    {
+        return Err(Failure::with_config(
+            "请安装 Codex CLI，执行 codex login 并选择 ChatGPT".into(),
+            cfg,
+        ));
+    }
     Ok(cfg)
 }
 

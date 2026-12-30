@@ -42,6 +42,16 @@ impl Lang {
 }
 
 impl Lang {
+    pub(crate) fn subscription_hint(self) -> &'static str {
+        match self {
+            Self::Zh => {
+                "使用 Codex 的 ChatGPT 登录。未登录时先在终端执行 codex login。无需 API Key。"
+            }
+            Self::En => {
+                "Uses ChatGPT through Codex. Run codex login in a terminal if needed. No API key required."
+            }
+        }
+    }
     pub(crate) fn continue_usage(self) -> &'static str {
         match self {
             Self::Zh => "用法 /continue",

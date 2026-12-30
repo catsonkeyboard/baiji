@@ -223,7 +223,14 @@ fn resolve(name: &str, raw: &Raw, model: Option<&str>) -> Result<Resolved> {
         .base_url
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let origin = baiji_ai::provider::gateway_origin(&provider.base_url).ok_or(Error::Gateway)?;
+    let origin = if vendor.subscription() {
+        if cfg.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
+            return Err(Error::Key);
+        }
+        baiji_ai::chatgpt::ORIGIN.to_owned()
+    } else {
+        baiji_ai::provider::gateway_origin(&provider.base_url).ok_or(Error::Gateway)?
+    };
     // Never silently substitute a vendor's global key for a gateway key.
     let key = cfg
         .api_key
@@ -231,7 +238,7 @@ fn resolve(name: &str, raw: &Raw, model: Option<&str>) -> Result<Resolved> {
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            if custom {
+            if custom || vendor.subscription() {
                 None
             } else {
                 std::env::var(vendor.api_key_env).ok()
@@ -261,7 +268,7 @@ fn resolve(name: &str, raw: &Raw, model: Option<&str>) -> Result<Resolved> {
             .filter(|m| valid_model(m))
             .map(str::to_owned),
         custom,
-        ready: !provider.api_key.is_empty(),
+        ready: vendor.subscription() || !provider.api_key.is_empty(),
     };
     Ok(Resolved { card, provider })
 }
@@ -419,6 +426,16 @@ impl Library {
             {
                 Err(Error::Protocol)
             }
+            Field::Key
+                if baiji_ai::find_vendor(d.value(Field::Vendor))
+                    .is_some_and(|v| v.subscription()) =>
+            {
+                if s.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Error::Key)
+                }
+            }
             Field::Key if s.is_empty() => {
                 if self.route_changed(d)?
                     || !self.card(d.editing.as_deref().ok_or(Error::Key)?)?.ready
@@ -509,6 +526,9 @@ impl Library {
         }
         let name = d.value(Field::Name);
         let mut raw = self.draft_route(d)?;
+        if baiji_ai::find_vendor(d.value(Field::Vendor)).is_some_and(|v| v.subscription()) {
+            raw.remove("api_key");
+        }
         if !d.value(Field::Key).is_empty() {
             raw.insert("api_key".into(), json!(d.value(Field::Key)));
         }

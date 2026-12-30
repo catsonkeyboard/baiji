@@ -121,7 +121,7 @@ fn normalized(cfg: &AppConfig) -> Value {
     value["external_agents"] = json!(cfg.external_agents.as_deref().unwrap_or_default());
     if let Some(vendor) = baiji_ai::find_vendor(&cfg.vendor) {
         value["vendor"] = json!(vendor.id);
-        if cfg.api_key.as_deref().is_none_or(|s| s.is_empty()) {
+        if !vendor.subscription() && cfg.api_key.as_deref().is_none_or(|s| s.is_empty()) {
             value["api_key"] = json!(std::env::var(vendor.api_key_env).ok());
         }
         if let Ok(route) = cfg.model_route(vendor, cfg.configured_model().unwrap_or("")) {
@@ -172,6 +172,7 @@ fn make_row(f: Field, raw: &Layers, cfg: &AppConfig, effective: &Value, live: &L
             .and_then(Value::as_str)
             .is_none_or(|s| s.trim().is_empty())
         && let Some(vendor) = baiji_ai::find_vendor(&cfg.vendor)
+        && !vendor.subscription()
     {
         let name = vendor.api_key_env;
         chosen = D::Variable(name.into(), variable_set(name));

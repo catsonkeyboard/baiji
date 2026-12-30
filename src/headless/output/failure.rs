@@ -14,6 +14,7 @@ pub(super) fn failure(code: &str, stage: &str, reason: Option<&anyhow::Error>) -
         }
         "vision_model" => "Configure vision_model or use --model for an image request.",
         "references" => "Cannot prepare the requested workspace references.",
+        "subscription" => "Install Codex CLI, run codex login and choose Sign in with ChatGPT.",
         "config" => "Invalid configuration or missing credentials. Run baiji --doctor.",
         "session" => "Session unavailable or outside the current project.",
         "session_busy" => "Another writer is using this session.",

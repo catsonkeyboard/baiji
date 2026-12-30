@@ -109,6 +109,18 @@ impl Report {
                 "base_url_invalid",
                 "模型服务地址应为有效的 HTTP 或 HTTPS 地址",
             ),
+            Ok(route) if route.vendor.subscription() => match baiji_ai::chatgpt::check_login() {
+                Ok(()) => (
+                    Level::Ok,
+                    "chatgpt_login",
+                    "已检测到 Codex 的 ChatGPT 登录，未请求模型",
+                ),
+                Err(_) => (
+                    Level::Error,
+                    "chatgpt_login_required",
+                    "请安装 Codex CLI，执行 codex login 并选择 ChatGPT",
+                ),
+            },
             Ok(_) if config.configured_model().is_none() => (
                 Level::Ok,
                 "model_auto",

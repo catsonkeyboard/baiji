@@ -36,7 +36,11 @@ fn details(p: &Panel, lang: Lang, t: Theme, width: usize) -> Vec<Line<'static>> 
         if f == Field::Key
             && let Some(v) = baiji_ai::find_vendor(p.draft.value(Field::Vendor))
         {
-            add(&format!("{}   ${}", v.display_name, v.api_key_env), accent);
+            if v.subscription() {
+                add(lang.subscription_hint(), accent);
+            } else {
+                add(&format!("{}   ${}", v.display_name, v.api_key_env), accent);
+            }
         }
         let hint = match f {
             Field::Name => NameHint,
@@ -46,14 +50,19 @@ fn details(p: &Panel, lang: Lang, t: Theme, width: usize) -> Vec<Line<'static>> 
             Field::Vendor => Vendor,
             _ => Optional,
         };
-        add(
-            w(hint),
-            if matches!(f, Field::Gateway | Field::Key) {
-                warn
-            } else {
-                normal
-            },
-        );
+        if f != Field::Key
+            || !baiji_ai::find_vendor(p.draft.value(Field::Vendor))
+                .is_some_and(|v| v.subscription())
+        {
+            add(
+                w(hint),
+                if matches!(f, Field::Gateway | Field::Key) {
+                    warn
+                } else {
+                    normal
+                },
+            );
+        }
         if p.draft.editing() {
             add(w(ClearStars), muted);
         }
