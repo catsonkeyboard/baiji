@@ -112,8 +112,11 @@ fn commands(root: &Path, project: &Path, kind: &str) -> Result<Plan> {
         }
     }
     Ok(Plan {
+        coverage: None,
         project: projects.join(" + "),
         commands,
+        stage_plan: None,
+        batch: None,
         custom: false,
         expected: Default::default(),
     })
@@ -238,8 +241,30 @@ pub(super) fn detect(root: &Path, changed: &[PathBuf]) -> Result<Plan> {
         let workspace = kind == "rust"
             && canonical.join("Cargo.toml").is_file()
             && read_bounded(&canonical.join("Cargo.toml"), 1024 * 1024)?
-                .lines()
-                .any(|l| l.trim() == "[workspace]");
+                .parse::<toml::Table>()
+                .is_ok_and(|manifest| manifest.contains_key("workspace"));
+        if workspace && !dirs.contains(&canonical) {
+            let mut rust = commands(&canonical, &canonical, "rust")?;
+            if let Some(packages) = super::workspace::affected(&canonical, changed, dirs) {
+                let flags = packages
+                    .iter()
+                    .map(|n| format!("-p {n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for step in &mut rust.commands {
+                    *step = step
+                        .replace("--workspace", &flags)
+                        .replace("fmt --all", &format!("fmt {flags}"));
+                }
+                rust.project = format!(
+                    "Rust ({})",
+                    packages.into_iter().collect::<Vec<_>>().join(", ")
+                );
+            }
+            projects.push(rust.project);
+            checks.extend(rust.commands);
+            continue;
+        }
         for dir in dirs {
             let sub = dir != &canonical;
             if sub && dirs.contains(&canonical) && (reactor || gradle || workspace) {
@@ -294,8 +319,11 @@ pub(super) fn detect(root: &Path, changed: &[PathBuf]) -> Result<Plan> {
         }
     }
     Ok(Plan {
+        coverage: None,
         project: projects.join(" + "),
         commands: checks,
+        stage_plan: None,
+        batch: None,
         custom: false,
         expected: Default::default(),
     })

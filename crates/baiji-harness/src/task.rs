@@ -421,6 +421,8 @@ mod tests {
             planned: 2,
             behavior_planned: 0,
             behavior_passed: 0,
+            cases_planned: 0,
+            cases_passed: 0,
             files: 1,
             lines: None,
         })

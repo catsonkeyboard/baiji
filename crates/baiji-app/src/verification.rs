@@ -1,6 +1,11 @@
 //! Task verification. Commands are data until the runtime's foreground bash
 //! pipeline approves them. A repository cannot opt into additional model calls.
+mod diagnostic;
+pub use diagnostic::Location;
 mod planner;
+mod repair;
+pub use repair::Strategy;
+mod workspace;
 use crate::{RunRequest, SessionManager, config::PolicyConfig};
 use anyhow::{Context, Result, ensure};
 use baiji_agent::ToolStatus;
@@ -28,6 +33,14 @@ pub struct Settings {
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    #[serde(default)]
+    require_rule_coverage: bool,
+    /// Only a command already in the reviewed verification configuration
+    /// may consume approved design inputs.
+    #[serde(default)]
+    spec_runner: Option<String>,
+    #[serde(default)]
+    spec_mutants: Vec<String>,
     #[serde(default)]
     commands: Vec<ConfiguredCommand>,
     #[serde(default)]
@@ -156,21 +169,39 @@ fn custom_commands(root: &Path) -> Result<Option<FileConfig>> {
             );
         }
     }
+    ensure!(
+        config.spec_mutants.is_empty() || config.spec_runner.is_some(),
+        "mutation checks require spec_runner"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for command in &config.spec_mutants {
+        ensure!(
+            Some(command.trim()) != config.spec_runner.as_deref().map(str::trim)
+                && seen.insert(command.trim()),
+            "duplicate mutation check"
+        );
+    }
     let commands = config
         .commands
         .iter()
-        .chain(config.rules.iter().flat_map(|r| r.commands.iter()));
+        .chain(config.rules.iter().flat_map(|r| r.commands.iter()))
+        .map(ConfiguredCommand::command)
+        .chain(config.spec_runner.as_deref())
+        .chain(config.spec_mutants.iter().map(String::as_str));
     ensure!(
         (1..=12).contains(&commands.clone().count()),
         "expected 1–12 commands"
     );
-    for item in commands {
-        let cmd = item.command();
+    for cmd in commands {
         ensure!(
             !cmd.trim().is_empty() && cmd.len() <= 1024 && !cmd.chars().any(char::is_control),
             "expected a nonempty single-line command of at most 1024 bytes"
         );
     }
+    ensure!(
+        !config.require_rule_coverage || !config.rules.is_empty(),
+        "rule coverage requires rules"
+    );
     config.ordered_rules()?;
     Ok(Some(config))
 }
@@ -196,7 +227,18 @@ impl Settings {
         }
     }
 
+    pub fn has_spec_runner(&self) -> bool {
+        self.custom
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .is_some_and(|f| f.spec_runner.is_some())
+    }
+
     pub fn plan(&self, root: &Path, changed: &[PathBuf]) -> Result<Plan> {
+        self.scoped_plan(root, changed, self.full_workspace)
+    }
+
+    fn scoped_plan(&self, root: &Path, changed: &[PathBuf], all: bool) -> Result<Plan> {
         // Neither the model nor a running check may silently replace the
         // workspace's commands for the current session.
         let current = custom_commands(root).context("invalid .baiji/verify.json")?;
@@ -205,33 +247,59 @@ impl Settings {
                 && current.as_ref() == self.custom.as_ref().and_then(|r| r.as_ref().ok()),
             ".baiji/verify.json changed; reopen the session to review it"
         );
-        let changed = if self.full_workspace {
-            &[][..]
-        } else {
-            changed
-        };
         if let Some(config) = current {
             let mut commands = config.commands.clone();
             let root = root.canonicalize()?;
             let mut active = std::collections::BTreeSet::new();
+            let targets = changed
+                .iter()
+                .map(|p| p.strip_prefix(&root).unwrap_or(p))
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut covered = std::collections::BTreeSet::new();
+            let mut scope = RuleCoverage {
+                required: config.require_rule_coverage,
+                changed: targets.len(),
+                ..Default::default()
+            };
+            // An external or non-normal target cannot prove local coverage.
+            // Preserve the conservative all-rules fallback for command selection.
+            let unknown = targets.iter().any(|p| {
+                p.components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            });
             for rule in config.ordered_rules()? {
-                if changed.is_empty()
-                    || rule
-                        .depends_on
-                        .iter()
-                        .any(|name| active.contains(name.as_str()))
-                    || changed.iter().any(|p| {
-                        let p = p.strip_prefix(&root).unwrap_or(p);
-                        p.is_absolute() || rule.paths.iter().any(|dir| p.starts_with(dir))
-                    })
-                {
+                let mut direct = false;
+                for &p in &targets {
+                    if p.components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        && rule.paths.iter().any(|dir| p.starts_with(dir))
+                    {
+                        covered.insert(p);
+                        direct = true;
+                    }
+                }
+                let dependent = rule
+                    .depends_on
+                    .iter()
+                    .any(|name| active.contains(name.as_str()));
+                if direct || dependent {
+                    if direct {
+                        scope.direct_rules += 1;
+                    } else {
+                        scope.downstream_rules += 1;
+                    }
+
                     if let Some(name) = rule.name.as_deref() {
                         active.insert(name);
                     }
+                }
+                if direct || dependent || all || unknown || changed.is_empty() {
                     commands.extend(rule.commands.iter().cloned());
                 }
             }
+            scope.matched = covered.len();
             let mut plan = Plan {
+                coverage: (!config.rules.is_empty()).then_some(scope),
                 project: "project".into(),
                 custom: true,
                 ..Default::default()
@@ -251,14 +319,34 @@ impl Settings {
             }
             return Ok(plan);
         }
-        detect(root, changed)
+        detect(root, if all { &[] } else { changed })
+    }
+}
+
+/// Path coverage describes configured selection, never runtime code coverage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleCoverage {
+    pub required: bool,
+    pub changed: usize,
+    pub matched: usize,
+    pub direct_rules: usize,
+    pub downstream_rules: usize,
+}
+
+impl RuleCoverage {
+    pub fn blocked(&self) -> bool {
+        self.required && self.changed > self.matched
     }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Plan {
+    pub coverage: Option<RuleCoverage>,
     pub project: String,
     pub commands: Vec<String>,
+    batch: Option<CaseBatch>,
+    stage_plan: Option<[u8; 32]>,
     expected: std::collections::BTreeMap<usize, serde_json::Value>,
     custom: bool,
 }
@@ -294,14 +382,99 @@ impl Status {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CaseBatch {
+    index: Option<usize>,
+    requirements: Vec<String>,
+    input: Vec<u8>,
+}
+
 impl Plan {
+    pub fn case_count(&self) -> usize {
+        self.batch.as_ref().map_or(0, |b| b.requirements.len())
+    }
+    pub fn runs_mutant(&self, i: usize) -> bool {
+        self.batch
+            .as_ref()
+            .and_then(|b| b.index)
+            .is_some_and(|index| i > index && i < self.commands.len())
+    }
+    pub fn mutant_count(&self) -> usize {
+        self.batch
+            .as_ref()
+            .and_then(|b| b.index)
+            .map_or(0, |i| self.commands.len().saturating_sub(i + 1))
+    }
+    pub fn missing_runner(&self) -> bool {
+        self.batch.as_ref().is_some_and(|b| b.index.is_none())
+    }
+    pub fn runs_cases(&self, i: usize) -> bool {
+        self.batch.as_ref().is_some_and(|b| b.index == Some(i))
+    }
+    fn attach_cases(
+        &mut self,
+        settings: &Settings,
+        cases: Vec<baiji_harness::design::Case>,
+    ) -> Result<()> {
+        if cases.is_empty() {
+            return Ok(());
+        }
+        let mut input =
+            serde_json::to_vec(&cases.iter().map(|case| &case.input).collect::<Vec<_>>())?;
+        input.push(b'\n');
+        ensure!(input.len() <= 65536, "oversized design inputs");
+        let requirements = cases.iter().map(|c| c.requirement.clone()).collect();
+        let index = settings
+            .custom
+            .as_ref()
+            .and_then(|c| c.as_ref().ok())
+            .and_then(|c| c.spec_runner.as_ref())
+            .map(|runner| {
+                let i = self.commands.len();
+                self.commands.push(runner.clone());
+                self.expected.insert(
+                    i,
+                    serde_json::Value::Array(cases.into_iter().map(|c| c.expected).collect()),
+                );
+                i
+            });
+        if let Some(i) = index
+            && let Some(Ok(config)) = &settings.custom
+        {
+            for cmd in &config.spec_mutants {
+                self.expected
+                    .insert(self.commands.len(), self.expected[&i].clone());
+                self.commands.push(cmd.clone());
+            }
+        }
+        self.batch = Some(CaseBatch {
+            index,
+            requirements,
+            input,
+        });
+        Ok(())
+    }
     // An exit-only check cannot replace a behavioral assertion with the
     // same command. Count duplicate requirements individually across repairs.
     fn covers(&self, old: &Self) -> bool {
+        if self.stage_plan != old.stage_plan {
+            return false;
+        }
+        if let Some(before) = &old.batch
+            && !self.batch.as_ref().is_some_and(|now| {
+                now.requirements == before.requirements && now.input == before.input
+            })
+        {
+            return false;
+        }
         let mut used = vec![false; self.commands.len()];
         for (i, cmd) in old.commands.iter().enumerate() {
             let Some((j, _)) = self.commands.iter().enumerate().find(|(j, now)| {
-                !used[*j] && *now == cmd && self.expected.get(j) == old.expected.get(&i)
+                !used[*j]
+                    && self.runs_cases(*j) == old.runs_cases(i)
+                    && self.runs_mutant(*j) == old.runs_mutant(i)
+                    && (*now == cmd || (!self.custom && !old.custom && workspace::covers(now, cmd)))
+                    && self.expected.get(j) == old.expected.get(&i)
             }) else {
                 return false;
             };
@@ -323,6 +496,7 @@ impl Plan {
 }
 
 pub struct Check {
+    pub location: Option<Location>,
     pub command: String,
     pub status: ToolStatus,
     pub duration_ms: u128,
@@ -403,6 +577,9 @@ impl Report {
                 "could not compile",
                 "build failed with",
                 "syntaxerror:",
+                "error[e",
+                "error ts",
+                "cannot find symbol",
             ]) {
                 F::Build
             } else if ["lint", "fmt", "format", "ruff", "clippy"]
@@ -414,6 +591,17 @@ impl Report {
                 || has(&["assertionerror", "test failed", "tests failed"])
             {
                 F::Test
+            } else if has(&[
+                "traceback (most recent call last)",
+                "panicked at",
+                "uncaught exception",
+                "exception in thread",
+                "typeerror:",
+                "referenceerror:",
+                "runtimeerror:",
+                "panic: ",
+            ]) {
+                F::Runtime
             } else if ["build", "check", "compile"]
                 .iter()
                 .any(|v| cmd.contains(v))
@@ -440,6 +628,8 @@ impl Report {
             planned: self.plan.commands.len(),
             behavior_planned: self.plan.behavior_checks(),
             behavior_passed: self.behavior_passed(),
+            cases_planned: self.plan.case_count(),
+            cases_passed: self.cases_passed(),
             files: self.files,
             lines: self.lines,
             duration_ms: self
@@ -455,9 +645,43 @@ impl Report {
                 if !self.plan.expected.is_empty() {
                     hash.update(serde_json::to_vec(&self.plan.expected).unwrap());
                 }
+                if let Some(batch) = &self.plan.batch {
+                    if self.plan.mutant_count() > 0 {
+                        hash.update(b"spec-mutants");
+                        hash.update((self.plan.mutant_count() as u32).to_le_bytes());
+                    }
+                    hash.update(&batch.input);
+                    hash.update(serde_json::to_vec(&batch.requirements).unwrap());
+                }
+                if self.plan.coverage.is_some_and(|s| s.required) {
+                    hash.update(b"required-path-coverage");
+                }
+                if let Some(stages) = self.plan.stage_plan {
+                    hash.update(stages);
+                }
                 let digest = hash.finalize();
                 u64::from_le_bytes(digest[..8].try_into().unwrap())
             }),
+        }
+    }
+
+    pub fn mutants_detected(&self) -> usize {
+        self.checks
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| self.plan.runs_mutant(*i) && c.status == ToolStatus::Success)
+            .count()
+    }
+    pub fn cases_passed(&self) -> usize {
+        if self
+            .checks
+            .iter()
+            .enumerate()
+            .any(|(i, c)| self.plan.runs_cases(i) && c.status == ToolStatus::Success)
+        {
+            self.plan.case_count()
+        } else {
+            0
         }
     }
 
@@ -491,20 +715,18 @@ impl Report {
         previous: Option<&Report>,
     ) -> Option<RunRequest> {
         let failure = self.checks.last()?;
-        if attempts >= limit.min(2)
-            || self.status != Status::Failed
-            || failure.status != ToolStatus::Failed
-            || self.failure() == Some(FailureKind::Environment)
-        {
+        if attempts >= limit.min(2) {
             return None;
         }
+        let strategy = self.investigation(previous)?;
         let repeated = previous
             .filter(|p| p.status == Status::Failed)
             .and_then(|p| p.checks.last())
             .is_some_and(|last| last.command == failure.command && last.detail == failure.detail);
         let category = self.failure()?.label();
+        let location=failure.location.as_ref().map_or(String::new(), |l| format!("\nWorkspace source candidate: {l}. Read the current code there and check its callers. Do not treat this location as proof of the cause."));
         let diagnostic = format!(
-            "Attempt {} of {}. Category: {category}. Passed {} of {} checks. Changed files: {}. Repeated diagnostic: {repeated}.\n{}\n{}",
+            "Attempt {} of {}. Category: {category}. Passed {} of {} checks. Changed files: {}. Repeated diagnostic: {repeated}.{location}\n{strategy}\n{}\n{}",
             attempts + 1,
             limit.min(2),
             self.passed(),
@@ -614,15 +836,40 @@ impl SessionManager {
     }
 
     pub fn verification_plan(&self, manual: bool) -> Result<Plan> {
+        let h = self
+            .harness
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("session busy"))?;
+        self.plan_for(&h, manual)
+    }
+
+    fn plan_for(&self, h: &baiji_harness::AgentHarness, manual: bool) -> Result<Plan> {
         let root = self.workdir().context("no workspace")?;
-        let changed = if manual {
-            vec![]
-        } else {
-            self.change_history()
-                .map(|h| h.task_paths())
-                .unwrap_or_default()
-        };
-        self.verification.plan(root, &changed)
+        let mut changed = self
+            .change_history()
+            .map(|h| h.task_paths())
+            .unwrap_or_default();
+        let mut staged = false;
+        if manual || !h.workflow_paused() {
+            let outputs = h.delivery_outputs()?;
+            staged = !outputs.is_empty();
+            changed.extend(outputs);
+        }
+        let mut plan = self.verification.scoped_plan(
+            root,
+            &changed,
+            manual || self.verification.full_workspace,
+        )?;
+        if staged {
+            use sha2::{Digest, Sha256};
+            plan.stage_plan = Some(Sha256::digest(h.spec_content()?.as_bytes()).into());
+        }
+        // An ordinary question in a reopened session must not activate a saved
+        // design runner. Explicit continuation unpauses, manual checks opt in.
+        if manual || !h.workflow_paused() {
+            plan.attach_cases(&self.verification, h.approved_cases()?)?;
+        }
+        Ok(plan)
     }
 
     pub fn invalidate_verification(&self) -> Result<()> {
@@ -702,10 +949,19 @@ impl SessionManager {
                 "unfinished tasks or draft specification",
             );
         }
-        let plan = match self.verification_plan(manual) {
+        let plan = match self.plan_for(h, manual) {
             Ok(plan) => plan,
             Err(error) => return Report::stopped(Status::Blocked, files, error.to_string()),
         };
+        if plan.coverage.is_some_and(|s| s.blocked()) {
+            let mut report = Report::stopped(
+                Status::Blocked,
+                files,
+                "unmatched file paths under required .baiji/verify.json rules",
+            );
+            report.plan = plan;
+            return report;
+        }
         if previous.is_some_and(|old| !plan.covers(old)) {
             return Report::stopped(Status::Blocked, files, "repair removed a required check");
         }
@@ -755,10 +1011,8 @@ impl SessionManager {
             // Custom files are reviewed as a unit. Do not keep executing a
             // stale tail if an earlier check replaced the policy.
             if !report.checks.is_empty()
-                && report.plan.custom
-                && !self
-                    .verification_plan(manual)
-                    .is_ok_and(|now| now == report.plan)
+                && (report.plan.custom || report.plan.batch.is_some())
+                && !self.plan_for(h, manual).is_ok_and(|now| now == report.plan)
             {
                 report.status = Status::Blocked;
                 report.reason = "verification plan changed during checks".into();
@@ -766,25 +1020,60 @@ impl SessionManager {
             }
             progress(command.clone()).await;
             let start = Instant::now();
-            let output = h
-                .runtime_handle()
-                .verify_with_expectation(
-                    command,
-                    report.plan.custom,
-                    report.plan.expected.get(&index),
-                    cancel,
-                )
-                .await;
+            let runtime = h.runtime_handle();
+            let output = if report.plan.runs_mutant(index) {
+                let batch = report.plan.batch.as_ref().expect("mutation requires cases");
+                runtime
+                    .verify_mutant(command, &report.plan.expected[&index], &batch.input, cancel)
+                    .await
+            } else {
+                runtime
+                    .verify_check(
+                        command,
+                        report.plan.custom,
+                        report.plan.expected.get(&index),
+                        report
+                            .plan
+                            .batch
+                            .as_ref()
+                            .filter(|b| b.index == Some(index))
+                            .map(|b| b.input.as_slice()),
+                        cancel,
+                    )
+                    .await
+            };
             let status = output.status;
+            let mut detail = if status.is_error() {
+                excerpt(&output.content)
+            } else {
+                String::new()
+            };
+            if let Some(batch) = report
+                .plan
+                .batch
+                .as_ref()
+                .filter(|b| b.index == Some(index))
+                && let Some(id) = detail
+                    .strip_prefix("Design case #")
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(|s| s.parse::<usize>().ok())
+                && let Some(req) = batch.requirements.get(id.saturating_sub(1))
+            {
+                detail.push_str(&format!(" · {req}"));
+            }
+            let location = if status == ToolStatus::Failed {
+                self.workdir().and_then(|root| {
+                    diagnostic::locate(root, command, report.plan.custom, &output.content)
+                })
+            } else {
+                None
+            };
             report.checks.push(Check {
+                location,
                 command: command.clone(),
                 status,
                 duration_ms: start.elapsed().as_millis(),
-                detail: if status.is_error() {
-                    excerpt(&output.content)
-                } else {
-                    String::new()
-                },
+                detail,
             });
             report.status = match status {
                 _ if cancel.is_cancelled() => Status::Interrupted,
@@ -802,7 +1091,7 @@ impl SessionManager {
         }
         if matches!(report.status, Status::Passed | Status::Failed) {
             if !self
-                .verification_plan(manual)
+                .plan_for(h, manual)
                 .is_ok_and(|current| current == report.plan)
             {
                 report.status = Status::Blocked;
@@ -811,6 +1100,12 @@ impl SessionManager {
                 report.status = Status::Blocked;
                 report.reason = "tracked files changed during checks".into();
             }
+        }
+        if matches!(report.status, Status::Passed | Status::Unverified)
+            && report.plan.missing_runner()
+        {
+            report.status = Status::Unverified;
+            report.reason="Approved cases were not run. Configure spec_runner in .baiji/verify.json and reopen the session.".into();
         }
         report
     }
@@ -891,6 +1186,7 @@ mod tests {
         let mut report = Report::stopped(Status::Failed, 2, "");
         report.plan.commands.push("cargo check".into());
         report.checks.push(Check {
+            location: None,
             command: "cargo check".into(),
             status: ToolStatus::Failed,
             duration_ms: 1,
@@ -903,6 +1199,7 @@ mod tests {
         assert!(!repair.input.contains("src/lib.rs"));
         let mut previous = Report::stopped(Status::Failed, 2, "");
         previous.checks.push(Check {
+            location: None,
             command: "cargo check".into(),
             status: ToolStatus::Failed,
             duration_ms: 2,
@@ -1011,6 +1308,58 @@ mod tests {
     }
 
     #[test]
+    fn required_rule_coverage_survives_full_scope_and_counts_shared_targets_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".baiji")).unwrap();
+        let policy = root.join(".baiji/verify.json");
+        let data = json!({"require_rule_coverage":true,"commands":["common"],"rules":[
+            {"name":"client","depends_on":["api"],"paths":["ui"],"commands":["consumer"]},
+            {"name":"api","paths":["api"],"commands":["backend"]},
+            {"paths":["api/v1"],"commands":["compat"]},
+            {"paths":["other"],"commands":["unrelated"]}]});
+        fs::write(&policy, data.to_string()).unwrap();
+        let settings = Settings::load(&root, &Default::default());
+        let paths = [
+            root.join("api/v1/f.rs"),
+            "api/v1/f.rs".into(),
+            "api2/foo.rs".into(),
+        ];
+        for all in [true, false] {
+            let plan = settings.scoped_plan(&root, &paths, all).unwrap();
+            let c = plan.coverage.unwrap();
+            assert_eq!(
+                (c.changed, c.matched, c.direct_rules, c.downstream_rules),
+                (2, 1, 2, 1)
+            );
+            assert!(c.blocked());
+            assert_eq!(plan.commands.contains(&"unrelated".to_string()), all);
+        }
+        assert!(
+            settings
+                .plan(&root, &["api/../other".into()])
+                .unwrap()
+                .coverage
+                .unwrap()
+                .blocked()
+        );
+        assert!(
+            !settings
+                .plan(&root, &paths[..2])
+                .unwrap()
+                .coverage
+                .unwrap()
+                .blocked()
+        );
+        fs::write(
+            &policy,
+            r#"{"require_rule_coverage":true,"commands":["common"]}"#,
+        )
+        .unwrap();
+        assert!(custom_commands(&root).is_err());
+    }
+
+    #[test]
     fn custom_path_rules_are_bounded_reviewed_and_snapshotted() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
@@ -1067,6 +1416,7 @@ mod tests {
             ("unknown", "exit: 127", FailureKind::Environment),
         ] {
             report.checks = vec![Check {
+                location: None,
                 command: cmd.into(),
                 detail: detail.into(),
                 duration_ms: 10,

@@ -95,6 +95,10 @@ pub struct VerificationSummary {
     pub behavior_planned: usize,
     #[serde(default)]
     pub behavior_passed: usize,
+    #[serde(default)]
+    pub cases_planned: usize,
+    #[serde(default)]
+    pub cases_passed: usize,
     pub files: usize,
     pub lines: Option<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +207,7 @@ impl TaskProgress {
                         v.status == V::Passed
                             && v.planned > 0
                             && v.passed == v.planned
+                            && v.cases_planned == v.cases_passed
                             && v.behavior_passed == v.behavior_planned
                             && v.behavior_planned <= v.planned
                     }) =>
@@ -781,6 +786,8 @@ mod tests {
             planned: 1,
             behavior_planned: 0,
             behavior_passed: 0,
+            cases_planned: 0,
+            cases_passed: 0,
             files: 1,
             lines: None,
             failure: None,
